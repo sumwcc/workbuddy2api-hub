@@ -2391,7 +2391,7 @@ def _http(method, url, headers=None, body=None, timeout=30.0, proxy="", max_byte
 
 
 def _json_http(method, url, headers=None, body=None, timeout=30.0, proxy="", max_bytes=ERROR_BODY_MAX * 4):
-    raw_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    raw_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8", "replace") if body is not None else None
     status, raw = _http(method, url, headers, raw_bytes, timeout, proxy, max_bytes=max_bytes)
     try:
         parsed = json.loads(raw.decode("utf-8", "replace"))
@@ -4155,7 +4155,7 @@ def _client_chat(acct, body):
         out_body["base_llm_arguments"] = {
             "max_tokens": min(int(req_max), _model_output_limit(acct, model))
         }
-    raw = json.dumps(out_body, ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(out_body, ensure_ascii=False).encode("utf-8", "replace")
     timeout = float(
         test_timeout if test_timeout is not None
         else (acct.pool.config.get("stream_timeout_seconds") or DEFAULTS["stream_timeout_seconds"])

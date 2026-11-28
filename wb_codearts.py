@@ -2671,7 +2671,7 @@ def signed_get(acct, url, headers=None, timeout=30.0, agent_type=""):
 
 
 def signed_post(acct, url, payload, headers=None, timeout=30.0, agent_type=""):
-    raw = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8", "replace")
     base = {"Content-Type": "application/json", "X-Language": "zh-cn"}
     if agent_type:
         base["Agent-Type"] = agent_type
@@ -3223,12 +3223,12 @@ def _extract_message_text(content):
 def _derive_chat_id(session_key, messages):
     import hashlib
     if session_key:
-        return hashlib.sha256(str(session_key).encode("utf-8")).hexdigest()[:32]
+        return hashlib.sha256(str(session_key).encode("utf-8", "backslashreplace")).hexdigest()[:32]
     for item in messages or ():
         if isinstance(item, dict) and item.get("role") == "user":
             text = _extract_message_text(item.get("content"))
             if text:
-                return hashlib.sha256(("codearts:" + text).encode("utf-8")).hexdigest()[:32]
+                return hashlib.sha256(("codearts:" + text).encode("utf-8", "backslashreplace")).hexdigest()[:32]
     return secrets.token_hex(16)
 
 
@@ -4290,7 +4290,7 @@ def _client_chat(acct, body, session_key):
     upstream_body["stream"] = True
     upstream_body["tool_stream"] = True
     _clamp_output_tokens(acct, model, upstream_body)
-    raw = json.dumps(upstream_body, ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(upstream_body, ensure_ascii=False).encode("utf-8", "replace")
     limit_bytes = _upstream_body_limit_bytes(acct.pool.config)
     if len(raw) > limit_bytes:
         limit_mb = max(1, limit_bytes >> 20)

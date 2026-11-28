@@ -13208,6 +13208,43 @@ def derive_affinity_key(messages):
     return affinity_route(messages)[0]
 
 
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _scrub_lone_surrogates(obj):
+    """替换 JSON \\ud800-\\udfff 解码产生的孤立 UTF-16 代理字符，防止下游 UTF-8 编码抛出 UnicodeEncodeError。"""
+    if isinstance(obj, str):
+        return _LONE_SURROGATE_RE.sub("\ufffd", obj) if _LONE_SURROGATE_RE.search(obj) else obj
+    if isinstance(obj, list):
+        changed = False
+        out = []
+        for item in obj:
+            cleaned = _scrub_lone_surrogates(item)
+            if cleaned is not item:
+                changed = True
+            out.append(cleaned)
+        return out if changed else obj
+    if isinstance(obj, dict):
+        changed = False
+        out = {}
+        for k, v in obj.items():
+            ck = _scrub_lone_surrogates(k)
+            cv = _scrub_lone_surrogates(v)
+            if ck is not k or cv is not v:
+                changed = True
+            out[ck] = cv
+        return out if changed else obj
+    return obj
+
+
+def _parse_json_safe(raw):
+    text = raw or "{}"
+    data = json.loads(text)
+    if "\\u" in text:
+        data = _scrub_lone_surrogates(data)
+    return data
+
+
 def _affinity_digest(head):
     """sha256[:16] of a message head; shared by affinity_route and the prebind.
 
@@ -13281,7 +13318,7 @@ def msgstat_affinity_key(key_id, chat):
         "t": sorted(names),
     })
     volatile = hashlib.sha256(
-        json.dumps(msgs[1:], ensure_ascii=False, sort_keys=True).encode("utf-8")
+        json.dumps(msgs[1:], ensure_ascii=False, sort_keys=True).encode("utf-8", "backslashreplace")
     ).hexdigest()[:8]
     key = "msgstat-%s-%d" % (stable, int(volatile, 16) % MSGSTAT_SHARDS)
     if MSGSTAT_DAILY_SALT:
@@ -25662,7 +25699,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if "chunked" in transfer_encoding:
                 raw_bytes = self._read_chunked_body(max_bytes=max_bytes)
-                data = json.loads(raw_bytes.decode("utf-8", "replace") or "{}")
+                data = _parse_json_safe(raw_bytes.decode("utf-8", "replace"))
                 if isinstance(data, dict):
                     return data
                 if allow_list and isinstance(data, list):
@@ -25682,7 +25719,7 @@ class Handler(BaseHTTPRequestHandler):
             # Mark the body as taken so a later error reply does not try to
             # drain the same bytes again (that read would block forever).
             self._body_consumed = True
-            data = json.loads(raw or "{}")
+            data = _parse_json_safe(raw)
         except Exception:
             raise BadJSON()
         if isinstance(data, dict):
