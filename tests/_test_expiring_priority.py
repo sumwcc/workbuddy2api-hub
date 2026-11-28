@@ -14,6 +14,7 @@ Run with the current interpreter (python tests/run_all.py expiring).
 """
 import datetime
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -423,6 +424,93 @@ class CreditsRefresherTests(unittest.TestCase):
         self.assertEqual(refresher.last_error, "boom")
         # 失败后一小时内不再重试同一个账号，免得每个 tick 都打上游。
         self.assertIsNone(refresher.stalest_account(refresher.ttl_seconds()))
+
+    def test_first_tick_does_not_wait_a_full_interval(self):
+        """重启后第一轮必须尽快跑，不能先干等一个 interval。"""
+        waits = []
+        refresher = self._driven_refresher(waits, tick_count=2)
+        refresher.start()
+        try:
+            self._wait_until(lambda: len(waits) >= 2, timeout=3.0)
+        finally:
+            refresher.stop()
+            refresher.join(timeout=3)
+
+        self.assertGreaterEqual(len(waits), 2, "至少应观察到两轮等待")
+        self.assertEqual(waits[0], wb_accounts.CreditsRefresher.FIRST_TICK_DELAY,
+                         "第一轮必须用 FIRST_TICK_DELAY")
+        self.assertLess(waits[0], refresher.interval_seconds,
+                        "首轮必须比常规间隔短")
+
+    def test_the_production_first_tick_delay_is_a_short_one(self):
+        """钉住生产值本身：正数短延迟，远小于默认半小时节拍。"""
+        delay = wb_accounts.CreditsRefresher.FIRST_TICK_DELAY
+        self.assertIsInstance(delay, (int, float))
+        self.assertGreater(delay, 0, "首轮延迟必须为正数（0 等于立刻刷）")
+        self.assertLessEqual(delay, 120.0, "首轮延迟必须是短等待，不是十分钟级")
+        tmpdir = tempfile.mkdtemp(prefix="dflt-")
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        default_interval = wb_accounts.CreditsRefresher(
+            wb_accounts.AccountPool(tmpdir, log=lambda _m: None)).interval_seconds
+        self.assertLess(delay * 10, default_interval,
+                        "首轮延迟应比默认 tick 小一个数量级以上")
+
+    def test_later_ticks_fall_back_to_the_configured_interval(self):
+        """首轮之后必须回到 interval，不能一直用首轮延迟狂刷上游。"""
+        waits = []
+        refresher = self._driven_refresher(waits, tick_count=3)
+        refresher.start()
+        try:
+            self._wait_until(lambda: len(waits) >= 3, timeout=3.0)
+        finally:
+            refresher.stop()
+            refresher.join(timeout=3)
+
+        self.assertGreaterEqual(len(waits), 3, "至少应观察到三轮等待")
+        for index, waited in enumerate(waits[1:], start=2):
+            self.assertEqual(waited, refresher.interval_seconds,
+                             "第 %d 轮必须回到 interval，不能用首轮延迟" % index)
+
+    def _driven_refresher(self, waits, tick_count=3):
+        account = self._account("driven", None, fetch=lambda: {"ok": True})
+        _, pool = self._pool_with([account], hours=1)
+        refresher = wb_accounts.CreditsRefresher(pool, interval_seconds=60.0)
+
+        def fake_wait(timeout=None):
+            waits.append(timeout)
+            if len(waits) > tick_count:
+                refresher._stop_event.set()
+            return True
+
+        refresher._wake = type("FakeWake", (), {
+            "wait": staticmethod(fake_wait),
+            "set": lambda _self: None,
+            "clear": lambda _self: None,
+        })()
+        refresher.refresh_once = lambda now=None: None
+        return refresher
+
+    def _wait_until(self, predicate, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline and not predicate():
+            time.sleep(0.02)
+        return predicate()
+
+    def test_local_estimate_does_not_fake_a_fresh_snapshot(self):
+        """本地扣减不能改写 updated_at。"""
+        blob = {"remain": 100.0, "used": 0.0, "size": 100.0, "packages": [],
+                "updated_at": time.time() - 7 * 3600}
+        account = make_account("spendy", credits=blob)
+        before = blob["updated_at"]
+        account.consume_credit(2.5)
+        self.assertEqual(account.credits["remain"], 97.5)
+        self.assertEqual(account.credits["used"], 2.5)
+        self.assertEqual(account.credits["updated_at"], before,
+                         "updated_at 仍然只表示上游快照时刻")
+        _, pool = self._pool_with([account])
+        refresher = wb_accounts.CreditsRefresher(pool)
+        self.assertEqual(refresher.stalest_account(refresher.ttl_seconds()).uid,
+                         "spendy")
 
     def test_disabled_accounts_are_skipped(self):
         account = self._account("off-account", None)

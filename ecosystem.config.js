@@ -17,6 +17,7 @@ module.exports = {
         WB_CHAT_SLOT_WAIT: '60',
         WB_UPSTREAM_POOL_SIZE: '32',
         WB_DESKTOP_CHAT_COMPAT: '1',
+        WB_KEEPALIVE_LEAD_HOURS: '504',
         PYTHONUNBUFFERED: '1',
       },
       restart_delay: 3000,

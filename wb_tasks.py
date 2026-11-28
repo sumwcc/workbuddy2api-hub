@@ -49,6 +49,13 @@ MP_REPORT_HEADERS = {
     "X-Platform": "wechatmp",
 }
 
+
+def _apply_mp_headers(headers, extra=MP_HEADERS):
+    """Strip desktop X-Client-* headers before applying mini-program headers."""
+    wb_identity.drop_client_identity_headers(headers)
+    headers.update(extra)
+    return headers
+
 MP_TASK_SPECS = {
     "Sequential_Tasks_1": {"name": "小程序对话", "target": 1, "reward": 100},
     "Sequential_Tasks_2": {"name": "小程序专家对话", "target": 1, "reward": 200},
@@ -259,7 +266,7 @@ def fetch_growth_tasks(account, mp=False):
     url = CHAT_BASE + "/v2/activity/growth/tasks"
     hdrs = account.headers("chat")
     if mp:
-        hdrs.update(MP_HEADERS)
+        _apply_mp_headers(hdrs)
     req = urllib.request.Request(url, headers=hdrs)
     try:
         with _accounts.urlopen(req, timeout=15, proxy=account.proxy) as resp:
@@ -374,7 +381,7 @@ def accept_tasks(account, codes, chunk=20, mp=False):
         body = json.dumps({"task_codes": part}).encode("utf-8")
         hdrs = account.headers("chat")
         if mp:
-            hdrs.update(MP_HEADERS)
+            _apply_mp_headers(hdrs)
         req = urllib.request.Request(url, data=body, method="POST",
                                      headers=hdrs)
         try:
@@ -428,7 +435,7 @@ def claim_task(account, code, mp=False):
     url = f"{CHAT_BASE}/activity/growth/tasks/{code}/claim"
     hdrs = account.headers("chat")
     if mp:
-        hdrs.update(MP_HEADERS)
+        _apply_mp_headers(hdrs)
     req = urllib.request.Request(url, data=b"{}", method="POST", headers=hdrs)
     try:
         with _accounts.urlopen(req, timeout=15, proxy=account.proxy) as resp:
@@ -575,7 +582,7 @@ def _post_mp_events(account, events, base, env_extra=None, headers=None):
         arr.append(m)
     body = json.dumps(arr).encode("utf-8")
     request_headers = dict(headers or account.headers("chat"))
-    request_headers.update(MP_REPORT_HEADERS)
+    _apply_mp_headers(request_headers, MP_REPORT_HEADERS)
     request_headers["X-User-Id"] = account.uid
     url = base + "/v2/report"
     req = urllib.request.Request(
@@ -601,10 +608,12 @@ def _report_desktop_events(account, events, base=None):
     keeping the base parameter makes the endpoint testable and preserves the
     ``WB_CN_CHAT_UPSTREAM`` override.
     """
+    realm = getattr(account, "realm", "cn") or "cn"
     envelope = wb_fingerprint.get_desktop_fingerprint(
-        account.uid, getattr(account, "nickname", ""))
-    envelope["ideVersion"] = wb_identity.DESKTOP_VERSION_CN
-    envelope["extVersion"] = wb_identity.DESKTOP_VERSION_CN
+        account.uid, getattr(account, "nickname", ""), realm=realm)
+    desktop_ver = wb_identity.desktop_version(realm)
+    envelope["ideVersion"] = desktop_ver
+    envelope["extVersion"] = desktop_ver
     arr = []
     for event in events:
         item = dict(envelope)
@@ -614,7 +623,7 @@ def _report_desktop_events(account, events, base=None):
     headers.update({
         "Content-Type": "application/json;charset=UTF-8",
         "Accept": "application/json, text/plain, */*",
-        "User-Agent": DESKTOP_UA,
+        "User-Agent": wb_identity.desktop_ua(realm),
         "X-Domain": "copilot.tencent.com",
         "X-Product": "SaaS",
         "X-Request-ID": wb_fingerprint.generate_request_id(account.uid),
@@ -792,8 +801,8 @@ def _travel_depart(account, lid):
         return None, str(exc)
 
 
-def do_cat_travel(account):
-    """检查并执行猫猫旅行 (领奖 / 派出)。"""
+def do_cat_travel(account, *, claim_only=False):
+    """检查旅行状态，领取奖励；常规巡检也会派出空闲的 Buddy。"""
     if getattr(account, "is_enterprise", lambda: False)():
         return {"ok": True, "action": "skip", "msg": "企业版账号无成长体系，跳过"}
     headers = account.headers("chat")
@@ -810,11 +819,16 @@ def do_cat_travel(account):
         try:
             with _accounts.urlopen(req_cl, timeout=10, proxy=account.proxy) as resp:
                 c_res = json.loads(resp.read().decode("utf-8"))
+                if c_res.get("code") not in (None, 0, "0"):
+                    return {"ok": False, "msg": c_res.get("msg") or "旅行奖励领取失败"}
                 credit = (c_res.get("data") or {}).get("reward_credit", 0)
                 account.fetch_credits()
                 return {"ok": True, "action": "claim", "credit": credit, "msg": f"旅行归来领奖成功！获得 {credit} 积分"}
         except Exception as e:
             return {"ok": False, "msg": f"领奖失败: {e}"}
+
+    if claim_only:
+        return {"ok": True, "action": state}
 
     if state == "idle":
         if st.get("daily_limit_reached"):

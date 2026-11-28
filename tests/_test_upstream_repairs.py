@@ -288,8 +288,22 @@ check("a trailing plain assistant folds into the content-less call message",
 not_empty = [assistant_with_calls("c0"),
              {"role": "assistant", "content": "kept",
               "tool_calls": assistant_with_calls("c1")["tool_calls"]}]
-_, changed12 = P.merge_adjacent_tool_calls(copy.deepcopy(not_empty))
-check("a trailing batch with real content is not merged", not changed12)
+merged_c, changed12 = P.merge_adjacent_tool_calls(copy.deepcopy(not_empty))
+check("a trailing batch with real content is merged too", changed12)
+check("both calls survive the merge",
+      [tc["id"] for tc in merged_c[0]["tool_calls"]] == ["c0", "c1"],
+      merged_c[0].get("tool_calls"))
+check("the trailing text is carried, not dropped",
+      merged_c[0].get("content") == "kept", merged_c[0].get("content"))
+
+orig_no_copy = [assistant_with_calls("c0"), assistant_with_calls("c1")]
+merged_nocopy, changed_nc = P.merge_adjacent_tool_calls(orig_no_copy)
+check("merge_adjacent_tool_calls does not mutate caller dicts in place",
+      changed_nc and len(orig_no_copy[0]["tool_calls"]) == 1
+      and len(merged_nocopy[0]["tool_calls"]) == 2)
+check("non-str/non-list content mix returns None safely without TypeError",
+      P._merge_assistant_content("kept", 123) is None
+      and P._merge_assistant_content({"type": "text"}, "kept") is None)
 
 separated = [assistant_with_calls("c0"),
              {"role": "user", "content": "hi"},
@@ -391,6 +405,65 @@ normal_chat = {"choices": [{"message": {
 normal_resp = P.chat_to_response(normal_chat, "m", set(), {}, {})
 check("a normal answer is not rejected",
       not P.reasoning_only_response(normal_resp))
+
+print()
+print("[3c] an early tool result is moved behind its call")
+
+early = [{"role": "user", "content": "go"},
+         tool_result("c0"),
+         assistant_with_calls("c0")]
+moved_e, changed_e1 = P.reorder_early_tool_results(copy.deepcopy(early))
+check("a result before its call is reported as a change", changed_e1)
+check("the result now follows the call",
+      [m.get("role") for m in moved_e[1:]] == ["assistant", "tool"],
+      [m.get("role") for m in moved_e[1:]])
+moved_result = [m for m in moved_e if m.get("role") == "tool"][0]
+check("only the order changes, the content is identical",
+      moved_result.get("tool_call_id") == "c0"
+      and moved_result.get("content") == "ok")
+
+already_ordered = [{"role": "user", "content": "go"},
+                   assistant_with_calls("c0"),
+                   tool_result("c0")]
+same_e, changed_e2 = P.reorder_early_tool_results(copy.deepcopy(already_ordered))
+check("an already-correct batch is left alone", not changed_e2)
+
+no_call = [{"role": "user", "content": "go"},
+           tool_result("ghost"),
+           {"role": "assistant", "content": "done"}]
+kept_e, changed_e3 = P.reorder_early_tool_results(copy.deepcopy(no_call))
+check("a result with no call is left for cleanup_orphan_tool_calls",
+      not changed_e3)
+
+two_turns = [{"role": "user", "content": "go"},
+             assistant_with_calls("c0"),
+             tool_result("c0"),
+             {"role": "user", "content": "again"},
+             tool_result("c1"),
+             assistant_with_calls("c1")]
+moved2_e, changed_e4 = P.reorder_early_tool_results(copy.deepcopy(two_turns))
+check("a later turn's early result is moved as well", changed_e4)
+check("each result keeps its own pair",
+      [m.get("tool_call_id") for m in moved2_e if m.get("role") == "tool"]
+      == ["c0", "c1"], moved2_e)
+
+early_payload = {
+    "model": "m",
+    "input": [
+        {"type": "message", "role": "user",
+         "content": [{"type": "input_text", "text": "go"}]},
+        {"type": "function_call_output", "call_id": "c0", "output": "ok"},
+        {"type": "function_call", "name": "f", "arguments": "{}", "call_id": "c0"},
+        {"type": "message", "role": "user",
+         "content": [{"type": "input_text", "text": "next"}]},
+    ],
+    "tools": [{"type": "function", "name": "f",
+               "parameters": {"type": "object", "properties": {}}}],
+}
+early_body = P.build_upstream_body(P.responses_to_chat(early_payload))
+early_roles = [m.get("role") for m in early_body["messages"]]
+check("build_upstream_body emits the call before its result",
+      early_roles[-3:] == ["assistant", "tool", "user"], early_roles)
 
 print()
 print("[4] integration: build_upstream_body applies the repairs")
@@ -570,6 +643,194 @@ built_list = P.build_upstream_body({"model": "kimi-k3.1-pro", "messages": [
 check("build_upstream_body fills an empty part in a user content list",
       empty_text_parts(built_list["messages"][-1]["content"]) == [],
       built_list["messages"][-1]["content"])
+
+print()
+print("[7] orphan+dup tool results, TraeCode sanitize, free-model reserve, warm_sweep & cn_rewards")
+import tempfile
+import wb_accounts as A
+import wb_codearts as CA
+import wb_settings as S
+
+orphan_then_valid = [
+    assistant_with_calls("c1"),
+    tool_result("orphan_0"),
+    tool_result("c1"),
+    tool_result("c1"),
+]
+repacked, _ = P.repack_tool_result_blocks(copy.deepcopy(orphan_then_valid))
+deduped, changed_dd = P.cleanup_orphan_tool_calls(repacked)
+check("orphan before valid result is dropped and duplicate tool result is deduped",
+      changed_dd and [m.get("tool_call_id") for m in deduped if m.get("role") == "tool"] == ["c1"],
+      deduped)
+
+trae_prompt = "You are an interactive agent in TraeCode that helps the USER solve tasks."
+check("TraeCode fingerprint detected", P.has_fingerprint(trae_prompt))
+trae_clean = P.sanitize_text(trae_prompt)
+check("TraeCode phrase stripped while preserving instructions",
+      trae_clean == "You are an interactive agent that helps the USER solve tasks."
+      and not P.has_fingerprint(trae_clean),
+      trae_clean)
+
+check("model_id_is_free honors nonzero price over free suffix",
+      P.model_id_is_free("hy4flash-free")
+      and not P.model_id_is_free("my-free", {"credits": "x0.30"}))
+acc_free = A.Account({"uid": "u-free", "accessToken": "t"})
+acc_free.reserve_credits = 100
+acc_free.credits = {"remain": 5}
+acc_free.free_models = {"hy4flash-free"}
+check("low-credit account bypasses reserve for free model and blocks paid model",
+      acc_free.ready(model="HY4FLASH-FREE") and not acc_free.ready(model="deepseek-v4.1-flash"),
+      (acc_free.ready(model="HY4FLASH-FREE"), acc_free.ready(model="deepseek-v4.1-flash")))
+
+with tempfile.TemporaryDirectory() as tmpd:
+    check("cn_rewards_random_enabled defaults false", not S.cn_rewards_random_enabled(tmpd))
+    S.set_cn_rewards_random_enabled(tmpd, True)
+    tasks_r, state_r = S.cn_rewards_schedule(tmpd, 1795651200)
+    check("cn_rewards_schedule draws & persists slot when enabled",
+          tasks_r == ("checkin", "travel") and isinstance(state_r.get("time"), str))
+
+    class _DummyPool:
+        def __init__(self, d, accs):
+            self.dir = d
+            self.accounts = accs
+            self._lock = __import__("threading").Lock()
+    a1 = A.Account({"uid": "warm-1", "accessToken": "tok-1"})
+    a2 = A.Account({"uid": "warm-2", "accessToken": "tok-2", "enabled": False})
+    a1.fetch_credits = lambda: {"ok": True}
+    a2.fetch_credits = lambda: {"ok": True}
+    ref = A.CreditsRefresher(_DummyPool(tmpd, [a1, a2]), warm_start=True, warm_gap=0.0)
+    check("warm_sweep refreshes enabled accounts only", ref.warm_sweep() == 1)
+
+print()
+print("[8] replay_boundary strip, identity defaults, browser-complete filter/rescue, usage_io & 503 inflight")
+import wb_identity as ID
+import wb_usage_io as UIO
+import wb_usage_board as UBD
+
+replay_msgs = [
+    {"role": "assistant", "content": "step1", "tool_calls": [
+        {"id": "t1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+    {"role": "assistant", "_wb_replay_boundary": True, "tool_calls": [
+        {"id": "t2", "type": "function", "function": {"name": "edit", "arguments": "{}"}}]},
+]
+merged_rb, chg_rb = P.merge_adjacent_tool_calls(copy.deepcopy(replay_msgs))
+check("merge_adjacent_tool_calls respects _wb_replay_boundary", not chg_rb and len(merged_rb) == 2)
+stripped_rb = P.strip_replay_boundaries(merged_rb)
+check("strip_replay_boundaries strips internal key only",
+      "_wb_replay_boundary" not in stripped_rb[1] and len(stripped_rb) == 2)
+built_ca = CA.build_chat_body({
+    "model": "glm-5.2",
+    "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "_wb_replay_boundary": True, "content": "ok"},
+    ],
+})
+check("wb_codearts.build_chat_body strips _wb_replay_boundary",
+      all("_wb_replay_boundary" not in m for m in built_ca["messages"]))
+
+check("default_versions includes desktop_cli_cn",
+      ID.default_versions().get("desktop_cli_cn") == ID.DESKTOP_CLI_CN)
+
+check("browser_complete_directive_only recognizes standalone directive",
+      P.browser_complete_directive_only('  ::browser-complete{"done":true}\n')
+      and not P.browser_complete_directive_only('::browser-complete{"done":true} extra')
+      and not P.browser_complete_directive_only('::browser-completed{}'))
+
+bf1 = P.BrowserCompleteStreamFilter()
+out1 = [bf1.feed("  ::browser"), bf1.feed("-complete{title='ok'}"), bf1.feed("")]
+out1.append(bf1.flush())
+check("BrowserCompleteStreamFilter suppresses standalone directive split across chunks",
+      "".join(out1) == "" and bf1.saw_directive and bf1.captured_directive == "::browser-complete{title='ok'}")
+
+bf2 = P.BrowserCompleteStreamFilter()
+out2 = bf2.feed("::browser-complete{x=1}继续正文") + bf2.flush()
+check("BrowserCompleteStreamFilter releases trailing prose when directive is followed by text",
+      out2 == "继续正文" and bf2.saw_directive)
+
+bf3 = P.BrowserCompleteStreamFilter()
+out3 = bf3.feed("::browser-c") + bf3.flush()
+check("BrowserCompleteStreamFilter flushes incomplete prefix verbatim on EOF",
+      out3 == "::browser-c" and not bf3.saw_directive)
+
+bf4 = P.BrowserCompleteStreamFilter()
+out4 = bf4.feed("正常正文 ") + bf4.feed("::browser-complete{mid}") + bf4.flush()
+check("BrowserCompleteStreamFilter leaves mid-prose directives untouched",
+      out4 == "正常正文 ::browser-complete{mid}" and not bf4.saw_directive)
+
+rescue_pl = P._build_browser_complete_rescue_payload(
+    {"model": "deepseek-v4.1-flash", "messages": [{"role": "user", "content": "go"}]},
+    "::browser-complete{step=1}",
+)
+check("rescue payload appends assistant directive + nudge without mutating caller",
+      len(rescue_pl["messages"]) == 3
+      and rescue_pl["messages"][1]["content"] == "::browser-complete{step=1}"
+      and rescue_pl["messages"][2]["content"] == P.BROWSER_COMPLETE_NUDGE)
+
+check("wb_usage_io exposes _invalidate_archives and wb_usage_board exports UsageBoard",
+      callable(getattr(UIO, "_invalidate_archives", None)) and hasattr(UBD, "UsageBoard"))
+
+# Code-review P1/P2 regression checks:
+check("browser_complete supports nested JSON braces",
+      P.browser_complete_directive_only('::browser-complete{"meta":{"ok":true}}')
+      and P.strip_leading_browser_complete('::browser-complete{"a":{"b":1}}Tail') == ("Tail", '::browser-complete{"a":{"b":1}}'))
+bf_nested = P.BrowserCompleteStreamFilter()
+out_nested = bf_nested.feed('::browser-complete{"a":{"b":"}"}}') + bf_nested.feed("ok") + bf_nested.flush()
+check("BrowserCompleteStreamFilter handles nested braces and escaped quotes",
+      out_nested == "ok" and bf_nested.saw_directive and bf_nested.captured_directive == '::browser-complete{"a":{"b":"}"}}')
+
+trae_multi = "You are an interactive agent in   TraeCode that assists."
+check("TraeCode multi-whitespace fingerprint detected and stripped",
+      P.has_fingerprint(trae_multi)
+      and P.sanitize_text(trae_multi) == "You are an interactive agent that assists.")
+
+import wb_lingxi as LX
+import wb_scheduler as SC
+with tempfile.TemporaryDirectory() as tmpd2:
+    lx_pool = LX.LingxiPool(tmpd2, {})
+    lx_acc = LX.LingxiAccount({"user_id": "lx-1", "token": "t"}, lx_pool)
+    check("LingxiAccount defines chat_base_url for egress backoff",
+          isinstance(lx_acc.chat_base_url(), str) and lx_acc.chat_base_url().startswith("http"))
+
+    calls_ub = []
+    board_ub = UBD.UsageBoard(
+        lambda: 1,
+        lambda stop: None,
+        lambda k, m, s, p: (calls_ub.append(m), ({"ok": len(calls_ub)}, {"p": len(calls_ub)}))[1],
+        lambda e: None,
+    )
+    board_ub.request("today", None, None, force=True)
+    with board_ub.condition:
+        item_ub = board_ub.entries["today"]
+        force_val = bool(item_ub["force"])
+    board_ub.start()
+    __import__("time").sleep(0.15)
+    board_ub.close()
+    with board_ub.condition:
+        cleared_force = not board_ub.entries["today"]["force"]
+    check("UsageBoard resets item force after execution", force_val and cleared_force and len(calls_ub) == 1)
+
+    with open(os.path.join(tmpd2, "settings.json"), "w") as sf:
+        __import__("json").dump({"credits_refresh_hours": 0}, sf)
+    class _StubAcc(A.Account):
+        pass
+    sa = _StubAcc({"uid": "sa-1", "accessToken": "tok"})
+    sa.fetch_credits = lambda: (_ for _ in ()).throw(AssertionError("should not fetch when ttl==0"))
+    ref0 = A.CreditsRefresher(_DummyPool(tmpd2, [sa]), warm_start=True, warm_gap=0.0)
+    check("warm_sweep respects credits_refresh_hours==0", ref0.warm_sweep() == 0)
+
+    class _MockAcc:
+        uid = "cn-1"
+        realm = "cn"
+        account_banned = False
+        expires_at = 9999999999
+        def task_active(self): return True
+        def is_enterprise(self): return False
+        def can_checkin(self): return False
+        def can_report_activity(self): return False
+    sched = SC.Scheduler(_DummyPool(tmpd2, []))
+    cflags = sched._account_cycle_flags(_MockAcc(), False, False, False, False, set(), False, run_claim=True)
+    check("Scheduler _account_cycle_flags marks will_call when run_claim=True",
+          isinstance(cflags, dict) and cflags.get("need_claim") and cflags.get("will_call"))
 
 print()
 print("PASS=%d FAIL=%d" % (PASS, FAIL))

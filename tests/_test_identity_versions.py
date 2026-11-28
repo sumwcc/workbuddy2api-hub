@@ -42,12 +42,30 @@ class DefaultVersionTests(unittest.TestCase):
         self.assertEqual(wb_identity.desktop_ua("intl"),
                          "WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0")
         self.assertEqual(wb_identity.desktop_ua("cn"),
-                         "WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0")
+                         "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0")
+        defaults = wb_identity.default_versions()
+        self.assertEqual(defaults["desktop_cli"], "2.165.0")
+        self.assertEqual(defaults["desktop_cli_cn"], "2.176.0")
         self.assertEqual(wb_identity.vscode_ua(),
                          "VSCode/1.119.0 CodeBuddy/4.12.39997873")
         self.assertEqual(wb_identity.cli_version(), "2.168.2")
         self.assertEqual(wb_identity.sdk_version(), "6.25.0")
         self.assertEqual(wb_identity.node_version(), "v22.21.1")
+
+    def test_desktop_report_triple_split_by_realm(self):
+        import wb_fingerprint
+        cn_fp = wb_fingerprint.get_desktop_fingerprint("u-cn", realm="cn")
+        intl_fp = wb_fingerprint.get_desktop_fingerprint("u-intl", realm="intl")
+        self.assertEqual(
+            (cn_fp["ideVersion"], cn_fp["extVersion"], cn_fp["commit"], cn_fp["releaseDate"]),
+            ("5.11.3", "5.11.3", "ecace0f7028166695994300182295329b8b95449", 1794502169764),
+        )
+        self.assertEqual(
+            (intl_fp["ideVersion"], intl_fp["extVersion"], intl_fp["commit"], intl_fp["releaseDate"]),
+            ("5.9.4", "5.9.4", "fa0a0901906addaa1a4259f6df347388a5563ded", 1793288804029),
+        )
+        self.assertIn("CLI/2.165.0", wb_identity.desktop_ua("intl"))
+        self.assertIn("CLI/2.176.0", wb_identity.desktop_ua("cn"))
 
     def test_desktop_override_changes_both_version_and_ua(self):
         wb_identity.configure_versions({"desktop_cn": "9.9.9"})
@@ -143,7 +161,7 @@ class PasswordGateTests(unittest.TestCase):
         status, _body = self.save("wrong", {"desktop_cn": "9.9.9"})
         self.assertEqual(status, 401)
         self.assertEqual(wb_settings.identity_versions(self.dir), {})
-        self.assertEqual(wb_identity.desktop_version("cn"), "5.8.3")
+        self.assertEqual(wb_identity.desktop_version("cn"), "5.11.3")
 
     def test_default_panel_password_saves_and_applies(self):
         status, body = self.save("admin", {"desktop_cn": "9.9.9"})

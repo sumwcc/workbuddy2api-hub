@@ -34,6 +34,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import urllib.error
 
 _TMP = tempfile.mkdtemp(prefix="wb-restrict403-")
@@ -114,9 +115,9 @@ class StubPool(object):
         self.accounts = accounts
         self.affinity = wb_accounts.SessionAffinity()
 
-    def count_ready(self, realm, model=None):
+    def count_ready(self, realm, model=None, refresh=True):
         return sum(1 for a in self.accounts
-                   if a.realm == realm and a.ready(model=model))
+                   if a.realm == realm and a.ready(model=model, refresh=refresh))
 
     def pick_for_session(self, realm=None, session_key=None, exclude=(),
                          model=None, page=None):
@@ -184,9 +185,18 @@ class Restricted403DispatchTests(unittest.TestCase):
         self.old_pool = P.POOL
         self.old_rotate = P.RESTRICTED_403_ROTATE_MAX
         self.old_min = P.RESTRICTION_WAVE_MIN
+        self.old_div = P.RESTRICTION_WAVE_DIV
+        self.old_base = P.RESTRICTION_HOLD_BASE
+        self.old_max = P.RESTRICTION_HOLD_MAX
+        self.old_calm = P.RESTRICTION_CALM_RESET
         self.old_window = P.RESTRICTION_WAVE_WINDOW
+        self.old_hold = P.wb_settings.restriction_hold_seconds(P.ACCOUNTS_DIR)
         P.RESTRICTED_403_ROTATE_MAX = 0
         P.RESTRICTION_WAVE_MIN = 2
+        P.RESTRICTION_WAVE_DIV = 10
+        P.RESTRICTION_HOLD_BASE = 30.0
+        P.RESTRICTION_HOLD_MAX = 600.0
+        P.RESTRICTION_CALM_RESET = 1800.0
         P.RESTRICTION_WAVE_WINDOW = 900.0
         P.wb_settings.set_restriction_hold_seconds(
             P.ACCOUNTS_DIR, P.wb_settings.DEFAULT_RESTRICTION_HOLD_SECONDS)
@@ -196,7 +206,12 @@ class Restricted403DispatchTests(unittest.TestCase):
         P.POOL = self.old_pool
         P.RESTRICTED_403_ROTATE_MAX = self.old_rotate
         P.RESTRICTION_WAVE_MIN = self.old_min
+        P.RESTRICTION_WAVE_DIV = self.old_div
+        P.RESTRICTION_HOLD_BASE = self.old_base
+        P.RESTRICTION_HOLD_MAX = self.old_max
+        P.RESTRICTION_CALM_RESET = self.old_calm
         P.RESTRICTION_WAVE_WINDOW = self.old_window
+        P.wb_settings.set_restriction_hold_seconds(P.ACCOUNTS_DIR, self.old_hold)
         P.reset_restriction_state()
 
     def _run(self, accounts, script):
@@ -278,7 +293,9 @@ class Restricted403DispatchTests(unittest.TestCase):
             with self.assertRaises(P.ContentRejected):
                 P.open_upstream(dict(PAYLOAD), target_realm="intl")
             self.assertEqual(len(upstream.calls), 2)
-            self.assertGreater(P.restriction_hold_remaining("intl"), 1700)
+            remaining = P.restriction_hold_remaining("intl")
+            self.assertGreater(remaining, 20.0)
+            self.assertLessEqual(remaining, P.RESTRICTION_HOLD_BASE + 0.5)
             # 暂停期间：一个上游请求都不发，直接 429 + 说明。
             with self.assertRaises(P.RateLimited) as ctx:
                 P.open_upstream(dict(PAYLOAD), target_realm="intl")
@@ -558,6 +575,158 @@ class RestrictionPersistenceTests(unittest.TestCase):
             pool.set_enabled("manual", True)
             self.assertFalse(pool.get("manual").account_banned)
             self.assertTrue(pool.get("manual").enabled)
+
+
+class RestrictionScalingBackoffTests(unittest.TestCase):
+    def setUp(self):
+        self.old_pool = P.POOL
+        self.old_min = P.RESTRICTION_WAVE_MIN
+        self.old_div = P.RESTRICTION_WAVE_DIV
+        self.old_base = P.RESTRICTION_HOLD_BASE
+        self.old_max = P.RESTRICTION_HOLD_MAX
+        self.old_calm = P.RESTRICTION_CALM_RESET
+        self.old_window = P.RESTRICTION_WAVE_WINDOW
+        self.old_hold = P.wb_settings.restriction_hold_seconds(P.ACCOUNTS_DIR)
+        P.RESTRICTION_WAVE_MIN = 2
+        P.RESTRICTION_WAVE_DIV = 10
+        P.RESTRICTION_HOLD_BASE = 30.0
+        P.RESTRICTION_HOLD_MAX = 600.0
+        P.RESTRICTION_CALM_RESET = 1800.0
+        P.RESTRICTION_WAVE_WINDOW = 900.0
+        P.wb_settings.set_restriction_hold_seconds(
+            P.ACCOUNTS_DIR, P.wb_settings.DEFAULT_RESTRICTION_HOLD_SECONDS)
+        P.reset_restriction_state()
+
+    def tearDown(self):
+        P.POOL = self.old_pool
+        P.RESTRICTION_WAVE_MIN = self.old_min
+        P.RESTRICTION_WAVE_DIV = self.old_div
+        P.RESTRICTION_HOLD_BASE = self.old_base
+        P.RESTRICTION_HOLD_MAX = self.old_max
+        P.RESTRICTION_CALM_RESET = self.old_calm
+        P.RESTRICTION_WAVE_WINDOW = self.old_window
+        P.wb_settings.set_restriction_hold_seconds(P.ACCOUNTS_DIR, self.old_hold)
+        P.reset_restriction_state()
+
+    def test_threshold_scales_with_pool_size(self):
+        self.assertEqual(P.restriction_threshold(0), 2)
+        self.assertEqual(P.restriction_threshold(15), 2)
+        self.assertEqual(P.restriction_threshold(113), 11)
+        self.assertEqual(P.restriction_threshold(340), 34)
+        # 大池子零星几个号被封不触发全池暂停
+        now = 10000.0
+        for i in range(10):
+            res = P.note_account_restriction("cn", uid=f"u{i}", now=now + i, healthy=113)
+            self.assertEqual(res, 0.0)
+        self.assertEqual(P.restriction_hold_remaining("cn", now=now + 10), 0.0)
+        # 达到 1/10（11 个）才触发首次 30s 暂停
+        res = P.note_account_restriction("cn", uid="u10", now=now + 10, healthy=113)
+        self.assertGreater(res, 0.0)
+        self.assertAlmostEqual(
+            P.restriction_hold_remaining("cn", now=now + 10), 30.0, delta=0.1)
+
+    def test_backoff_ladder_and_cap(self):
+        # 每轮 2 个不同号连续触发：30 -> 60 -> 120 -> 240 -> 480 -> 600 -> 600
+        P.wb_settings.set_restriction_hold_seconds(P.ACCOUNTS_DIR, 1800)
+        t = 20000.0
+        expected = [30.0, 60.0, 120.0, 240.0, 480.0, 600.0, 600.0]
+        for idx, want in enumerate(expected):
+            P.note_account_restriction("cn", uid=f"a{idx}", now=t, healthy=10)
+            P.note_account_restriction("cn", uid=f"b{idx}", now=t + 1, healthy=10)
+            got = P.restriction_hold_remaining("cn", now=t + 1)
+            self.assertAlmostEqual(got, want, delta=0.1)
+            t += want + 10.0
+
+    def test_hold_setting_caps_backoff_and_clamp_clears_streak(self):
+        P.wb_settings.set_restriction_hold_seconds(P.ACCOUNTS_DIR, 45)
+        t = 25000.0
+        P.note_account_restriction("cn", uid="a1", now=t, healthy=10)
+        P.note_account_restriction("cn", uid="a2", now=t + 1, healthy=10)
+        self.assertAlmostEqual(P.restriction_hold_remaining("cn", now=t + 1), 30.0, delta=0.1)
+        t += 40.0
+        P.note_account_restriction("cn", uid="b1", now=t, healthy=10)
+        P.note_account_restriction("cn", uid="b2", now=t + 1, healthy=10)
+        self.assertAlmostEqual(P.restriction_hold_remaining("cn", now=t + 1), 45.0, delta=0.1)
+        # 关掉暂停时清零 streak，重开后重新从 30s 起步
+        P.clamp_restriction_holds(0, now=t + 2)
+        P.wb_settings.set_restriction_hold_seconds(P.ACCOUNTS_DIR, 1800)
+        t += 10.0
+        P.note_account_restriction("cn", uid="c1", now=t, healthy=10)
+        P.note_account_restriction("cn", uid="c2", now=t + 1, healthy=10)
+        self.assertAlmostEqual(P.restriction_hold_remaining("cn", now=t + 1), 30.0, delta=0.1)
+
+    def test_in_hold_concurrency_does_not_escalate_streak(self):
+        t = 28000.0
+        P.note_account_restriction("cn", uid="u1", now=t, healthy=10)
+        P.note_account_restriction("cn", uid="u2", now=t + 0.1, healthy=10)
+        first_until = P.restriction_hold_remaining("cn", now=t + 0.1)
+        self.assertAlmostEqual(first_until, 30.0, delta=0.1)
+        # 同一暂停期内的并发 11140 回包不推高 streak，也不会延长到 60s
+        for i in range(3, 12):
+            P.note_account_restriction("cn", uid=f"u{i}", now=t + 0.2 + i * 0.01, healthy=10)
+        self.assertLessEqual(P.restriction_hold_remaining("cn", now=t + 0.5), 30.0)
+        # 本轮暂停结束后再触发新一波，按第 2 阶（60s）起步
+        t2 = t + 35.0
+        P.note_account_restriction("cn", uid="n1", now=t2, healthy=10)
+        P.note_account_restriction("cn", uid="n2", now=t2 + 0.1, healthy=10)
+        self.assertAlmostEqual(P.restriction_hold_remaining("cn", now=t2 + 0.1), 60.0, delta=0.1)
+
+    def test_calm_reset_restarts_from_base(self):
+        t = 30000.0
+        P.note_account_restriction("cn", uid="a1", now=t, healthy=10)
+        P.note_account_restriction("cn", uid="a2", now=t + 1, healthy=10)
+        t += 40.0
+        P.note_account_restriction("cn", uid="b1", now=t, healthy=10)
+        P.note_account_restriction("cn", uid="b2", now=t + 1, healthy=10)
+        self.assertAlmostEqual(
+            P.restriction_hold_remaining("cn", now=t + 1), 60.0, delta=0.1)
+        t += P.RESTRICTION_CALM_RESET + 5.0
+        P.note_account_restriction("cn", uid="c1", now=t, healthy=10)
+        P.note_account_restriction("cn", uid="c2", now=t + 1, healthy=10)
+        self.assertAlmostEqual(
+            P.restriction_hold_remaining("cn", now=t + 1), 30.0, delta=0.1)
+
+    def test_no_selectable_log_clock_rollback_and_open_upstream_isolation(self):
+        banned = make_account("b1")
+        banned.note_restricted(detail='{"code":11140}')
+        cooling = make_account("c1")
+        cooling.note_error("429", cooldown=120)
+        P.POOL = StubPool([banned, cooling])
+        logs = []
+        old_log = P.log
+        P.log = logs.append
+        try:
+            # open_upstream 在全池无可用号（last_error is None）时记一条分项日志
+            with self.assertRaises(RuntimeError):
+                P.open_upstream(dict(PAYLOAD), target_realm="intl")
+            self.assertEqual(len(logs), 1)
+            self.assertIn("pool{total=2 ready=0 cooling=1 disabled=1 in_flight_full=0}", logs[0])
+            # 60s 内节流不重复；时钟回拨（now < last）不锁死日志
+            P._log_no_selectable("intl", model="m1", hold=0.0)
+            self.assertEqual(len(logs), 1)
+            P._log_no_selectable("intl", model="m1", hold=0.0, now=time.time() - 3600.0)
+            self.assertEqual(len(logs), 2)
+            # 坏掉的 POOL 绝不把 _log_no_selectable 炸成未捕获异常
+            class BrokenPool(object):
+                @property
+                def accounts(self):
+                    raise RuntimeError("boom")
+            P.POOL = BrokenPool()
+            P._log_no_selectable("intl", model="m1", hold=0.0, now=time.time() + 120.0)
+        finally:
+            P.log = old_log
+
+    def test_media_pool_healthy_respects_isolation(self):
+        text_accs = [wb_accounts.Account({
+            "uid": f"t{i}", "accessToken": f"tok-{i}", "realm": "intl", "poolScope": "text",
+        }) for i in range(40)]
+        media_accs = [wb_accounts.Account({
+            "uid": f"m{i}", "accessToken": f"mtok-{i}", "realm": "intl", "poolScope": "media",
+        }) for i in range(5)]
+        P.POOL = StubPool(text_accs + media_accs)
+        with mock.patch.object(P.wb_pool_scope, "separation_enabled", return_value=True):
+            self.assertEqual(P._restriction_realm_healthy("intl", pool_kind="text"), 40)
+            self.assertEqual(P._restriction_realm_healthy("intl", pool_kind="media"), 5)
 
 
 if __name__ == "__main__":

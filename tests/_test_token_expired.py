@@ -31,6 +31,9 @@ class AuthFailureTextTests(unittest.TestCase):
     def test_generic_token_wording_is_not_enough(self):
         self.assertFalse(wb_accounts._auth_failure_text("token count exceeded"))
         self.assertFalse(wb_accounts._auth_failure_text("refresh timeout"))
+        self.assertFalse(wb_accounts._auth_failure_text(
+            'HTTP 429: {"error":{"data":{"code":14018,"msg":"额度已用尽","requestId":"a401b2"}}}'
+        ))
 
 
 class NoteErrorTests(unittest.TestCase):
@@ -48,11 +51,31 @@ class NoteErrorTests(unittest.TestCase):
         self.assertTrue(account.ready())
 
     def test_generic_token_error_does_not_park(self):
+        import email.message
+        import io
+        import unittest.mock
+        import urllib.error
+        import wb_proxy
+
         account = make_account()
         account.note_error("token count exceeded")
         self.assertFalse(account.token_expired)
+        account.note_error('HTTP 429: {"error":{"data":{"code":14018,"requestId":"x401y"}}}')
+        self.assertFalse(account.token_expired)
         account.cooldown_until = 0
         self.assertTrue(account.ready())
+
+        body = b'{"error":{"data":{"code":14018,"msg":"\xe9\xa2\x9d\xe5\xba\xa6\xe5\xb7\xb2\xe7\x94\xa8\xe5\xb0\xbd"}}}'
+        err = urllib.error.HTTPError(
+            "https://copilot.tencent.com/v2/chat/completions", 429,
+            "Too Many Requests", email.message.Message(), io.BytesIO(body))
+        with unittest.mock.patch.object(wb_accounts, "urlopen", side_effect=err):
+            row = wb_proxy.probe_account(account)
+        self.assertFalse(row["ok"])
+        self.assertEqual(row["status"], 429)
+        self.assertFalse(account.token_expired)
+        self.assertGreater(account.balance_until, 0)
+        self.assertFalse(account.public()["tokenExpired"])
 
 
 class NoteSuccessTests(unittest.TestCase):

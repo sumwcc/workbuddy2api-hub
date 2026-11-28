@@ -156,6 +156,19 @@ ACCOUNT_MAX_CONCURRENT_KEY = "account_max_concurrent"
 #: 上限值域：0 = 不限；1..10 是「每账号同时几个」。10 只是防手滑的上界。
 ACCOUNT_MAX_CONCURRENT_MAX = 10
 
+# 核心账号池 + 会话租约上限（可选，默认 core_pool_size=0 关闭保持原全池行为）：
+#   core_pool_size          : 0 = 关闭；1..50 = 按高积分维持的核心活跃账号数（如 10）
+#   core_max_sessions       : 0 = 不限；1..100 = 单核心号最多持有的主绑定会话数（如 10）
+#   core_session_ttl_minutes: 1..1440 = 核心池会话滑动保存时间（分钟，默认 30）
+CORE_POOL_SIZE_KEY = "core_pool_size"
+CORE_POOL_SIZE_MAX = 50
+CORE_MAX_SESSIONS_KEY = "core_max_sessions"
+CORE_MAX_SESSIONS_DEFAULT = 10
+CORE_MAX_SESSIONS_MAX = 100
+CORE_SESSION_TTL_MINUTES_KEY = "core_session_ttl_minutes"
+CORE_SESSION_TTL_MINUTES_DEFAULT = 30
+CORE_SESSION_TTL_MINUTES_MAX = 1440
+
 
 DESKTOP_CHAT_COMPAT_KEY = "desktop_chat_compat"
 
@@ -175,35 +188,99 @@ def set_desktop_chat_compat(accounts_dir, enabled):
     return enabled
 
 
-def account_max_concurrent(accounts_dir):
-    """How many chat requests one upstream account may run at once.
-
-    0 (the default) means unlimited: dispatch behaves exactly as upstream does.
-    Anything unreadable falls back to 0 rather than to a limit, so a hand-edited
-    settings.json can never silently throttle a working install.
-    """
-    value = load(accounts_dir).get(ACCOUNT_MAX_CONCURRENT_KEY)
+def _int_setting(accounts_dir, key, default, minimum, maximum):
+    """Read an integer setting clamped to [minimum, maximum], returning default on bad data."""
+    value = load(accounts_dir).get(key)
     if isinstance(value, bool) or not isinstance(value, int):
-        return 0
-    if value < 0 or value > ACCOUNT_MAX_CONCURRENT_MAX:
-        return 0
+        return default
+    if value < minimum or value > maximum:
+        return default
     return value
+
+
+def _set_int_setting(accounts_dir, key, value, minimum, maximum):
+    """Validate and persist an integer setting within [minimum, maximum]."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("%s must be a whole number" % key)
+    if value < minimum:
+        raise ValueError("%s cannot be less than %d" % (key, minimum))
+    if value > maximum:
+        raise ValueError("%s cannot be more than %d" % (key, maximum))
+    with _lock:
+        data = load(accounts_dir)
+        data[key] = value
+        save(accounts_dir, data)
+    return value
+
+
+def account_max_concurrent(accounts_dir):
+    """How many chat requests one upstream account may run at once."""
+    return _int_setting(accounts_dir, ACCOUNT_MAX_CONCURRENT_KEY, 0, 0, ACCOUNT_MAX_CONCURRENT_MAX)
 
 
 def set_account_max_concurrent(accounts_dir, value):
     """Persist the per-account concurrency cap. Returns the stored whole number."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError("account_max_concurrent must be a whole number")
-    if value < 0:
-        raise ValueError("account_max_concurrent cannot be less than 0")
-    if value > ACCOUNT_MAX_CONCURRENT_MAX:
-        raise ValueError("account_max_concurrent cannot be more than %d"
-                         % ACCOUNT_MAX_CONCURRENT_MAX)
-    with _lock:
-        data = load(accounts_dir)
-        data[ACCOUNT_MAX_CONCURRENT_KEY] = value
-        save(accounts_dir, data)
-    return value
+    return _set_int_setting(accounts_dir, ACCOUNT_MAX_CONCURRENT_KEY, value, 0, ACCOUNT_MAX_CONCURRENT_MAX)
+
+
+def core_pool_size(accounts_dir):
+    """Number of accounts in the active core working set (0 = disabled)."""
+    return _int_setting(accounts_dir, CORE_POOL_SIZE_KEY, 0, 0, CORE_POOL_SIZE_MAX)
+
+
+def set_core_pool_size(accounts_dir, value):
+    """Persist the core pool size (0 disables core pool mode)."""
+    return _set_int_setting(accounts_dir, CORE_POOL_SIZE_KEY, value, 0, CORE_POOL_SIZE_MAX)
+
+
+def core_max_sessions(accounts_dir):
+    """Max live primary sessions bound to one core account (0 = unlimited)."""
+    return _int_setting(
+        accounts_dir, CORE_MAX_SESSIONS_KEY, CORE_MAX_SESSIONS_DEFAULT, 0, CORE_MAX_SESSIONS_MAX)
+
+
+def set_core_max_sessions(accounts_dir, value):
+    """Persist the per-account core session cap."""
+    return _set_int_setting(accounts_dir, CORE_MAX_SESSIONS_KEY, value, 0, CORE_MAX_SESSIONS_MAX)
+
+
+def core_session_ttl_minutes(accounts_dir):
+    """Sliding session lease TTL in minutes when core pool mode is active."""
+    return _int_setting(
+        accounts_dir,
+        CORE_SESSION_TTL_MINUTES_KEY,
+        CORE_SESSION_TTL_MINUTES_DEFAULT,
+        1,
+        CORE_SESSION_TTL_MINUTES_MAX,
+    )
+
+
+def set_core_session_ttl_minutes(accounts_dir, value):
+    """Persist the sliding core session TTL in minutes."""
+    return _set_int_setting(
+        accounts_dir, CORE_SESSION_TTL_MINUTES_KEY, value, 1, CORE_SESSION_TTL_MINUTES_MAX)
+
+
+def validate_core_settings(payload):
+    """Validate all present core pool settings atomically before persisting any key."""
+    specs = (
+        (CORE_POOL_SIZE_KEY, 0, CORE_POOL_SIZE_MAX),
+        (CORE_MAX_SESSIONS_KEY, 0, CORE_MAX_SESSIONS_MAX),
+        (CORE_SESSION_TTL_MINUTES_KEY, 1, CORE_SESSION_TTL_MINUTES_MAX),
+    )
+    validated = {}
+    for key, minimum, maximum in specs:
+        if key not in payload:
+            continue
+        value = payload.get(key)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("%s must be a whole number" % key)
+        if value < minimum:
+            raise ValueError("%s cannot be less than %d" % (key, minimum))
+        if value > maximum:
+            raise ValueError("%s cannot be more than %d" % (key, maximum))
+        validated[key] = value
+    return validated
 
 # 更稳的会话粘滞键：把「首条 assistant 回复 + 它后面那条 user」也算进会话键。
 #
@@ -473,7 +550,7 @@ def ensure_launcher_key(accounts_dir):
 # Each key can be bound to one upstream realm, so several clients can hit
 # different exits at the same time instead of sharing the global switch.
 
-REALMS = ("", "intl", "cn", "codearts")
+REALMS = ("", "intl", "cn", "codearts", "lingxi")
 
 
 def codearts_config(accounts_dir):
@@ -490,6 +567,22 @@ def set_codearts_config(accounts_dir, patch):
 def codearts_configured(accounts_dir):
     import wb_codearts
     return wb_codearts.configured(accounts_dir)
+
+
+def lingxi_config(accounts_dir):
+    """灵犀配置的薄包装，避免 wb_settings ↔ wb_lingxi 的模块级循环。"""
+    import wb_lingxi
+    return wb_lingxi.load_config(accounts_dir)
+
+
+def set_lingxi_config(accounts_dir, patch):
+    import wb_lingxi
+    return wb_lingxi.save_config(accounts_dir, patch)
+
+
+def lingxi_configured(accounts_dir):
+    import wb_lingxi
+    return wb_lingxi.configured(accounts_dir)
 
 
 def _clean_model_patterns(value):
@@ -1263,12 +1356,9 @@ def set_schedule_hours(accounts_dir, value):
                 if hours is None:
                     raise ValueError("schedule.%s must contain hours 0-23" % key)
                 merged[key] = hours
-            else:
-                hours = _normalize_hours(current.get(key))
-                merged[key] = hours if hours is not None else list(DEFAULT_SCHEDULE_HOURS[key])
         data["schedule"] = merged
         save(accounts_dir, data)
-    return merged
+    return dict(merged, **schedule_hours(accounts_dir))
 
 
 #: 网页活跃（国际版每日活跃）的独立时段，HH:MM。空表示跟随 checkin 整点，
@@ -2757,6 +2847,81 @@ DAILY_CHAT_RANDOM_KEY = "daily_chat_random"
 DAILY_CHAT_STARTUP_CATCHUP_KEY = "daily_chat_startup_catchup"
 DAILY_CHAT_WEB_FALLBACK_ACTIVITY_KEY = "daily_chat_web_fallback_activity"
 DAILY_CHAT_PREFER_FLASH_KEY = "daily_chat_prefer_flash"
+
+
+#: 国内版签到 + 猫猫旅行的每日随机时段窗口（CST，左闭右开）。默认 08:00–09:59。
+CN_REWARDS_WINDOW = (8, 10)
+CN_REWARDS_RANDOM_KEY = "cn_rewards_random"
+
+
+def _draw_cn_rewards_time():
+    """在 CN_REWARDS_WINDOW 里抽一个分钟级时刻，返回 "HH:MM"。"""
+    start = CN_REWARDS_WINDOW[0] * 60
+    end = CN_REWARDS_WINDOW[1] * 60
+    if end <= start:
+        start, end = 8 * 60, 10 * 60
+    minute = random.randint(start, end - 1)
+    return "%02d:%02d" % (minute // 60, minute % 60)
+
+
+def cn_rewards_random_enabled(accounts_dir):
+    return load(accounts_dir).get("cn_rewards_random_enabled") is True
+
+
+def set_cn_rewards_random_enabled(accounts_dir, enabled):
+    if not isinstance(enabled, bool):
+        raise ValueError("cn_rewards_random_enabled must be true or false")
+    with _lock:
+        data = load(accounts_dir)
+        data["cn_rewards_random_enabled"] = enabled
+        save(accounts_dir, data)
+    return enabled
+
+
+def cn_rewards_day_start(now):
+    """Beijing midnight as epoch seconds, independent of the statistics timezone."""
+    offset = wb_time.BEIJING_OFFSET
+    return ((int(now) + offset) // 86400) * 86400 - offset
+
+
+def cn_rewards_date(now):
+    return time.strftime("%Y-%m-%d", time.gmtime(now + wb_time.BEIJING_OFFSET))
+
+
+def cn_rewards_schedule(accounts_dir, now):
+    """Return the tasks with no hourly override and today's persisted slot."""
+    with _lock:
+        data = load(accounts_dir)
+        if data.get("cn_rewards_random_enabled") is not True:
+            return (), {}
+        schedule = data.get("schedule")
+        if not isinstance(schedule, dict):
+            schedule = {}
+        tasks = tuple(key for key in ("checkin", "travel")
+                      if _normalize_hours(schedule.get(key)) is None)
+        if not tasks:
+            return (), {}
+        today = cn_rewards_date(now)
+        state = data.get(CN_REWARDS_RANDOM_KEY)
+        if (not isinstance(state, dict) or state.get("date") != today
+                or not isinstance(state.get("time"), str)
+                or not _normalize_times([state["time"]])):
+            state = {"date": today, "time": _draw_cn_rewards_time()}
+            data[CN_REWARDS_RANDOM_KEY] = state
+            save(accounts_dir, data)
+        return tasks, state
+
+
+def complete_cn_rewards(accounts_dir, date, tasks, pending):
+    with _lock:
+        data = load(accounts_dir)
+        state = data.get(CN_REWARDS_RANDOM_KEY)
+        if not isinstance(state, dict) or state.get("date") != date:
+            return
+        done = set(state.get("done") or ()) | set(tasks)
+        data[CN_REWARDS_RANDOM_KEY] = dict(state, done=sorted(done),
+                                           pending=sorted(pending))
+        save(accounts_dir, data)
 
 
 def _clean_models(value):

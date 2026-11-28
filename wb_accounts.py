@@ -1,5 +1,6 @@
 import re
 import base64
+import contextlib
 import datetime
 import json
 import math
@@ -49,6 +50,11 @@ PROFILE_PATH = "/console/account"
 WEB_USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0")
 DAILY_CHAT_MODEL = "deepseek-v4.1-flash"
+#: 上游以 ``free`` 命名、但可能缺席定价目录的已确认零成本模型基线；
+#: 由 ``wb_proxy.free_models_by_realm()`` 在目录未标非零价格时纳入免费名单，
+#: 任意 ``*free`` 名称不行。账号层本身只认 ``self.free_models``，保证目录
+#: 显式标价收费时能按区域回收免费豁免。
+CONFIRMED_FREE_MODEL_IDS = frozenset({"hy4flash-free", "hy4free"})
 DAILY_CHAT_WEB_PROMPT = "Hi"
 #: 网页通道一轮最多等多久（秒）。实测一次「Hi」十几秒就跑完，留足余量。
 #: 没配 settings 的账号（如单测里手工构造的）用它兜底。
@@ -558,6 +564,28 @@ def jwt_uid(token):
 def jwt_issuer(token):
     return str(_jwt_claims(token).get("iss") or "")
 
+
+def sanitize_header_value(value):
+    """Return a header-safe ASCII value or an empty string.
+
+    Device tokens are imported from user files and may contain a newline, a
+    control character, or a non-ASCII character. Passing those to
+    ``http.client`` raises UnicodeEncodeError / InvalidHeader (or lets CR/LF
+    split the header), so a malformed value must degrade to "no device token"
+    instead of breaking every request. The account file is left untouched so a
+    later corrected token can be used.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        text.encode("ascii")
+    except UnicodeEncodeError:
+        return ""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        return ""
+    return text
+
 def normalize_epoch(value):
     try:
         number = float(value)
@@ -694,7 +722,7 @@ def desktop_effective_realm(hint, token, domain=None):
         return evidence
     return hint if hint in ("intl", "cn") else "intl"
 
-_DEVICE_TOKEN_CACHE = {"key": None, "token": "", "at": 0.0}
+_DEVICE_TOKEN_CACHE = {"key": None, "token": "", "at": 0.0, "epoch": 0}
 _DEVICE_TOKEN_LOCK = threading.Lock()
 _DEVICE_TOKEN_TTL = 300
 _DEVICE_TOKEN_MAX_BYTES = 1024
@@ -717,28 +745,47 @@ def resolve_device_token(accounts_dir):
     key = literal or path
     if not key:
         return ""
-    now = time.time()
-    with _DEVICE_TOKEN_LOCK:
-        if (_DEVICE_TOKEN_CACHE["key"] == key
-                and now - _DEVICE_TOKEN_CACHE["at"] < _DEVICE_TOKEN_TTL):
-            return _DEVICE_TOKEN_CACHE["token"]
-    token = literal
-    if not token and path:
-        try:
-            if os.path.getsize(path) <= _DEVICE_TOKEN_MAX_BYTES:
-                with open(path, encoding="utf-8") as fh:
-                    token = fh.read().strip()
-        except Exception:
-            token = ""
-    with _DEVICE_TOKEN_LOCK:
-        _DEVICE_TOKEN_CACHE.update({"key": key, "token": token, "at": now})
+    for _attempt in range(2):
+        with _DEVICE_TOKEN_LOCK:
+            read_epoch = _DEVICE_TOKEN_CACHE.get("epoch", 0)
+            now = time.time()
+            if (_DEVICE_TOKEN_CACHE["key"] == key
+                    and now - _DEVICE_TOKEN_CACHE["at"] < _DEVICE_TOKEN_TTL):
+                return _DEVICE_TOKEN_CACHE["token"]
+        token = literal
+        if not token and path:
+            try:
+                if os.path.getsize(path) <= _DEVICE_TOKEN_MAX_BYTES:
+                    with open(path, encoding="utf-8") as fh:
+                        token = fh.read().strip()
+            except Exception:
+                token = ""
+        token = sanitize_header_value(token)
+        with _DEVICE_TOKEN_LOCK:
+            if _DEVICE_TOKEN_CACHE.get("epoch", 0) != read_epoch:
+                # A concurrent reload_device_token() invalidated our read;
+                # prefer a freshly populated cache entry or retry once.
+                now_after = time.time()
+                if (_DEVICE_TOKEN_CACHE["key"] == key
+                        and now_after - _DEVICE_TOKEN_CACHE["at"] < _DEVICE_TOKEN_TTL):
+                    return _DEVICE_TOKEN_CACHE["token"]
+                continue
+            _DEVICE_TOKEN_CACHE.update(
+                {"key": key, "token": token, "at": time.time()}
+            )
+            return token
     return token
 
 
 def reload_device_token(accounts_dir):
     """Drop the shared token cache, then resolve the current token immediately."""
     with _DEVICE_TOKEN_LOCK:
-        _DEVICE_TOKEN_CACHE.update({"key": None, "token": "", "at": 0.0})
+        _DEVICE_TOKEN_CACHE.update({
+            "key": None,
+            "token": "",
+            "at": 0.0,
+            "epoch": _DEVICE_TOKEN_CACHE.get("epoch", 0) + 1,
+        })
     return resolve_device_token(accounts_dir)
 
 
@@ -979,6 +1026,26 @@ def _active_conversation_limit(status, detail):
             or "maximum number of active conversations" in text.lower())
 
 
+def sanitize_refresh_token(value):
+    """Strip trailing non-token lines/notes from a refresh token.
+
+    Some third-party exporters append multi-line warnings such as
+    ``\\n\\n不要复制 MachineGuid: ...`` after the token; leaving those bytes in
+    makes ``http.client`` fail with ``latin-1`` header encoding errors.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    token = text.splitlines()[0].strip()
+    if any(ch.isspace() for ch in token):
+        token = token.split(None, 1)[0]
+    for idx, ch in enumerate(token):
+        if ord(ch) > 255:
+            token = token[:idx].strip()
+            break
+    return token
+
+
 class Account(object):
     def __init__(self, data, path=None):
         data = data or {}
@@ -1025,7 +1092,7 @@ class Account(object):
         self.product = wb_identity.normalize_product(data.get("product"))
         self.enterprise_id = str(data.get("enterpriseId") or "")
         self.access_token = token
-        self.refresh_token = str(data.get("refreshToken") or "")
+        self.refresh_token = sanitize_refresh_token(data.get("refreshToken"))
         self.device_token = str(
             data.get("deviceToken") or data.get("device_token") or ""
         ).strip()
@@ -1608,25 +1675,68 @@ class Account(object):
             if size > 0:
                 credits["remain_percent"] = "%.1f%%" % (remain / size * 100.0)
                 credits["used_percent"] = "%.1f%%" % (min(used, size) / size * 100.0)
+            packages = credits.get("packages")
+            if isinstance(packages, list) and packages:
+                now = time.time()
+                updated_at = credits.get("updated_at")
+                elapsed_days = (
+                    max(0.0, (now - float(updated_at)) / 86400.0)
+                    if isinstance(updated_at, (int, float)) and updated_at > 0
+                    else 0.0
+                )
+                deduct_order = []
+                for idx, package in enumerate(packages):
+                    if not isinstance(package, dict):
+                        continue
+                    if (package.get("no_expiry")
+                            or package.get("package_code") == "enterprise"
+                            or package.get("is_expired")):
+                        continue
+                    days = package.get("days_left")
+                    pkg_rem = package.get("remain")
+                    if not isinstance(days, (int, float)) or days < 0:
+                        continue
+                    if not isinstance(pkg_rem, (int, float)) or pkg_rem <= 0:
+                        continue
+                    eff_days = float(days) - elapsed_days
+                    if eff_days < 0:
+                        continue
+                    deduct_order.append((eff_days, idx, package))
+                deduct_order.sort(key=lambda item: (item[0], item[1]))
+                left = float(amount)
+                for _days, _idx, package in deduct_order:
+                    if left <= 0:
+                        break
+                    pkg_rem = float(package.get("remain") or 0.0)
+                    take = min(pkg_rem, left)
+                    package["remain"] = round(max(0.0, pkg_rem - take), 2)
+                    left -= take
+                for package in packages:
+                    if not isinstance(package, dict):
+                        continue
+                    pkg_rem = package.get("remain")
+                    if isinstance(pkg_rem, (int, float)) and pkg_rem > remain:
+                        package["remain"] = round(remain, 2)
 
-    def soonest_expiring_days(self):
-        """Days until the earliest credit package that still has credits left.
-
-        None when nothing can be said: no credit data, no package with a
-        usable remainder, or an end date the upstream never gave.
-
-        Packages the upstream never really expires are skipped. The enterprise
-        quota resets its allowance rather than voiding it, and the free plan /
-        trial packs carry a deduction deadline years out, so both are marked
-        `no_expiry` where they are built. Treating either as an expiry would
-        make those accounts look permanently "about to lapse" - the free plan
-        would even look urgent at every month end, when its billing cycle rolls
-        over but its credits keep working.
-        """
+    def _live_expiring_packages(self, now=None):
+        """Return ``[(effective_days, effective_remain), ...]`` sorted soonest-first."""
         credits = self.credits
         if not isinstance(credits, dict):
-            return None
-        soonest = None
+            return []
+        now = time.time() if now is None else float(now)
+        updated_at = credits.get("updated_at")
+        elapsed_days = (
+            max(0.0, (now - float(updated_at)) / 86400.0)
+            if isinstance(updated_at, (int, float)) and updated_at > 0
+            else 0.0
+        )
+        total_remain = None
+        if credits.get("remain") is not None:
+            try:
+                total_remain = max(0.0, float(credits["remain"]))
+            except (TypeError, ValueError):
+                total_remain = None
+        live = []
         for package in (credits.get("packages") or []):
             if not isinstance(package, dict):
                 continue
@@ -1645,46 +1755,32 @@ class Account(object):
                 continue
             if not isinstance(remain, (int, float)) or remain <= 0:
                 continue
-            if soonest is None or days < soonest:
-                soonest = float(days)
-        return soonest
+            eff_days = float(days) - elapsed_days
+            if eff_days < 0:
+                continue
+            eff_remain = float(remain)
+            if total_remain is not None:
+                eff_remain = min(eff_remain, total_remain)
+            if eff_remain <= 0:
+                continue
+            live.append((eff_days, eff_remain))
+        live.sort(key=lambda item: (item[0], -item[1]))
+        return live
 
-    def soonest_expiring_remain(self):
-        """How many credits the soonest-lapsing package still holds.
+    def soonest_expiring_days(self, now=None):
+        """Days until the earliest credit package that still has credits left.
 
-        The companion of `soonest_expiring_days()`: that one says *when* the
-        first package lapses, this one says *how much* is still unspent in it.
-        Both come from the same package, so the weight in `_expiry_weight()`
-        multiplies urgency by the amount actually at risk of being wasted.
-
-        None when nothing can be said - no credit data, no package with a
-        usable remainder, or no end date - which keeps an unjudgeable account
-        on weight 1 instead of guessing.
+        Dynamically discounts elapsed time since ``updated_at`` and clamps package
+        remainders against total ``remain`` so stale snapshots cannot keep an
+        expired or spent pack looking urgent for days between refreshes.
         """
-        credits = self.credits
-        if not isinstance(credits, dict):
-            return None
-        soonest = None
-        remain_of_soonest = None
-        for package in (credits.get("packages") or []):
-            if not isinstance(package, dict):
-                continue
-            if package.get("no_expiry"):
-                continue
-            if package.get("package_code") == "enterprise":
-                continue
-            if package.get("is_expired"):
-                continue
-            days = package.get("days_left")
-            remain = package.get("remain")
-            if not isinstance(days, (int, float)) or days < 0:
-                continue
-            if not isinstance(remain, (int, float)) or remain <= 0:
-                continue
-            if soonest is None or days < soonest:
-                soonest = float(days)
-                remain_of_soonest = float(remain)
-        return remain_of_soonest
+        live = self._live_expiring_packages(now=now)
+        return live[0][0] if live else None
+
+    def soonest_expiring_remain(self, now=None):
+        """How many credits the soonest-lapsing package still holds."""
+        live = self._live_expiring_packages(now=now)
+        return live[0][1] if live else None
 
     def in_expiring_window(self):
         """True when this account should jump the dispatch queue.
@@ -1724,7 +1820,15 @@ class Account(object):
 
     def model_is_free(self, model):
         """True when the realm catalogue marks `model` as a free one."""
-        return bool(model) and model in (self.free_models or ())
+        if not model or not self.free_models:
+            return False
+        if model in self.free_models:
+            return True
+        low = str(model).strip().lower()
+        if not low:
+            return False
+        return any(str(entry).strip().lower() == low
+                   for entry in self.free_models)
 
     def credit_limit_reached(self):
         """True when today's counted spend reached the daily credit limit.
@@ -2162,6 +2266,7 @@ class Account(object):
                 headers["X-No-Enterprise-Id"] = "1"
             if self.realm == "cn":
                 headers["X-Product"] = "SaaS"
+                headers.update(wb_identity.client_identity_headers(self.realm))
             # 官方 CLI 全包没有设备 token 逻辑，CLI 身份一律不发。
             device_token = self._device_token() if not self.is_cli_identity() else ""
             if device_token:
@@ -2224,12 +2329,12 @@ class Account(object):
         """Optional X-Device-Token: account value, then literal, then file."""
         token = str(getattr(self, "device_token", "") or "").strip()
         if token:
-            return token
+            return sanitize_header_value(token)
         directory = (getattr(self, "accounts_dir", "")
                      or (os.path.dirname(self.path) if self.path else ""))
         if not directory:
             return ""
-        return resolve_device_token(directory)
+        return sanitize_header_value(resolve_device_token(directory))
 
     def sync_nickname(self):
         """Manual web-console nickname refresh.
@@ -2283,6 +2388,7 @@ class Account(object):
             # False 而不是把 token_expired 置 True：这类账号按定义就是长期
             # 有效，标成「过期」会把一个健康的号踢出池子并要求重新登录。
             return False
+        self.refresh_token = sanitize_refresh_token(self.refresh_token)
         if not self.refresh_token:
             self.token_expired = True
             self._set_last_error("no refresh token; sign in again")
@@ -2303,6 +2409,7 @@ class Account(object):
             "X-CodeBuddy-Request": "1",
             "Accept-Language": "en-US" if self.realm == "intl" else "zh-CN",
         }
+        headers.update(wb_identity.client_identity_headers(self.realm))
         if self.enterprise_id:
             headers["X-Enterprise-Id"] = self.enterprise_id
         try:
@@ -2310,7 +2417,7 @@ class Account(object):
                                 proxy=self.proxy)
         except Exception as exc:
             err_msg = str(exc)
-            if "401" in err_msg or "Authorization" in err_msg or "Unauthorized" in err_msg:
+            if _auth_failure_text(err_msg):
                 self.token_expired = True
                 self._set_last_error("登录已过期 (HTTP 401)，请重新登录")
             else:
@@ -3329,7 +3436,7 @@ class Account(object):
     def _fetch_credits_cn_detailed(self):
         cfg = get_realm_config(self.realm)
         headers = self.headers(purpose="billing")
-        headers["X-Client-Platform"] = "web"
+        wb_identity.apply_non_desktop_platform(headers, "web")
         base_billing = cfg["billing_upstream"]
 
         # 1. 套餐概览
@@ -3339,10 +3446,10 @@ class Account(object):
                               timeout=15, proxy=self.proxy)
         except Exception as exc:
             err_str = str(exc)
-            if "401" in err_str or "Authorization" in err_str or "Unauthorized" in err_str:
+            if _auth_failure_text(err_str):
                 if self.refresh_token and self.refresh():
                     headers = self.headers(purpose="billing")
-                    headers["X-Client-Platform"] = "web"
+                    wb_identity.apply_non_desktop_platform(headers, "web")
                     try:
                         s_res = http_json(summary_url, data=b"{}", method="POST", headers=headers,
                                           timeout=15, proxy=self.proxy)
@@ -3495,7 +3602,7 @@ class Account(object):
                             timeout=30, proxy=self.proxy)
         except Exception as exc:
             err_str = str(exc)
-            if "401" in err_str or "Authorization" in err_str or "Unauthorized" in err_str:
+            if _auth_failure_text(err_str):
                 if self.refresh_token and self.refresh():
                     try:
                         headers = self.headers(purpose="billing")
@@ -3601,7 +3708,7 @@ class Account(object):
                 else ENTERPRISE_USAGE_PATH)
         url = cfg["billing_upstream"] + path
         headers = self.headers(purpose="billing")
-        headers["X-Client-Platform"] = "web"
+        wb_identity.apply_non_desktop_platform(headers, "web")
         try:
             res = http_json(url, data=b"{}", method="POST", headers=headers,
                             timeout=15, proxy=self.proxy)
@@ -3734,7 +3841,7 @@ class Account(object):
         if headers is None:
             headers = self.headers(purpose="billing")
         headers = dict(headers)
-        headers["X-Client-Platform"] = "web"
+        wb_identity.apply_non_desktop_platform(headers, "web")
         url = get_realm_config(self.realm)["billing_upstream"] + RESOURCE_SUMMARY_PATH
         try:
             res = http_json(url, data=b"{}", method="POST", headers=headers,
@@ -3869,7 +3976,7 @@ class Account(object):
             self.restricted_until = 0.0
         return 0.0
 
-    def note_balance_cooled(self, message="insufficient credits"):
+    def note_balance_cooled(self, message="insufficient credits", detail=None):
         """402 / out of credits: park until the next local 04:00.
 
         A short cooldown would hand the empty account out again minutes
@@ -3881,6 +3988,8 @@ class Account(object):
         until = next_local_4am()
         with self._throttle_lock:
             self.last_error = str(message)[:200]
+            if detail:
+                self.last_error_detail = str(detail)[:2000]
             self.balance_until = max(self.balance_until, until)
         return until
 
@@ -4157,6 +4266,9 @@ def http_error_message(exc, detail, limit=None):
     return "HTTP %s (%s%s): %s" % (code, AUTH_CHALLENGE_MARK, challenge, body)
 
 
+_HTTP_401_RE = re.compile(r"(?<![0-9a-zA-Z])401(?![0-9a-zA-Z])")
+
+
 def _auth_failure_text(text):
     """True for a credential-shaped 401, not an intermediate proxy page.
 
@@ -4176,8 +4288,12 @@ def _auth_failure_text(text):
         return True
     if "<html" in lower:
         return False
-    return ("401" in lower or "unauthorized" in lower or "authorization" in lower
-            or "token expired" in lower)
+    return bool(
+        _HTTP_401_RE.search(lower)
+        or "unauthorized" in lower
+        or "authorization" in lower
+        or "token expired" in lower
+    )
 
 
 def _human_left(seconds):
@@ -4218,11 +4334,70 @@ class SessionAffinity(object):
     """
 
     def __init__(self, ttl=7200, max_entries=5000, history=3):
-        self.ttl = ttl
+        self.ttl = max(0.001, float(ttl))
         self.max_entries = max_entries
         self.history = max(1, int(history))
         self.bindings = {}
+        self._dirty = False
         self._lock = threading.Lock()
+    def set_ttl(self, ttl):
+        """Update the sliding binding TTL in seconds."""
+        with self._lock:
+            self.ttl = max(0.001, float(ttl))
+    def mark_dirty(self):
+        with self._lock:
+            self._dirty = True
+    def export_state(self, now=None, force=False):
+        """Serialize live bindings for snapshot persistence; returns None if clean."""
+        now = time.time() if now is None else now
+        with self._lock:
+            if not force and not self._dirty:
+                return None
+            out = {}
+            for key, entries in self.bindings.items():
+                live = [[uid, round(float(exp), 2)] for uid, exp in (entries or ()) if exp > now]
+                if live:
+                    out[key] = live[:self.history]
+            self._dirty = False
+            return out
+    def import_state(self, bindings_map, valid_uids=None, now=None):
+        """Merge persisted unexpired bindings into memory without overwriting active keys."""
+        if not isinstance(bindings_map, dict):
+            return 0
+        now = time.time() if now is None else now
+        restored = 0
+        with self._lock:
+            for key, entries in bindings_map.items():
+                if len(self.bindings) >= self.max_entries:
+                    break
+                if not isinstance(key, str) or not key or not isinstance(entries, list):
+                    continue
+                if key in self.bindings:
+                    continue
+                live = []
+                seen = set()
+                for item in entries:
+                    if not isinstance(item, (list, tuple)) or len(item) != 2:
+                        continue
+                    uid = str(item[0] or "")
+                    if not uid or uid in seen:
+                        continue
+                    if valid_uids is not None and uid not in valid_uids:
+                        continue
+                    try:
+                        exp = float(item[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if exp <= now:
+                        continue
+                    seen.add(uid)
+                    live.append((uid, exp))
+                    if len(live) >= self.history:
+                        break
+                if live:
+                    self.bindings[key] = live
+                    restored += 1
+            return restored
     def _live(self, key, now):
         """The conversation's unexpired entries, dropping the rest in place."""
         entries = self.bindings.get(key) or []
@@ -4232,6 +4407,17 @@ class SessionAffinity(object):
         else:
             self.bindings.pop(key, None)
         return live
+    def peek(self, key, now=None):
+        """Return the active primary uid for *key* without sliding its TTL."""
+        if not key:
+            return None
+        with self._lock:
+            now = time.time() if now is None else now
+            live = self._live(key, now)
+            if not live:
+                return None
+            return live[0][0]
+
     def get(self, key):
         """The account the last turn went to (slides its expiry), or None."""
         if not key: return None
@@ -4241,6 +4427,7 @@ class SessionAffinity(object):
             if not live: return None
             uid, _exp = live[0]
             live[0] = (uid, now + self.ttl)
+            self._dirty = True
             return uid
     def recent(self, key):
         """Every unexpired account of this conversation, most recent first."""
@@ -4259,6 +4446,142 @@ class SessionAffinity(object):
                        if entry[0] != uid]
             entries.insert(0, (uid, now + self.ttl))
             self.bindings[key] = entries[:self.history]
+            self._dirty = True
+    def replace_key(self, old_key, new_key, uid):
+        """Atomically migrate a Turn-1 key to Turn-2 key without holding two leases."""
+        if not old_key or not new_key or old_key == new_key or not uid:
+            return False
+        now = time.time()
+        with self._lock:
+            existing_new = self._live(new_key, now)
+            if existing_new:
+                return False
+            existing_old = self._live(old_key, now)
+            if existing_old and existing_old[0][0] == uid:
+                self.bindings.pop(old_key, None)
+            entries = [entry for entry in (self.bindings.get(new_key) or [])
+                       if entry[0] != uid]
+            entries.insert(0, (uid, now + self.ttl))
+            self.bindings[new_key] = entries[:self.history]
+            self._dirty = True
+            return True
+    def _primary_counts_locked(self, uid_set=None, now=None):
+        now = time.time() if now is None else now
+        counts = {}
+        stale_keys = []
+        for key, entries in self.bindings.items():
+            if not entries or entries[0][1] <= now:
+                if not entries or all(e[1] <= now for e in entries):
+                    stale_keys.append(key)
+                continue
+            uid = entries[0][0]
+            if uid_set is None or uid in uid_set:
+                counts[uid] = counts.get(uid, 0) + 1
+        for key in stale_keys:
+            self.bindings.pop(key, None)
+        return counts
+    def primary_counts(self, uids=None, now=None):
+        """Return {uid: active_primary_session_count} for live bindings."""
+        uid_set = set(uids) if uids is not None else None
+        with self._lock:
+            return self._primary_counts_locked(uid_set, now=now)
+    def soonest_expiries(self, uids=None, now=None):
+        """Return {uid: min_remaining_seconds} for observability."""
+        now = time.time() if now is None else now
+        uid_set = set(uids) if uids is not None else None
+        earliest = {}
+        with self._lock:
+            for entries in self.bindings.values():
+                if not entries or entries[0][1] <= now:
+                    continue
+                uid, exp = entries[0]
+                if uid_set is not None and uid not in uid_set:
+                    continue
+                rem = max(0, int(exp - now))
+                if uid not in earliest or rem < earliest[uid]:
+                    earliest[uid] = rem
+        return earliest
+    def _select_core_slot_locked(self, session_key, eligible_list, eligible_set,
+                                 max_sessions, inflight, now, allow_evict=True):
+        """Choose target uid (and optional eviction victim) without mutating bindings."""
+        live = self._live(session_key, now)
+        # 仅当当前主绑定（live[0]）仍在 eligible_set 内时免检直接续期；
+        # 历史备用槽（live[1:]）若要升回主绑定，必须遵守目标号 max_sessions 上限。
+        if live and live[0][0] in eligible_set:
+            return live[0][0], None, "renew"
+        counts = self._primary_counts_locked(eligible_set, now=now)
+        warm_set = {uid for uid, _exp in live[1:] if uid in eligible_set}
+        available = [
+            (0 if uid in warm_set else 1, counts.get(uid, 0), idx, uid)
+            for idx, uid in enumerate(eligible_list)
+            if max_sessions <= 0 or counts.get(uid, 0) < max_sessions
+        ]
+        if available:
+            available.sort(key=lambda item: (item[0], item[1], item[2]))
+            return available[0][3], None, "bind"
+        if not allow_evict:
+            return None, None, "no_slot"
+        victim = None
+        for key, entries in self.bindings.items():
+            if key in inflight or key == session_key:
+                continue
+            if not entries or entries[0][1] <= now:
+                continue
+            uid, exp = entries[0]
+            if uid not in eligible_set:
+                continue
+            if victim is None or exp < victim[2]:
+                victim = (key, uid, exp)
+        if victim is None:
+            return None, None, "full_inflight"
+        return victim[1], (victim[0], victim[1]), "evict"
+
+    def plan_core_slot(self, session_key, eligible_uids, max_sessions=10,
+                       inflight_keys=None, now=None, allow_evict=True):
+        """Preview which core uid would be assigned (and whether eviction is needed) without mutating."""
+        if not session_key or not eligible_uids:
+            return None, False
+        now = time.time() if now is None else now
+        eligible_list = list(dict.fromkeys(eligible_uids))
+        eligible_set = set(eligible_list)
+        inflight = set(inflight_keys or ())
+        with self._lock:
+            chosen_uid, evicted, _kind = self._select_core_slot_locked(
+                session_key, eligible_list, eligible_set, max_sessions, inflight,
+                now, allow_evict=allow_evict)
+            return chosen_uid, evicted is not None
+
+    def acquire_core_slot(self, session_key, eligible_uids, max_sessions=10,
+                          inflight_keys=None, now=None, allow_evict=True):
+        """Atomically assign a core account or evict the soonest-expiring idle lease.
+
+        Returns (chosen_uid, evicted_info) where evicted_info is None or
+        (victim_key, victim_uid). Returns (None, None) when every lease on all
+        eligible accounts is currently in-flight or allow_evict=False has no free slot.
+        """
+        if not session_key or not eligible_uids:
+            return None, None
+        now = time.time() if now is None else now
+        eligible_list = list(dict.fromkeys(eligible_uids))
+        eligible_set = set(eligible_list)
+        inflight = set(inflight_keys or ())
+        with self._lock:
+            if len(self.bindings) >= self.max_entries:
+                self.bindings = {k: v for k, v in self.bindings.items()
+                                 if v and v[0][1] > now}
+            chosen_uid, evicted, _kind = self._select_core_slot_locked(
+                session_key, eligible_list, eligible_set, max_sessions, inflight,
+                now, allow_evict=allow_evict)
+            if chosen_uid is None:
+                return None, None
+            if evicted is not None:
+                self.bindings.pop(evicted[0], None)
+            entries = [e for e in (self.bindings.get(session_key) or [])
+                       if e[0] != chosen_uid]
+            entries.insert(0, (chosen_uid, now + self.ttl))
+            self.bindings[session_key] = entries[:self.history]
+            self._dirty = True
+            return chosen_uid, evicted
     def demote(self, key, uid=None):
         """Drop one account from the conversation, keeping the others.
 
@@ -4272,6 +4595,8 @@ class SessionAffinity(object):
         if not key: return
         with self._lock:
             entries = self.bindings.get(key) or []
+            if not entries:
+                return
             if uid is None:
                 entries = entries[1:]
             else:
@@ -4280,10 +4605,299 @@ class SessionAffinity(object):
                 self.bindings[key] = entries
             else:
                 self.bindings.pop(key, None)
+            self._dirty = True
     def unbind(self, key):
         if not key: return
         with self._lock:
-            self.bindings.pop(key, None)
+            if self.bindings.pop(key, None) is not None:
+                self._dirty = True
+
+
+def core_idle_rotate_enabled():
+    """Return False when WB_CORE_IDLE_ROTATE=0 disables active core draining/rotation."""
+    raw = os.environ.get("WB_CORE_IDLE_ROTATE", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def core_rotate_thresholds():
+    """Return ``(min_diff, min_ratio)`` hysteresis thresholds for core rotation."""
+    try:
+        min_diff = max(0.0, float(os.environ.get("WB_CORE_ROTATE_MIN_DIFF", "300")))
+    except (TypeError, ValueError):
+        min_diff = 300.0
+    try:
+        min_ratio = max(0.0, min(1.0, float(os.environ.get("WB_CORE_ROTATE_MIN_RATIO", "0.25"))))
+    except (TypeError, ValueError):
+        min_ratio = 0.25
+    return min_diff, min_ratio
+
+
+def is_ephemeral_affinity_key(session_key):
+    """True for msgstat-* one-shot sharding keys that should leave draining cores."""
+    return bool(session_key and str(session_key).startswith("msgstat-"))
+
+
+def build_core_priority_spec(uid, *, remain=None, reserve=0.0, in_expiring=False,
+                             expiring_days=None, expiring_remain=None,
+                             is_pro=False, weight=1):
+    """Normalize account credit/expiry attributes into one comparable core spec.
+
+    Tier order (lower is better):
+      0 = active in-window expiring credits
+      1 = positive known balance above reserve
+      2 = unknown balance (None)
+      3 = depleted or at/below reserve
+    """
+    reserve_f = float(reserve or 0.0)
+    rem_f = None if remain is None else float(remain)
+    exp_days_f = None if expiring_days is None else float(expiring_days)
+    exp_rem_f = None if expiring_remain is None else float(expiring_remain)
+    above_reserve = (rem_f is None) or (rem_f > reserve_f)
+    if in_expiring and above_reserve:
+        tier = 0
+        primary_days = exp_days_f if exp_days_f is not None else float("inf")
+        sort_key = (
+            0, primary_days, -(exp_rem_f or 0.0),
+            -(rem_f if rem_f is not None else 0.0), -int(weight or 1), str(uid or ""),
+        )
+    elif rem_f is not None and rem_f > reserve_f:
+        tier = 1
+        sort_key = (1, float("inf"), 0.0, -rem_f, -int(weight or 1), str(uid or ""))
+    elif rem_f is None:
+        tier = 2
+        sort_key = (2, float("inf"), 0.0, 0.0, -int(weight or 1), str(uid or ""))
+    else:
+        tier = 3
+        sort_key = (3, float("inf"), 0.0, -rem_f, -int(weight or 1), str(uid or ""))
+    return {
+        "uid": str(uid or ""),
+        "tier": tier,
+        "remain": rem_f,
+        "reserve": reserve_f,
+        "expiring_days": exp_days_f,
+        "expiring_remain": exp_rem_f,
+        "is_pro": bool(is_pro),
+        "weight": int(weight or 1),
+        "sort_key": sort_key,
+    }
+
+
+def core_crosses_hysteresis(core_spec, standby_spec, min_diff=300.0, min_ratio=0.25,
+                            high_watermark=None):
+    """True when *standby_spec* beats *core_spec* cleanly across anti-churn hysteresis."""
+    if standby_spec is None or core_spec is None:
+        return False
+    if standby_spec["sort_key"] >= core_spec["sort_key"]:
+        return False
+    c_tier, s_tier = core_spec["tier"], standby_spec["tier"]
+    c_rem, s_rem = core_spec["remain"], standby_spec["remain"]
+    if s_tier == 0 and c_tier != 0:
+        min_exp_floor = max(20.0, float(standby_spec.get("reserve", 0.0) or 0.0) + 10.0)
+        eff_bal = s_rem if s_rem is not None else standby_spec.get("expiring_remain")
+        if eff_bal is not None and eff_bal < min_exp_floor:
+            return False
+        return True
+    if s_tier == 0 and c_tier == 0:
+        c_days, s_days = core_spec["expiring_days"], standby_spec["expiring_days"]
+        if c_days is not None and s_days is not None and s_days + 1.0 <= c_days:
+            min_ok = max(100.0, (c_rem or 0.0) * 0.5)
+            eff_bal = s_rem if s_rem is not None else standby_spec.get("expiring_remain")
+            return eff_bal is None or eff_bal >= min_ok
+        if s_days is not None and c_days is None:
+            min_ok = max(100.0, (c_rem or 0.0) * 0.5)
+            eff_bal = s_rem if s_rem is not None else standby_spec.get("expiring_remain")
+            return eff_bal is None or eff_bal >= min_ok
+        if s_days is None and c_days is None and s_rem is not None and c_rem is not None:
+            if high_watermark is not None and c_rem >= high_watermark:
+                return False
+            return s_rem >= c_rem + max(float(min_diff), float(s_rem) * float(min_ratio))
+        return False
+    if s_tier == 1 and c_tier in (2, 3):
+        return True
+    if s_tier == 1 and c_tier == 1 and s_rem is not None and c_rem is not None:
+        if high_watermark is not None and c_rem >= high_watermark:
+            return False
+        threshold = max(float(min_diff), float(s_rem) * float(min_ratio))
+        return s_rem >= c_rem + threshold
+    return False
+
+
+def reconcile_core_working_set(current_uids, healthy_by_uid, standby_specs, spec_fn,
+                               idle_fn, has_lease_fn, size, fill_limit=None,
+                               allow_rotate=True, min_pro_slots=0, max_rotations=1,
+                               min_diff=300.0, min_ratio=0.25):
+    """Reconcile a shared core pool with bounded soft-draining and 1:1 idle rotation.
+
+    Returns ``(new_uids, draining_uids, events, gap_filled, rotated_count)``.
+    """
+    events = []
+    size = max(0, int(size or 0))
+    if size <= 0:
+        return [], set(), events, 0, 0
+
+    kept = []
+    seen = set()
+    for uid in current_uids or ():
+        if uid in seen:
+            continue
+        seen.add(uid)
+        if uid in healthy_by_uid:
+            kept.append(uid)
+        else:
+            events.append(("drop_unhealthy", uid[:8]))
+
+    # Lossless shrink when pool shrank or borrowed tail slots became idle.
+    if len(kept) > size:
+        trimmed = list(kept[:size])
+        for uid in kept[size:]:
+            if not has_lease_fn(uid):
+                events.append(("shrink_idle", uid[:8]))
+            else:
+                trimmed.append(uid)
+        kept = trimmed
+
+    # Gap-fill up to target size (honor PRO floor when enabled & standbys exist).
+    gap = max(0, size - len(kept))
+    if fill_limit is not None:
+        gap = min(gap, max(0, int(fill_limit)))
+    avail_standbys = [sp for sp in (standby_specs or ()) if sp["uid"] not in seen]
+    promoted = []
+    if gap > 0 and avail_standbys:
+        if min_pro_slots > 0:
+            cur_pro = sum(1 for u in kept if spec_fn(u)["is_pro"])
+            pro_need = min(gap, max(0, min_pro_slots - cur_pro))
+            if pro_need > 0:
+                chosen_pro = []
+                rest = []
+                for sp in avail_standbys:
+                    if len(chosen_pro) < pro_need and sp["is_pro"]:
+                        chosen_pro.append(sp)
+                    else:
+                        rest.append(sp)
+                promoted.extend(chosen_pro)
+                avail_standbys = rest
+        rem_gap = gap - len(promoted)
+        if rem_gap > 0 and avail_standbys:
+            promoted.extend(avail_standbys[:rem_gap])
+            avail_standbys = avail_standbys[rem_gap:]
+        for sp in promoted:
+            uid = sp["uid"]
+            kept.append(uid)
+            seen.add(uid)
+            rem = sp["remain"]
+            events.append(("promote_fill", "%s (remain=%s)" % (uid[:8], "-" if rem is None else round(rem, 2))))
+
+    draining = set()
+    rotated_count = 0
+    if allow_rotate and kept and avail_standbys:
+        best_standby = avail_standbys[0]
+        known_rems = [spec_fn(u)["remain"] for u in kept if spec_fn(u)["remain"] is not None]
+        known_rems.extend(sp["remain"] for sp in avail_standbys if sp["remain"] is not None)
+        high_watermark = (max(known_rems) * 0.85) if known_rems else None
+
+        lagging = []
+        for idx, uid in enumerate(kept[:size]):
+            sp = spec_fn(uid)
+            if core_crosses_hysteresis(sp, best_standby, min_diff=min_diff,
+                                       min_ratio=min_ratio, high_watermark=high_watermark):
+                lagging.append((uid, idx, sp))
+        if lagging:
+            lagging.sort(key=lambda item: item[2]["sort_key"], reverse=True)
+            base_len = min(size, len(kept))
+            max_draining = min(max(1, size // 3), max(1, base_len // 2))
+            if base_len > 1:
+                max_draining = min(max_draining, base_len - 1)
+            actions_left = max_draining
+            rotations_left = max(0, int(max_rotations))
+            pro_count = sum(1 for u in kept[:size] if spec_fn(u)["is_pro"])
+            pro_standbys = [sp for sp in avail_standbys if sp["is_pro"] and sp["uid"] not in seen]
+            replaced_map = {}
+
+            for uid, _idx, sp in lagging:
+                if actions_left <= 0:
+                    break
+                need_pro_preserve = (min_pro_slots > 0 and sp["is_pro"] and pro_count <= min_pro_slots)
+                # Pick matching standby (must preserve PRO floor if removing a floor PRO account).
+                st = None
+                for cand_sp in (pro_standbys if need_pro_preserve else avail_standbys):
+                    if cand_sp["uid"] in seen:
+                        continue
+                    if core_crosses_hysteresis(sp, cand_sp, min_diff=min_diff,
+                                               min_ratio=min_ratio, high_watermark=high_watermark):
+                        st = cand_sp
+                        break
+                if st is None:
+                    continue
+                if rotations_left > 0 and idle_fn(uid):
+                    replaced_map[uid] = st["uid"]
+                    seen.add(st["uid"])
+                    if sp["is_pro"] and not st["is_pro"]:
+                        pro_count -= 1
+                    elif (not sp["is_pro"]) and st["is_pro"]:
+                        pro_count += 1
+                    rotations_left -= 1
+                    actions_left -= 1
+                    rotated_count += 1
+                    old_rem = "-" if sp["remain"] is None else round(sp["remain"], 2)
+                    new_rem = "-" if st["remain"] is None else round(st["remain"], 2)
+                    events.append((
+                        "rotate_idle",
+                        "%s(remain=%s)->%s(remain=%s)" % (uid[:8], old_rem, st["uid"][:8], new_rem),
+                    ))
+                else:
+                    draining.add(uid)
+                    actions_left -= 1
+            if replaced_map:
+                kept = [replaced_map.get(u, u) for u in kept]
+
+    # Borrowed overflow tail slots (kept[size:]) route as soft-draining until idle shrink.
+    if len(kept) > size:
+        draining.update(kept[size:])
+
+    return kept, draining, events, len(promoted), rotated_count
+
+
+def merge_legacy_core_slots(raw_slots, base_key_fn, valid_uids, affinity, size, priority_key_fn):
+    """Converge multi-model ``core_slots`` into node-shared base keys cleanly.
+
+    Preserves accounts holding active leases first, fills up to *size* by live
+    priority, and retains any excess active-bound accounts at the tail so they
+    drain losslessly without breaking KV affinity.
+    """
+    merged_buckets = {}
+    for item in raw_slots or ():
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        key_parts, uids = item
+        if not isinstance(key_parts, (list, tuple)) or len(key_parts) != 3:
+            continue
+        if not isinstance(uids, list):
+            continue
+        base_key = base_key_fn(key_parts)
+        bucket = merged_buckets.setdefault(base_key, [])
+        for raw_uid in uids:
+            uid = str(raw_uid or "")
+            if uid and uid in valid_uids and uid not in bucket:
+                bucket.append(uid)
+
+    out = {}
+    for base_key, uids in merged_buckets.items():
+        if not uids:
+            continue
+        counts = affinity.primary_counts(uids)
+        active = [u for u in uids if counts.get(u, 0) > 0]
+        idle = [u for u in uids if counts.get(u, 0) == 0]
+        active.sort(key=lambda u: (-counts.get(u, 0), priority_key_fn(u)))
+        idle.sort(key=priority_key_fn)
+        ordered = active + idle
+        # Keep at least `size` members plus any extra active-bound accounts.
+        if len(ordered) > size:
+            head = ordered[:size]
+            extra_active = [u for u in ordered[size:] if counts.get(u, 0) > 0]
+            ordered = head + extra_active
+        if ordered:
+            out[base_key] = ordered
+    return out
 
 def _realm_limit(values, realm):
     """One guard's value for an account's realm.
@@ -4323,12 +4937,30 @@ class CreditsRefresher(threading.Thread):
     refresh age settles a little above the TTL. That is the intended trade:
     the preference is measured in days, so a few extra hours of drift is worth
     far less than the calls it saves.
+
+    The first tick after a start is the one exception to the half-hour rhythm:
+    it fires after FIRST_TICK_DELAY (20s) instead of a full interval, because a
+    restart would otherwise serve a stale on-disk snapshot for the whole first
+    tick. One refresh of a CN account is 3-6 billing requests in the normal case
+    (summary + free/paid package pages + check-in probe), not a single call, so
+    each process start spends roughly one extra refresh's worth. The
+    steady-state cap of 48 refreshes a day is unchanged; a deployment that
+    restarts often should read this constant as "restart frequency buys billing
+    calls", not as a free change.
     """
 
-    def __init__(self, pool, interval_seconds=1800):
+    def __init__(self, pool, interval_seconds=1800, warm_start=None, warm_gap=2.0):
         super().__init__(daemon=True, name="credits-refresher")
         self.pool = pool
         self.interval_seconds = max(60.0, float(interval_seconds))
+        # 启动后第一轮刷全部账号，而不是只刷一个。余额是调度与保留线的输入，
+        # 而重启时内存里只有磁盘上那份可能几小时前的快照；只刷一个账号意味着
+        # 其余账号仍按旧余额放行请求。整个过程跑在本线程里，服务不等它。
+        if warm_start is None:
+            raw = os.environ.get("WB_CREDITS_WARM_START", "1").strip().lower()
+            warm_start = raw not in ("0", "false", "no", "off")
+        self.warm_start = bool(warm_start)
+        self.warm_gap = max(0.0, float(warm_gap))
         self.last_run = None
         self.last_uid = None
         self.last_error = None
@@ -4392,6 +5024,33 @@ class CreditsRefresher(threading.Thread):
                 chosen, chosen_age = account, age
         return chosen
 
+    def _refresh_account(self, account, now=None):
+        """Refresh one account and record the outcome; returns its uid or None."""
+        try:
+            result = account.fetch_credits()
+        except Exception as exc:
+            result = {"ok": False, "error": str(exc)}
+        if not isinstance(result, dict) or not result.get("ok"):
+            error = (result or {}).get("error") or "unknown error"
+            self._parked[account.uid] = \
+                (time.time() if now is None else now) + self._failed_cooldown
+            self.last_error = str(error)
+            self.log("刷新 %s 积分失败，暂缓一小时: %s"
+                     % (account.uid[:8], error))
+            return None
+        self.last_run = time.time() if now is None else now
+        self.last_uid = account.uid
+        self.last_error = None
+        self.log("已刷新 %s 的积分（%s）"
+                 % (account.uid[:8], (account.credits or {}).get("updated_iso")))
+        tier = result.get("tier") if isinstance(result, dict) else None
+        if isinstance(tier, dict):
+            self.log("已读取 %s 的账号档位：%s%s"
+                     % (account.uid[:8],
+                        "付费" if tier.get("paid") else "免费",
+                        (" · " + tier["package"]) if tier.get("package") else ""))
+        return account.uid
+
     def refresh_once(self, now=None):
         """Refresh one stale account; returns its uid, or None when none was due."""
         ttl = self.ttl_seconds()
@@ -4401,39 +5060,65 @@ class CreditsRefresher(threading.Thread):
             account = self.stalest_account(ttl, now=now)
             if account is None:
                 return None
-            try:
-                result = account.fetch_credits()
-            except Exception as exc:
-                result = {"ok": False, "error": str(exc)}
-            if not isinstance(result, dict) or not result.get("ok"):
-                error = (result or {}).get("error") or "unknown error"
-                self._parked[account.uid] = \
-                    (time.time() if now is None else now) + self._failed_cooldown
-                self.last_error = str(error)
-                self.log("刷新 %s 积分失败，暂缓一小时: %s"
-                         % (account.uid[:8], error))
-                return None
-            self.last_run = time.time() if now is None else now
-            self.last_uid = account.uid
-            self.last_error = None
-            self.log("已刷新 %s 的积分（%s）"
-                     % (account.uid[:8], (account.credits or {}).get("updated_iso")))
-            tier = result.get("tier") if isinstance(result, dict) else None
-            if isinstance(tier, dict):
-                self.log("已读取 %s 的账号档位：%s%s"
-                         % (account.uid[:8],
-                            "付费" if tier.get("paid") else "免费",
-                            (" · " + tier["package"]) if tier.get("package") else ""))
-            return account.uid
+            return self._refresh_account(account, now=now)
+
+    def warm_sweep(self, now=None):
+        """Refresh every eligible account once, paced; returns how many ran.
+
+        Runs on the refresher thread, so the server keeps serving while the
+        balances catch up. Without it the first tick fixes one account and the
+        rest keep the on-disk snapshot until their turn comes - hours later on
+        a larger pool - while the reserve guard reads those stale numbers.
+        """
+        if not self.warm_start or self.ttl_seconds() <= 0:
+            return 0
+        with self.pool._lock:
+            accounts = [a for a in self.pool.accounts
+                        if a.enabled and a.access_token
+                        and not getattr(a, "account_banned", False)
+                        and not getattr(a, "is_api_key", False)]
+        stamp = time.time() if now is None else now
+        done = 0
+        for index, account in enumerate(accounts):
+            if self._stop_event.is_set():
+                break
+            if index and self.warm_gap > 0:
+                if self._stop_event.wait(timeout=self.warm_gap):
+                    break
+            if self._stop_event.is_set():
+                break
+            with self._lock:
+                if self._parked.get(account.uid, 0) > stamp:
+                    continue
+                self._refresh_account(account, now=now)
+                done += 1
+        self.log("启动预热：已刷新 %d/%d 个账号" % (done, len(accounts)))
+        return done
+
+    #: 启动后第一次 tick 的等待时间（短延迟避开首屏/登录抢同一出口，之后恢复常规节拍）。
+    FIRST_TICK_DELAY = 20.0
 
     def run(self):
+        # 第一轮用最短延迟：重启后磁盘上的快照可能已经超过 TTL，等满一个
+        # interval_seconds 就意味着面板长期停在旧数字。
+        delay = min(self.FIRST_TICK_DELAY, self.interval_seconds)
+        warmed = False
         while not self._stop_event.is_set():
-            self._wake.wait(timeout=self.interval_seconds)
+            self._wake.wait(timeout=delay)
+            delay = self.interval_seconds
             if self._stop_event.is_set():
                 break
             self._wake.clear()
             try:
-                self.refresh_once()
+                # 首次 tick 刷全部账号；关闭预热时保留旧的首轮单账号刷新，
+                # 否则关闭预热会连原来的第一次刷新都跳过。
+                # 整个过程只在本线程里跑，服务不等它完成。
+                if not warmed and self.warm_start:
+                    warmed = True
+                    self.warm_sweep()
+                else:
+                    warmed = True
+                    self.refresh_once()
             except Exception as exc:
                 self.last_error = str(exc)
                 self.log("刷新循环异常: %s" % exc)
@@ -4491,6 +5176,21 @@ class AccountPool(object):
         # uid 排序表的缓存：池成员没变就直接复用，变了重建（见 _page_ranks）。
         self._page_order_cache = None
         self.affinity = SessionAffinity()
+        # 核心账号池与租约配额控制（0 = 关闭，维持全池轮询兼容行为）
+        self._core_size = 0
+        self._core_max_sessions = 10
+        self._core_ttl_seconds = 1800
+        self._core_slots = {}          # (realm, scope, "") -> list[uid]
+        self._core_draining = {}       # slot_key -> set[uid] (derived soft-draining members)
+        self._core_cursor = 0
+        self._core_evictions = 0
+        self._core_promotions = 0
+        self._core_drops = []          # 最近淘汰/补位记录（仅观测）
+        self._core_dirty = False
+        self._core_budget = threading.local()
+        self._inflight_keys_fn = None
+        self._account_inflight_fn = None
+        self._stale_wake_hook = None
 
     def load(self):
         with self._lock:
@@ -4509,6 +5209,7 @@ class AccountPool(object):
                     self.accounts.append(account)
             self.apply_reserve_credits()
             self.apply_expiring_window()
+            self.apply_core_pool()
             # 6004 的恢复时间跨重启有效：把还在恢复时间内的组合重新挂成模型
             # 冷却，否则重启会把它们重新放出去，直到下次撞 429 才又停。
             self.restore_model_caps()
@@ -4628,6 +5329,7 @@ class AccountPool(object):
             self.apply_proxy_slots()
             self.apply_reserve_credits()
             self.apply_expiring_window()
+            self.apply_core_pool()
             return account
 
     def remove(self, uid):
@@ -4636,6 +5338,16 @@ class AccountPool(object):
             if account is None: return False
             account.delete()
             self.accounts.remove(account)
+            for key, uids in list(self._core_slots.items()):
+                if uid in uids:
+                    new_uids = [u for u in uids if u != uid]
+                    if new_uids:
+                        self._core_slots[key] = new_uids
+                    else:
+                        self._core_slots.pop(key, None)
+                    self._core_dirty = True
+            for dset in self._core_draining.values():
+                dset.discard(uid)
             return True
 
     def preview_import_rows(self, rows, realm=None, overwrite=False):
@@ -4858,6 +5570,460 @@ class AccountPool(object):
             for account in self.accounts:
                 account.expiring_window_days = _realm_limit(values, account.realm)
         return values
+
+    def apply_core_pool(self, size=None, max_sessions=None, ttl_minutes=None):
+        """Synchronize core working-set configuration and sliding session TTL."""
+        import wb_settings
+
+        if size is None:
+            size = wb_settings.core_pool_size(self.dir)
+        if max_sessions is None:
+            max_sessions = wb_settings.core_max_sessions(self.dir)
+        if ttl_minutes is None:
+            ttl_minutes = wb_settings.core_session_ttl_minutes(self.dir)
+        size = max(0, int(size or 0))
+        max_sessions = max(0, int(max_sessions or 0))
+        ttl_seconds = max(60, int(ttl_minutes or 30) * 60)
+        expected_ttl = 7200 if size <= 0 else ttl_seconds
+        with self._lock:
+            unchanged = (
+                self._core_size == size
+                and self._core_max_sessions == max_sessions
+                and self._core_ttl_seconds == ttl_seconds
+                and self.affinity.ttl == expected_ttl
+                and (size > 0 or not self._core_slots)
+            )
+            if not unchanged:
+                self._core_size = size
+                self._core_max_sessions = max_sessions
+                self._core_ttl_seconds = ttl_seconds
+                if size <= 0:
+                    if self._core_slots:
+                        self._core_dirty = True
+                    self._core_slots = {}
+                    self._core_draining = {}
+                    self.affinity.set_ttl(7200)
+                else:
+                    self.affinity.set_ttl(ttl_seconds)
+        return {
+            "core_pool_size": size,
+            "core_max_sessions": max_sessions,
+            "core_session_ttl_minutes": ttl_seconds // 60,
+        }
+
+    @contextlib.contextmanager
+    def promotion_budget(self, limit=2):
+        """Limit standby-account promotions within one request retry loop."""
+        prev = getattr(self._core_budget, "remaining", None)
+        self._core_budget.remaining = [max(0, int(limit))] if limit is not None else None
+        try:
+            yield
+        finally:
+            self._core_budget.remaining = prev
+
+    def _append_core_event_locked(self, kind, detail):
+        """Append one core event while self._lock is already held."""
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        self._core_drops.append("[%s] %s: %s" % (stamp, kind, detail))
+        if len(self._core_drops) > 20:
+            self._core_drops = self._core_drops[-20:]
+
+    def _record_core_event(self, kind, detail):
+        with self._lock:
+            self._append_core_event_locked(kind, detail)
+
+    @staticmethod
+    def _known_remain(account):
+        credits = getattr(account, "credits", None)
+        if not isinstance(credits, dict):
+            return None
+        raw = credits.get("remain")
+        if raw is None:
+            return None
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def _core_account_spec(self, account, now=None):
+        """Build normalized priority spec for an Account (lower sort_key is better)."""
+        reserve = int(getattr(account, "reserve_credits", 0) or 0)
+        with account._balance_lock:
+            remain = self._known_remain(account)
+            live = account._live_expiring_packages(now=now)
+        exp_days = live[0][0] if live else None
+        exp_rem = live[0][1] if live else None
+        try:
+            window = int(getattr(account, "expiring_window_days", 0) or 0)
+        except (TypeError, ValueError):
+            window = 0
+        in_exp = bool(window > 0 and exp_days is not None and exp_days <= window)
+        return build_core_priority_spec(
+            account.uid,
+            remain=remain,
+            reserve=reserve,
+            in_expiring=in_exp,
+            expiring_days=exp_days,
+            expiring_remain=exp_rem,
+            is_pro=bool(getattr(account, "is_paid_user", False)),
+            weight=int(getattr(account, "weight", 1) or 1),
+        )
+
+    def _core_candidate_rank(self, account, require_pro=False):
+        """Rank candidates for core promotion: PRO capability -> soonest expiring -> highest credit."""
+        spec = self._core_account_spec(account)
+        pro_score = 1 if (not require_pro or spec["is_pro"]) else 0
+        # Return tuple ordered such that higher tuple = higher priority (reverse=True compatible).
+        sk = spec["sort_key"]
+        return (
+            pro_score,
+            -sk[0],               # tier: lower tier value -> higher rank
+            -sk[1],               # earlier expiring days -> higher rank (-inf becomes +inf > finite)
+            -sk[2],               # larger expiring remain -> higher rank
+            -sk[3],               # larger total remain -> higher rank
+            -sk[4],               # larger manual weight -> higher rank
+        )
+
+    def _core_slot_key(self, realm, scope, model=None):
+        """Node-shared core slot key per ``(realm, scope)`` regardless of model."""
+        return (str(realm or ""), str(scope or ""), "")
+
+    def _account_inflight_map(self):
+        fn = self._account_inflight_fn
+        if not callable(fn):
+            return {}
+        try:
+            data = fn() or {}
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _account_base_healthy(acc):
+        """Account-level health independent of reserve_credits and per-model caps."""
+        return not (
+            acc.account_banned
+            or not acc.enabled
+            or not acc.access_token
+            or getattr(acc, "token_expired", False)
+            or acc.throttle_wait(model=None) > 0
+            or acc.daily_limit_blocked()
+        )
+
+    def _sync_core_slots_state(self, snapshot, realm, scope, model=None):
+        """Reconcile the node-shared core working set and bounded draining set.
+
+        Returns ``(core_accounts, draining_uids)`` without calling network
+        refreshes under lock.
+        """
+        if int(getattr(self, "_core_size", 0) or 0) <= 0:
+            return [], set()
+        slot_key = self._core_slot_key(realm, scope, model=model)
+        by_uid = {a.uid: a for a in snapshot if a.uid}
+        now = time.time()
+        inflight_map = self._account_inflight_map()
+
+        ready_base = {}
+        remains = {}
+        reserve_val = {}
+        reserve_blocked = {}
+        specs = {}
+        has_higher_standby = False
+        has_any_pro = False
+        for acc in snapshot:
+            uid = acc.uid
+            if not uid:
+                continue
+            ok_base = self._account_base_healthy(acc)
+            ready_base[uid] = ok_base
+            rem = self._known_remain(acc)
+            remains[uid] = rem
+            reserve = int(getattr(acc, "reserve_credits", 0) or 0)
+            reserve_val[uid] = reserve
+            reserve_blocked[uid] = acc.reserve_blocked(model)
+            sp = self._core_account_spec(acc, now=now)
+            specs[uid] = sp
+            if ok_base and rem is not None and rem > reserve:
+                has_higher_standby = True
+            if ok_base and sp["is_pro"] and not reserve_blocked[uid]:
+                has_any_pro = True
+
+        budget = getattr(self._core_budget, "remaining", None)
+        allow_rotate = core_idle_rotate_enabled()
+        min_diff, min_ratio = core_rotate_thresholds()
+        wake_needed = False
+        with self._lock:
+            size = int(getattr(self, "_core_size", 0) or 0)
+            if size <= 0:
+                return [], set()
+            prev_uids = list(self._core_slots.get(slot_key, ()))
+            had_prev = bool(prev_uids)
+
+            healthy_by_uid = {}
+            for uid, acc in by_uid.items():
+                if not ready_base.get(uid):
+                    continue
+                rem = remains.get(uid)
+                res = reserve_val.get(uid, 0)
+                low_credit = (
+                    res > 0
+                    and rem is not None
+                    and rem <= res
+                    and (reserve_blocked.get(uid) or has_higher_standby)
+                )
+                if not low_credit:
+                    healthy_by_uid[uid] = acc
+
+            prev_set = set(prev_uids)
+            standby_specs = sorted(
+                (specs[uid] for uid in healthy_by_uid if uid not in prev_set),
+                key=lambda s: s["sort_key"],
+            )
+
+            all_uids_for_counts = list(dict.fromkeys(list(prev_uids) + [s["uid"] for s in standby_specs]))
+            counts = self.affinity.primary_counts(all_uids_for_counts, now=now) if all_uids_for_counts else {}
+            fill_limit = budget[0] if (had_prev and budget is not None) else None
+            # Keep 1..2 PRO floor slots on production pools (size >= 5) when healthy PRO accounts exist.
+            min_pro_slots = min(2, size // 5) if (size >= 5 and has_any_pro) else 0
+            # Never perform active 1:1 idle rotation if an exhausted error-retry budget is active.
+            max_rotations = 0 if (budget is not None and budget[0] <= 0) else 1
+
+            new_uids, draining, events, gap_filled, rotated_count = reconcile_core_working_set(
+                prev_uids,
+                healthy_by_uid,
+                standby_specs,
+                spec_fn=lambda u: specs[u],
+                idle_fn=lambda u: counts.get(u, 0) == 0 and inflight_map.get(u, 0) == 0,
+                has_lease_fn=lambda u: counts.get(u, 0) > 0 or inflight_map.get(u, 0) > 0,
+                size=size,
+                fill_limit=fill_limit,
+                allow_rotate=allow_rotate,
+                min_pro_slots=min_pro_slots,
+                max_rotations=max_rotations,
+                min_diff=min_diff,
+                min_ratio=min_ratio,
+            )
+            if had_prev and budget is not None and (gap_filled + rotated_count) > 0:
+                budget[0] = max(0, budget[0] - gap_filled - rotated_count)
+
+            self._core_slots[slot_key] = list(new_uids)
+            self._core_draining[slot_key] = set(draining)
+            added_count = len([u for u in new_uids if u not in prev_set])
+            self._core_promotions += added_count
+            if new_uids != prev_uids or added_count > 0:
+                self._core_dirty = True
+
+            for kind, detail in events:
+                if kind == "drop_unhealthy":
+                    self._append_core_event_locked("exit", "%s (unhealthy)" % detail)
+                elif kind == "shrink_idle":
+                    self._append_core_event_locked("shrink", "%s (idle)" % detail)
+                elif kind in ("promote_fill", "rotate_idle"):
+                    ev_kind = "promote" if kind == "promote_fill" else "rotate_idle"
+                    self._append_core_event_locked(ev_kind, detail)
+
+            for uid in new_uids:
+                if uid not in prev_set:
+                    acc = by_uid.get(uid)
+                    cr = acc.credits if (acc is not None and isinstance(acc.credits, dict)) else {}
+                    upd = cr.get("updated_at")
+                    rem = remains.get(uid)
+                    if rem is None or not isinstance(upd, (int, float)) or (now - upd) > 7200:
+                        wake_needed = True
+
+            new_core = [by_uid[uid] for uid in new_uids if uid in by_uid]
+
+        if wake_needed and callable(self._stale_wake_hook):
+            try:
+                self._stale_wake_hook()
+            except Exception:
+                pass
+        return new_core, set(draining)
+
+    def _sync_core_slots(self, snapshot, realm, scope, model=None):
+        """Maintain the core working set without calling network refreshes under lock."""
+        core_accounts, _draining = self._sync_core_slots_state(
+            snapshot, realm, scope, model=model)
+        return core_accounts
+
+    def _scale_out_core_slot(self, snapshot, realm, scope, model, core_uids,
+                             local_exclude, allowed, max_sessions, session_key,
+                             inflight):
+        """Expand core working set with the highest-credit standby when current core is full."""
+        budget = getattr(self._core_budget, "remaining", None)
+        if budget is not None and budget[0] <= 0:
+            return None
+        standby_uids = [
+            acc.uid for acc in snapshot
+            if acc.uid
+            and acc.uid not in core_uids
+            and acc.uid not in local_exclude
+            and (allowed is None or acc.uid in allowed)
+            and self._account_base_healthy(acc)
+            and acc.ready(model=model, refresh=False)
+        ]
+        if not standby_uids:
+            return None
+        counts = self.affinity.primary_counts(standby_uids)
+        require_pro = bool(model and wb_tiers.requires_pro(model, realm))
+        by_uid = {acc.uid: acc for acc in snapshot if acc.uid}
+        candidates = [
+            by_uid[uid] for uid in standby_uids
+            if max_sessions <= 0 or counts.get(uid, 0) < max_sessions
+        ]
+        if not candidates:
+            return None
+        # 按最高积分排序（同 rank 时优先当前会话数更少的备用号）
+        candidates.sort(
+            key=lambda acc: (
+                self._core_candidate_rank(acc, require_pro=require_pro),
+                -counts.get(acc.uid, 0),
+                acc.uid,
+            ),
+            reverse=True,
+        )
+        slot_key = self._core_slot_key(realm, scope, model=model)
+        for extra in candidates:
+            if not extra.ready(model=model, refresh=True):
+                local_exclude.add(extra.uid)
+                continue
+            # 强制 allow_evict=False 原子占槽，杜绝并发夺占最后一个空位时误驱逐 extra 上已有租约
+            chosen_uid, _evicted = self.affinity.acquire_core_slot(
+                session_key, [extra.uid], max_sessions=max_sessions,
+                inflight_keys=inflight, allow_evict=False)
+            if chosen_uid != extra.uid:
+                continue
+            rem = self._known_remain(extra)
+            with self._lock:
+                cur = list(self._core_slots.get(slot_key, ()))
+                if extra.uid not in cur:
+                    cur.append(extra.uid)
+                    self._core_slots[slot_key] = cur
+                    self._core_promotions += 1
+                    self._core_dirty = True
+                    self._append_core_event_locked("scale_out", "%s (remain=%s)" % (extra.uid[:8], rem))
+            if budget is not None:
+                budget[0] = max(0, budget[0] - 1)
+            return extra
+        return None
+
+    def core_pool_status(self):
+        """Return a read-only observability snapshot of all core pool slots."""
+        with self._lock:
+            size = int(getattr(self, "_core_size", 0) or 0)
+            max_sessions = int(getattr(self, "_core_max_sessions", 10) or 0)
+            ttl_min = max(1, int(getattr(self, "_core_ttl_seconds", 1800) // 60))
+            slots_copy = {k: list(v) for k, v in self._core_slots.items() if v}
+            draining_copy = {k: set(v) for k, v in self._core_draining.items() if v}
+            by_uid = {a.uid: a for a in self.accounts if a.uid}
+            promotions = self._core_promotions
+            evictions = self._core_evictions
+            events = list(self._core_drops)
+        all_uids = list(dict.fromkeys(u for uids in slots_copy.values() for u in uids))
+        counts = self.affinity.primary_counts(all_uids) if all_uids else {}
+        expiries = self.affinity.soonest_expiries(all_uids) if all_uids else {}
+        draining_all = sorted({u for dset in draining_copy.values() for u in dset if u in all_uids})
+        realms = {}
+        for slot_key, uids in slots_copy.items():
+            realm, scope, model = (slot_key + ("",))[:3]
+            base = "%s:%s" % (realm or "default", scope or "all")
+            label = "%s:%s" % (base, model) if model else base
+            dset = draining_copy.get(slot_key, ())
+            realms[label] = [
+                {
+                    "uid": uid,
+                    "remain": self._known_remain(by_uid.get(uid)) if uid in by_uid else None,
+                    "sessions": counts.get(uid, 0),
+                    "max_sessions": max_sessions,
+                    "draining": uid in dset,
+                    "soonest_ttl_sec": expiries.get(uid),
+                }
+                for uid in uids
+            ]
+        return {
+            "enabled": size > 0,
+            "core_pool_size": size,
+            "core_max_sessions": max_sessions,
+            "core_session_ttl_minutes": ttl_min,
+            "promotions": promotions,
+            "evictions": evictions,
+            "draining_uids": draining_all,
+            "realms": realms,
+            "recent_events": events,
+        }
+
+    def mark_core_state_dirty(self):
+        with self._lock:
+            self._core_dirty = True
+        self.affinity.mark_dirty()
+
+    def export_core_state(self, force=False):
+        """Serialize core working sets & live session leases; returns None when clean."""
+        with self._lock:
+            core_dirty = bool(self._core_dirty)
+            slots_list = [
+                [list(key), list(uids)]
+                for key, uids in self._core_slots.items() if uids
+            ]
+            promotions = int(self._core_promotions or 0)
+            evictions = int(self._core_evictions or 0)
+        bindings = self.affinity.export_state(force=(force or core_dirty))
+        if bindings is None and not force and not core_dirty:
+            return None
+        if bindings is None:
+            bindings = self.affinity.export_state(force=True) or {}
+        with self._lock:
+            self._core_dirty = False
+        return {
+            "version": 1,
+            "saved_at": round(time.time(), 2),
+            "core_promotions": promotions,
+            "core_evictions": evictions,
+            "core_slots": slots_list,
+            "bindings": bindings,
+        }
+
+    def restore_core_state(self, state):
+        """Restore core slots & unexpired session affinity from a Redis snapshot."""
+        if not isinstance(state, dict):
+            return {"restored_bindings": 0, "restored_slots": 0}
+        with self._lock:
+            valid_map = {
+                a.uid: a for a in self.accounts
+                if a.uid and a.enabled and not a.account_banned
+            }
+            valid_uids = set(valid_map.keys())
+        restored_bindings = self.affinity.import_state(
+            state.get("bindings"), valid_uids=valid_uids)
+        restored_slots = 0
+        raw_slots = state.get("core_slots") or []
+        with self._lock:
+            size = int(getattr(self, "_core_size", 0) or 0)
+            if size > 0 and isinstance(raw_slots, list):
+                merged = merge_legacy_core_slots(
+                    raw_slots,
+                    base_key_fn=lambda kp: (
+                        str(kp[0] or ""),
+                        "" if str(kp[1] or "") in ("", "all") else str(kp[1] or ""),
+                        "",
+                    ),
+                    valid_uids=valid_uids,
+                    affinity=self.affinity,
+                    size=size,
+                    priority_key_fn=lambda u: self._core_account_spec(valid_map[u])["sort_key"],
+                )
+                for slot_key, cleaned in merged.items():
+                    if cleaned and slot_key not in self._core_slots:
+                        self._core_slots[slot_key] = cleaned
+                        restored_slots += 1
+            if self._core_promotions == 0 and isinstance(state.get("core_promotions"), int):
+                self._core_promotions = max(0, state["core_promotions"])
+            if self._core_evictions == 0 and isinstance(state.get("core_evictions"), int):
+                self._core_evictions = max(0, state["core_evictions"])
+        return {
+            "restored_bindings": restored_bindings,
+            "restored_slots": restored_slots,
+        }
 
     def apply_remaining_weights(self, weights):
         """换上 wb_proxy 算好的 (账号, 模型) 权重表（剩余用量优先调度）。
@@ -5118,6 +6284,258 @@ class AccountPool(object):
                    and a.ready(model=model, refresh=refresh)
                    and (allowed is None or a.uid in allowed))
 
+    def _pick_for_core_session(self, realm=None, session_key=None, exclude=None,
+                               model=None, page=None, allowed=None, scope=None):
+        """Dispatch within the fixed-size core working pool and session lease cap.
+
+        Returns False to fall back to standard allowed-whitelist dispatch when
+        an API key whitelist has zero overlap with the global core pool.
+        """
+        caller_exclude = set(exclude or ())
+        local_exclude = set(caller_exclude)
+        with self._lock:
+            snapshot = [a for a in self.accounts if not realm or a.realm == realm]
+        if scope is not None:
+            snapshot = [a for a in snapshot if wb_pool_scope.in_scope(a, scope)]
+        if not snapshot:
+            return None
+
+        max_sessions = int(getattr(self, "_core_max_sessions", 10) or 0)
+        slot_key = self._core_slot_key(realm, scope, model=model)
+        for _attempt in range(max(1, len(snapshot))):
+            core_accounts, draining_set = self._sync_core_slots_state(
+                snapshot, realm, scope, model=model)
+            pool_view = (
+                [a for a in core_accounts if a.uid in allowed]
+                if allowed is not None else core_accounts
+            )
+            eligible = [
+                a for a in pool_view
+                if a.uid not in local_exclude and a.ready(model=model, refresh=False)
+            ]
+            exclude_hit_core = False
+            using_standby_fallback = False
+            if allowed is not None and not eligible:
+                if any(
+                    a.uid in allowed and a.uid not in local_exclude
+                    and a.ready(model=model, refresh=False)
+                    for a in snapshot
+                ):
+                    return False
+            elif not eligible:
+                exclude_hit_core = any(
+                    a.uid in caller_exclude and a.ready(model=model, refresh=False)
+                    for a in core_accounts
+                )
+                # 共享基座全不可用：若是模型不兼容/冷却/refresh失败等，先受控 scale_out 借备用号；
+                # 若仅因单请求 caller_exclude 跳过健康核心号，跳过 scale_out，仅临时兜底 standby_match[:1]。
+                if session_key and not exclude_hit_core:
+                    scaled = self._scale_out_core_slot(
+                        snapshot, realm, scope, model,
+                        {a.uid for a in core_accounts if a.uid},
+                        local_exclude, allowed, max_sessions, session_key,
+                        tuple(self._inflight_keys_fn() or ()) if callable(self._inflight_keys_fn) else ())
+                    if scaled is not None:
+                        return scaled
+                require_pro = bool(model and wb_tiers.requires_pro(model, realm))
+                standby_match = [
+                    a for a in snapshot
+                    if a.uid not in local_exclude
+                    and (allowed is None or a.uid in allowed)
+                    and a.ready(model=model, refresh=False)
+                ]
+                standby_match.sort(
+                    key=lambda a: (self._core_candidate_rank(a, require_pro=require_pro), a.uid),
+                    reverse=True,
+                )
+                eligible = standby_match[:1]
+                using_standby_fallback = bool(eligible)
+
+            if not eligible:
+                return None
+
+            eligible_by_uid = {a.uid: a for a in eligible}
+            active_eligible = [a for a in eligible if a.uid not in draining_set]
+            draining_eligible = [a for a in eligible if a.uid in draining_set]
+
+            if page is not None and not session_key:
+                # 无 session_key 的分页短请求优先落在 active_eligible（Level 1 -> Level 2），
+                # 避免继续喂养已标为 draining 的低分号。
+                page_candidates = active_eligible or draining_eligible or eligible
+                if len(page_candidates) == 1:
+                    candidate = page_candidates[0]
+                else:
+                    paged = self._page_slice(page_candidates, page)
+                    paged_uids = {a.uid for a in paged}
+                    scoped_eligible = [a for a in page_candidates if a.uid in paged_uids] or page_candidates
+                    candidate = self._rotate_pick(
+                        scoped_eligible, local_exclude, model,
+                        cursor_key=("core", str(realm or ""), page))
+                if candidate is None:
+                    return None
+                if candidate.ready(model=model, refresh=True):
+                    return candidate
+                local_exclude.add(candidate.uid)
+                continue
+
+            if not session_key:
+                pool_no_key = active_eligible or draining_eligible
+                counts = self.affinity.primary_counts([a.uid for a in pool_no_key])
+                with self._lock:
+                    cursor = self._core_cursor % len(pool_no_key)
+                    rotated = pool_no_key[cursor:] + pool_no_key[:cursor]
+                best = min(rotated, key=lambda a: counts.get(a.uid, 0))
+                if best.ready(model=model, refresh=True):
+                    with self._lock:
+                        self._core_cursor = (self._core_cursor + 1) % max(1, len(pool_no_key))
+                    return best
+                local_exclude.add(best.uid)
+                continue
+
+            try:
+                fn = self._inflight_keys_fn
+                inflight = tuple(fn() or ()) if callable(fn) else ()
+            except Exception:
+                inflight = ()
+            core_uid_set = {a.uid for a in core_accounts if a.uid}
+
+            # 0. 老会话续约检查：先无副作用 peek 读取，防止 msgstat-* 在将要迁离 draining 时被误续期。
+            existing_uid = self.affinity.peek(session_key)
+            if existing_uid and existing_uid in eligible_by_uid:
+                if existing_uid not in draining_set or not is_ephemeral_affinity_key(session_key):
+                    pinned = eligible_by_uid[existing_uid]
+                    if not pinned.ready(model=model, refresh=True):
+                        local_exclude.add(existing_uid)
+                        self.affinity.demote(session_key, existing_uid)
+                        continue
+                    with self._lock:
+                        live_slots = set(self._core_slots.get(slot_key, ()))
+                        if using_standby_fallback or existing_uid in live_slots or not core_accounts:
+                            chosen_uid, _ = self.affinity.acquire_core_slot(
+                                session_key, [existing_uid], max_sessions=max_sessions,
+                                inflight_keys=inflight, allow_evict=True)
+                            if chosen_uid == existing_uid:
+                                return pinned
+                    local_exclude.add(existing_uid)
+                    continue
+
+            # Level 1: 在 active_core 内按梯队与游标均摊绑定（不驱逐）
+            with self._lock:
+                cursor = self._core_cursor
+            active_list = active_eligible or []
+            if active_list:
+                c_pos = cursor % len(active_list)
+                rotated_active = [a.uid for a in (active_list[c_pos:] + active_list[:c_pos])]
+            else:
+                rotated_active = []
+
+            if rotated_active:
+                planned_uid, will_evict = self.affinity.plan_core_slot(
+                    session_key, rotated_active, max_sessions=max_sessions,
+                    inflight_keys=inflight, allow_evict=False)
+                if planned_uid and not will_evict:
+                    planned = eligible_by_uid.get(planned_uid)
+                    if planned is not None:
+                        if not planned.ready(model=model, refresh=True):
+                            local_exclude.add(planned_uid)
+                            self.affinity.demote(session_key, planned_uid)
+                            continue
+                        with self._lock:
+                            live_slots = set(self._core_slots.get(slot_key, ()))
+                            live_draining = set(self._core_draining.get(slot_key, ()))
+                            if not (using_standby_fallback or (planned_uid in live_slots and planned_uid not in live_draining)):
+                                pass
+                            else:
+                                chosen_uid, _ = self.affinity.acquire_core_slot(
+                                    session_key, [planned_uid], max_sessions=max_sessions,
+                                    inflight_keys=inflight, allow_evict=False)
+                                if chosen_uid == planned_uid:
+                                    if not using_standby_fallback:
+                                        self._core_cursor = (self._core_cursor + 1) % max(1, len(active_list))
+                                    return planned
+                        # TOCTOU 重试或满槽后继续向 Level 2 / 3 回落
+
+            # Level 2: active_core 全满或不可用时，优先回落复用 draining_core 内健康兼容号（护单 IP）
+            if draining_eligible:
+                d_pos = cursor % len(draining_eligible)
+                rotated_draining = [a.uid for a in (draining_eligible[d_pos:] + draining_eligible[:d_pos])]
+                drain_uid, drain_evict = self.affinity.plan_core_slot(
+                    session_key, rotated_draining, max_sessions=max_sessions,
+                    inflight_keys=inflight, allow_evict=False)
+                if drain_uid and not drain_evict:
+                    drain_acc = eligible_by_uid.get(drain_uid)
+                    if drain_acc is not None:
+                        if not drain_acc.ready(model=model, refresh=True):
+                            local_exclude.add(drain_uid)
+                            self.affinity.demote(session_key, drain_uid)
+                            continue
+                        with self._lock:
+                            live_slots = set(self._core_slots.get(slot_key, ()))
+                            if drain_uid in live_slots:
+                                chosen_uid, _ = self.affinity.acquire_core_slot(
+                                    session_key, [drain_uid], max_sessions=max_sessions,
+                                    inflight_keys=inflight, allow_evict=False)
+                                if chosen_uid == drain_uid:
+                                    return drain_acc
+
+            # Level 3: 核心（含 draining 兜底）全部达到 max_sessions 上限 → 受控扩容借用池外高优备用号
+            if max_sessions > 0 and not exclude_hit_core:
+                scaled = self._scale_out_core_slot(
+                    snapshot, realm, scope, model, core_uid_set, local_exclude,
+                    allowed, max_sessions, session_key, inflight)
+                if scaled is not None:
+                    return scaled
+
+            # Step E: 全池无空位且无扩容号，允许驱逐核心内最早到期的非在飞租约
+            evict_pool = active_list or eligible
+            e_pos = cursor % len(evict_pool)
+            rotated_evict = [a.uid for a in (evict_pool[e_pos:] + evict_pool[:e_pos])]
+            planned_ev_uid, _ = self.affinity.plan_core_slot(
+                session_key, rotated_evict, max_sessions=max_sessions,
+                inflight_keys=inflight, allow_evict=True)
+            if not planned_ev_uid:
+                return None
+            planned_ev = eligible_by_uid.get(planned_ev_uid)
+            if planned_ev is None:
+                return None
+            if not planned_ev.ready(model=model, refresh=True):
+                local_exclude.add(planned_ev_uid)
+                self.affinity.demote(session_key, planned_ev_uid)
+                continue
+            with self._lock:
+                live_slots = set(self._core_slots.get(slot_key, ()))
+                target_list = (
+                    list(rotated_evict)
+                    if (using_standby_fallback or not core_accounts)
+                    else [u for u in rotated_evict if u in live_slots]
+                )
+                if not target_list:
+                    if using_standby_fallback:
+                        local_exclude.add(planned_ev_uid)
+                    continue
+                chosen_uid, evicted = self.affinity.acquire_core_slot(
+                    session_key, target_list, max_sessions=max_sessions,
+                    inflight_keys=inflight, allow_evict=True)
+                if evicted is not None:
+                    self._core_evictions += 1
+                    self._core_dirty = True
+                    self._append_core_event_locked(
+                        "evict", "%s from %s" % (str(evicted[0])[:12], str(evicted[1])[:8]))
+                if chosen_uid is None:
+                    return None
+                chosen = eligible_by_uid.get(chosen_uid)
+                if chosen is not None and chosen_uid == planned_ev_uid:
+                    self._core_cursor = (self._core_cursor + 1) % max(1, len(evict_pool))
+                    return chosen
+            # 如果锁外/锁内发生了候选切换且新候选未经 refresh=True，重新校验
+            if chosen is not None:
+                if chosen.ready(model=model, refresh=True):
+                    return chosen
+                local_exclude.add(chosen_uid)
+                self.affinity.demote(session_key, chosen_uid)
+                continue
+        return None
+
     def pick_for_session(self, realm=None, session_key=None, exclude=None, model=None,
                          page=None, allowed=None, scope=None):
         """Pick the account for one turn of a conversation.
@@ -5136,7 +6554,13 @@ class AccountPool(object):
           pair), so every account of the page keeps a warm copy without piling
           every oversized body onto a single account.
         """
-        exclude = exclude or set()
+        exclude = set(exclude or ())
+        if int(getattr(self, "_core_size", 0) or 0) > 0:
+            picked = self._pick_for_core_session(
+                realm=realm, session_key=session_key, exclude=exclude,
+                model=model, page=page, allowed=allowed, scope=scope)
+            if picked is not False:
+                return picked
         # A page that covers the whole realm is not a page at all: every
         # oversized conversation would rotate through the entire pool and lose
         # its prefix cache every turn (issue #718). Bind it like a normal
@@ -5951,9 +7375,16 @@ def _coerce_account_rows(blob):
     """
     if isinstance(blob, list):
         rows = blob
-    elif isinstance(blob, dict) and isinstance(blob.get("accounts"), list):
-        # Our own export document (or any object carrying an accounts array).
-        rows = blob["accounts"]
+    elif isinstance(blob, dict) and any(
+        isinstance(blob.get(k), list)
+        for k in ("accounts", "data", "list", "items", "results", "auths")
+    ):
+        # Our own export document (or common envelope wrappers carrying an account array).
+        rows = next(
+            blob[k]
+            for k in ("accounts", "data", "list", "items", "results", "auths")
+            if isinstance(blob.get(k), list)
+        )
     elif isinstance(blob, dict):
         # A single account object, or a desktop-app credential
         # ({"account": {...}, "auth": {...}}). Anything else is a wrong shape
@@ -5995,15 +7426,30 @@ def normalise_import_row(row, realm=None):
     # is milliseconds, which normalize_epoch() below converts to seconds.
     if (isinstance(row, dict) and "access_token" in row
             and "accessToken" not in row):
-        row = {
+        mapped = {
             "uid": row.get("uid"),
             "nickname": row.get("nickname") or row.get("email") or "",
             "domain": row.get("domain"),
             "accessToken": row.get("access_token"),
             "refreshToken": row.get("refresh_token"),
             "expiresAt": row.get("expires_at"),
-            "source": "cockpit",
+            "source": row.get("source") or "cockpit",
         }
+        # Preserve import-level overrides (e.g. group) and optional snake/camel metadata.
+        for key in ("realm", "platform", "group"):
+            if row.get(key) not in (None, ""):
+                mapped[key] = row.get(key)
+        ent = row.get("enterpriseId") if row.get("enterpriseId") not in (None, "") else row.get("enterprise_id")
+        if ent not in (None, ""):
+            mapped["enterpriseId"] = ent
+        dev = row.get("deviceToken") if row.get("deviceToken") not in (None, "") else row.get("device_token")
+        if dev not in (None, ""):
+            mapped["deviceToken"] = dev
+        if row.get("tasksEnabled") is not None:
+            mapped["tasksEnabled"] = row.get("tasksEnabled")
+        elif row.get("tasks_enabled") is not None:
+            mapped["tasksEnabled"] = row.get("tasks_enabled")
+        row = mapped
     auth = row.get("auth") if isinstance(row.get("auth"), dict) else None
     profile = row.get("account") if isinstance(row.get("account"), dict) else None
 
@@ -6063,7 +7509,7 @@ def normalise_import_row(row, realm=None):
         "platform": str(pick("platform") or "CLI"),
         "enterpriseId": str(pick("enterpriseId") or ""),
         "accessToken": token,
-        "refreshToken": str(pick("refreshToken") or ""),
+        "refreshToken": sanitize_refresh_token(pick("refreshToken")),
         "deviceToken": str(pick("deviceToken") or pick("device_token") or "").strip(),
         "expiresAt": (0 if api_key
                       else normalize_epoch(pick("expiresAt")) or jwt_exp(token)),

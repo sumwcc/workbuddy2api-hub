@@ -79,12 +79,22 @@ DESKTOP_VERSION_INTL = "5.9.4"
 # 注意 Electron 主进程自己发的旁路请求（msg-center / conversations）UA 是
 # workbuddy-ai/... workbuddy-ai/...，两者不是同一条链路，别照抄错。
 DESKTOP_UA_INTL = "WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0"
-# 国内版桌面端：2026-10-18 两区桌面端实跑（Go 版抓包记录）为 5.8.3、
-# 内置 CLI 2.161.0；第二段按国内版是 WorkBuddy（国际版是 workbuddy-ai）。
-# 本机只装了国际版 5.9.4，CN 的 5.9.4 版本号未能本地复核，沿用旧值。
-DESKTOP_VERSION_CN = "5.8.3"
-DESKTOP_UA_CN = "WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0"
-DESKTOP_CLI_CN = "2.161.0"
+# 国内版桌面端：2026-11-16 对齐官方 CN 5.11.3.43806934 分发包
+# （package.json version / cli/product.json genieVersion / Homebrew cask 一致），
+# 内置 CLI 2.176.0；国际版最新仍为 5.9.4 / CLI 2.165.0，按 realm 拆分不混用。
+DESKTOP_VERSION_CN = "5.11.3"
+DESKTOP_UA_CN = "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0"
+DESKTOP_CLI_CN = "2.176.0"
+
+#: 国内桌面端 5.11.3 随包注入的出站身份三头（按 realm 隔离，国际版停在 5.9.4 不带这层注入）。
+CLIENT_IDENTITY_PLATFORM = "windows"
+CLIENT_IDENTITY_PRODUCT = "WorkBuddy"
+NO_CLIENT_IDENTITY_ENV = "WB2_NO_CLIENT_IDENTITY"
+CLIENT_IDENTITY_HEADERS = (
+    "X-Client-Version",
+    "X-Client-Platform",
+    "X-Client-Product",
+)
 
 #: 官方 CodeBuddy CLI 的版本号：npm 包 @tencent-ai/codebuddy-code 的 package
 #: version。product.json 没有覆盖 platformVersion / productVersion，所以
@@ -213,8 +223,8 @@ _VERSION_OVERRIDES = {}
 
 
 def default_versions():
-    """A copy of the verified default version numbers."""
-    return dict(_VERSION_DEFAULTS)
+    """Default versions shown in the panel, including the CN CLI fallback."""
+    return {**_VERSION_DEFAULTS, "desktop_cli_cn": DESKTOP_CLI_CN}
 
 
 def configure_versions(overrides):
@@ -245,6 +255,37 @@ def desktop_ua(realm):
         cli = _version("desktop_cli")
     product = "WorkBuddy" if realm == "cn" else "workbuddy-ai"
     return "WorkBuddy/%s %s/%s CLI/%s" % (app, product, app, cli)
+
+
+def client_identity_headers(realm):
+    """Return CN desktop X-Client-* identity headers; empty for global or opt-out."""
+    if str(realm or "").strip().lower() != "cn":
+        return {}
+    if os.environ.get(NO_CLIENT_IDENTITY_ENV, "").strip() == "1":
+        return {}
+    return {
+        "X-Client-Version": desktop_version("cn"),
+        "X-Client-Platform": CLIENT_IDENTITY_PLATFORM,
+        "X-Client-Product": CLIENT_IDENTITY_PRODUCT,
+    }
+
+
+def drop_client_identity_headers(headers):
+    """Strip desktop X-Client-* headers before non-desktop overrides (e.g. miniprogram/web)."""
+    if not isinstance(headers, dict):
+        return headers
+    targets = {h.lower() for h in CLIENT_IDENTITY_HEADERS}
+    for k in [k for k in headers if str(k).lower() in targets]:
+        headers.pop(k, None)
+    return headers
+
+
+def apply_non_desktop_platform(headers, platform_value):
+    """Drop desktop identity headers and apply a non-desktop X-Client-Platform."""
+    drop_client_identity_headers(headers)
+    if isinstance(headers, dict):
+        headers["X-Client-Platform"] = platform_value
+    return headers
 
 
 def vscode_product_version():
@@ -537,6 +578,7 @@ def build_identity_headers(product, realm, uid, token,
             "X-Conversation-Message-ID": msg_id,
             "X-Request-ID": msg_id,
         }
+        headers.update(client_identity_headers(realm))
         compat = desktop_chat_compat_enabled(accounts_dir)
         headers.update(trace_headers(with_parent=compat))
         if compat:

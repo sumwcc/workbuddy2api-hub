@@ -376,5 +376,109 @@ check("default 3 untouched", fn["parameters"]["properties"]["days"]["default"] =
 check("required untouched", fn["parameters"]["required"] == ["city"], fn)
 
 print()
+print("[19] Pattern normalization (JS \\u escapes -> RE2 \\x{...}, \\_, broken pattern drop)")
+fn = {"name": "t19", "parameters": {"type": "object", "properties": {
+    "path": {"type": "string", "pattern": r"^[^\uD800-\uDFFF]*$"},
+    "brace_u": {"type": "string", "pattern": r"^\u{4E00}+$"},
+    "escaped_us": {"type": "string", "pattern": r"x\_y"},
+    "escaped_slash": {"type": "string", "pattern": r"^\\uD800$"},
+    "even_underscore": {"type": "string", "pattern": r"\\_"},
+    "posix": {"type": "string", "pattern": r"^[[:alpha:]]+$"},
+    "broken": {"type": "string", "pattern": r"a\uD800("},
+    "plain_broken": {"type": "string", "pattern": r"a("},
+    "oob_u": {"type": "string", "pattern": r"^\u{110000}$"},
+    "rev_range": {"type": "string", "pattern": r"^[\u005a-\u0041]+$"},
+    "lookahead": {"type": "string", "pattern": r"^(?=a)b$"},
+    "backref": {"type": "string", "pattern": r"^(a)\1$"},
+    "class_backref": {"type": "string", "pattern": r"^[\1]+$"},
+    "dict_prop": {"type": "object", "patternProperties": {
+        r"^\u0061.*$": {"type": "int", "pattern": r"x\_y"},
+        r"bad\uD800(": {"type": "string"},
+    }},
+    "all_bad_pp": {"type": "object", "patternProperties": {
+        r"bad(": {"type": "string"},
+    }},
+}}}
+P._normalize_tool_parameters(fn)
+props = fn["parameters"]["properties"]
+check("JS surrogate \\u -> RE2 \\x{...}",
+      props["path"].get("pattern") == r"^[^\x{D800}-\x{DFFF}]*$", props["path"])
+check("JS braced \\u{4E00} -> RE2 \\x{4E00}",
+      props["brace_u"].get("pattern") == r"^\x{4E00}+$", props["brace_u"])
+check("\\_ -> _", props["escaped_us"].get("pattern") == "x_y", props["escaped_us"])
+check("literal backslash before u preserved",
+      props["escaped_slash"].get("pattern") == r"^\\uD800$", props["escaped_slash"])
+check("even \\\\_ preserved as \\\\_",
+      props["even_underscore"].get("pattern") == r"\\_", props["even_underscore"])
+check("RE2 POSIX [[:alpha:]] kept",
+      props["posix"].get("pattern") == r"^[[:alpha:]]+$", props["posix"])
+check("broken pattern with \\u dropped while keeping type",
+      "pattern" not in props["broken"] and props["broken"].get("type") == "string", props["broken"])
+check("plain broken pattern without \\u dropped",
+      "pattern" not in props["plain_broken"] and props["plain_broken"].get("type") == "string", props["plain_broken"])
+check("out-of-range \\u{110000} dropped",
+      "pattern" not in props["oob_u"], props["oob_u"])
+check("reversed class range dropped",
+      "pattern" not in props["rev_range"], props["rev_range"])
+check("lookahead rejected by RE2 guard",
+      "pattern" not in props["lookahead"], props["lookahead"])
+check("numeric backreference rejected by RE2 guard",
+      "pattern" not in props["backref"], props["backref"])
+check("class-local \\1 rejected by RE2 guard",
+      "pattern" not in props["class_backref"], props["class_backref"])
+pp = props["dict_prop"]["patternProperties"]
+check("patternProperties key & value normalized and invalid key dropped",
+      list(pp.keys()) == [r"^\x{0061}.*$"]
+      and pp[r"^\x{0061}.*$"].get("type") == "integer"
+      and pp[r"^\x{0061}.*$"].get("pattern") == "x_y", pp)
+check("all-invalid patternProperties removes empty dict",
+      "patternProperties" not in props["all_bad_pp"], props["all_bad_pp"])
+check("upstream_error_code handles top-level, nested, empty str and ignores bool",
+      P.upstream_error_code('{"code":11102,"msg":"not found"}') == 11102
+      and P.upstream_error_code('{"error":{"code":"11102","message":"x"}}') == 11102
+      and P.upstream_error_code('{"code":"","error":{"code":14401}}') == 14401
+      and P.upstream_error_code('{"code":true}') is None
+      and 11102 in P.MODEL_SCOPED_ERROR_CODES
+      and 14401 in P.MODEL_SCOPED_ERROR_CODES)
+
+print()
+print("[20] Draft 2020-12 prefixItems / boolean subschemas / tool name strip / depth guard")
+fn20 = {"name": "t20", "parameters": {"type": "object", "properties": {
+    "tuple_false": {"type": "array", "prefixItems": [{"type": "number"}, {"type": "string"}], "items": False},
+    "tuple_empty": {"type": "array", "prefixItems": [{"type": "integer"}], "items": []},
+    "bare_false": {"type": "array", "items": False},
+    "bool_prop": False,
+    "mixed_anyof": {"anyOf": [True, False, {"type": "string"}]},
+    "bool_pp": {"type": "object", "patternProperties": {"^x-": True, "^y-": {"type": "integer"}}},
+}, "$defs": {"bad_bool": False, "good_def": {"type": "string"}}}}
+P._normalize_tool_parameters(fn20)
+p20 = fn20["parameters"]["properties"]
+check("prefixItems + items=False promotes first item",
+      p20["tuple_false"].get("items") == {"type": "number"} and "prefixItems" not in p20["tuple_false"], p20["tuple_false"])
+check("prefixItems + items=[] promotes first item",
+      p20["tuple_empty"].get("items") == {"type": "integer"} and "prefixItems" not in p20["tuple_empty"], p20["tuple_empty"])
+check("bare items=False stripped", "items" not in p20["bare_false"], p20["bare_false"])
+check("boolean property schema coerced to string", p20["bool_prop"] == {"type": "string"}, p20["bool_prop"])
+check("anyOf drops boolean branches", p20["mixed_anyof"].get("anyOf") == [{"type": "string"}], p20["mixed_anyof"])
+check("patternProperties drops boolean entries",
+      list(p20["bool_pp"]["patternProperties"].keys()) == ["^y-"], p20["bool_pp"])
+check("$defs drops boolean entries",
+      list(fn20["parameters"]["$defs"].keys()) == ["good_def"], fn20["parameters"]["$defs"])
+
+# Trimmed name write-back + sanitize_fingerprint=False option
+obj20 = {"tools": [{"type": "function", "name": " valid_name ", "description": "You are Claude Code.", "parameters": {}}]}
+P.normalize_tools(obj20, sanitize_fingerprint=False)
+check("stripped tool name written back", obj20["tools"][0]["function"]["name"] == "valid_name", obj20)
+check("sanitize_fingerprint=False preserves description",
+      "Claude Code" in obj20["tools"][0]["function"]["description"], obj20)
+
+# Deep recursion guard (40 levels must not raise RecursionError)
+deep_s = {"type": "string"}
+for _ in range(40):
+    deep_s = {"type": "object", "properties": {"next": deep_s}}
+P._deep_normalize_schema(deep_s)
+check("40-level nested schema completes without RecursionError", deep_s.get("type") == "object")
+
+print()
 print("SUMMARY: PASS=%d FAIL=%d" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

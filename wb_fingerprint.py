@@ -51,9 +51,36 @@ def generate_request_id(uid: str) -> str:
     return uuid.uuid4().hex
 
 
-def get_desktop_fingerprint(uid: str, nickname: str = "", os_name: str = "win32") -> dict:
+# 桌面端 /v2/report 上报的版本三元组（ideVersion / commit / releaseDate），按 realm 拆分：
+#   - CN 5.11.3：取自官方 CN 5.11.3.43806934 分发包 cli/product.json（2026-11-16）
+#   - INTL 5.9.4：取自官方国际 5.9.4 分发包 cli/product.json（2026-10-30）
+DESKTOP_REPORT_TRIPLES = {
+    "cn": {
+        "version": "5.11.3",
+        "commit": "ecace0f7028166695994300182295329b8b95449",
+        "releaseDate": 1794502169764,
+    },
+    "intl": {
+        "version": "5.9.4",
+        "commit": "fa0a0901906addaa1a4259f6df347388a5563ded",
+        "releaseDate": 1793288804029,
+    },
+}
+
+
+def desktop_triple(realm: str = "cn"):
+    """按 realm 返回官方桌面端分发包的 (version, commit, releaseDate) 三元组。"""
+    key = "intl" if str(realm or "").strip().lower() == "intl" else "cn"
+    triple = DESKTOP_REPORT_TRIPLES[key]
+    return triple["version"], triple["commit"], triple["releaseDate"]
+
+
+def get_desktop_fingerprint(
+    uid: str, nickname: str = "", os_name: str = "win32", realm: str = "cn"
+) -> dict:
     """生成上报事件所需的标准完整桌面端指纹。"""
     now = int(time.time() * 1000)
+    ver, commit, release_date = desktop_triple(realm)
     return {
         "timezone": "Asia/Shanghai",
         "reportDelay": 2000,
@@ -61,15 +88,15 @@ def get_desktop_fingerprint(uid: str, nickname: str = "", os_name: str = "win32"
         "username": nickname,
         "userNickname": nickname,
         "product": "SaaS",
-        "releaseDate": 1789036585355,
-        "commit": "5f9692923c93033111c51ad7b003eb80204a9b75",
+        "releaseDate": release_date,
+        "commit": commit,
         "ideName": "WorkBuddy",
         "ideType": "WorkBuddy",
-        "ideVersion": "5.8.4",
+        "ideVersion": ver,
         "machineId": derive_id(uid, "machine"),
         "sessionId": session_id(uid),
         "extName": "workbuddy-desktop",
-        "extVersion": "5.8.4",
+        "extVersion": ver,
         "os": os_name,
         "arch": "x64",
         "osVersion": "10.0.26220",

@@ -1496,13 +1496,19 @@ def _header_lookup(pairs):
     return lookup
 
 
-def _identity_discriminator(req, ordered_headers=None):
+def _identity_discriminator(req, ordered_headers=None, identity=None):
     """这条请求属于哪个账号/凭据：池键的最后一维（没有凭据时返回空串）。
 
     两个账号落在同一个 (scheme, host, port, proxy) 上时，此前会复用同一条
     TCP/TLS 连接，上游能在一条连接上先后看到两个 Authorization / X-User-Id。
     把凭据摘要并进池键后各用各的连接；同一账号的不同请求仍共用一个键。
+    调用方（如使用每次请求都在变化的 HMAC Authorization 头的 CodeArts）也可
+    显式传入稳定的 ``identity`` 标识账号，既保证同账号复用又严防跨账号串线。
     """
+    explicit = str(identity or "").strip()
+    if explicit:
+        digest = hashlib.sha256(explicit.encode("utf-8")).hexdigest()[:16]
+        return "id:%s" % digest
     pairs = ordered_headers
     if pairs is None:
         pairs = list(req.headers.items())
@@ -1554,6 +1560,9 @@ _OFFICIAL_HEADER_SPELLING = {
     "x-b3-sampled": "X-B3-Sampled",
     "x-b3-spanid": "X-B3-SpanId",
     "x-b3-traceid": "X-B3-TraceId",
+    "x-client-platform": "X-Client-Platform",
+    "x-client-product": "X-Client-Product",
+    "x-client-version": "X-Client-Version",
     "x-codebuddy-request": "X-CodeBuddy-Request",
     "x-conversation-id": "X-Conversation-ID",
     "x-conversation-message-id": "X-Conversation-Message-ID",
@@ -1733,7 +1742,7 @@ def egress_key(url, proxy=""):
         pass
     return (scheme, host, port, proxy_raw)
 
-def urlopen(req, timeout=30, proxy="", headers=None):
+def urlopen(req, timeout=30, proxy="", headers=None, identity=None):
     """连接池版 urlopen。默认签名与 wb_accounts.urlopen 一致，多了 headers。
 
     headers：可选的有序 (name, value) 序列（或 dict）。给了就按原样发这些头名
@@ -1773,7 +1782,7 @@ def urlopen(req, timeout=30, proxy="", headers=None):
 
     def pool_key(decision):
         return (scheme, host, port, proxy_raw,
-                _identity_discriminator(req, ordered_headers),
+                _identity_discriminator(req, ordered_headers, identity=identity),
                 decision["transport"])
 
     def make_connection(decision):

@@ -116,6 +116,24 @@ class CockpitPoolImportTests(unittest.TestCase):
             self.assertEqual(report["added"], [])
             self.assertEqual(report["skipped"][0]["reason"], "already exists")
 
+    def test_cockpit_preserves_group_and_snake_metadata(self):
+        kwargs = wb_accounts.normalise_import_row(cockpit_row(
+            group="hk-batch",
+            enterprise_id="ent-1",
+            device_token="dev-1",
+            tasks_enabled=False,
+        ))
+        self.assertEqual(kwargs["group"], "hk-batch")
+        self.assertEqual(kwargs["enterpriseId"], "ent-1")
+        self.assertEqual(kwargs["deviceToken"], "dev-1")
+        self.assertIs(kwargs["tasksEnabled"], False)
+
+    def test_envelope_wrappers_are_accepted(self):
+        for key in ("accounts", "data", "list", "items", "results", "auths"):
+            rows, error = wb_accounts._coerce_account_rows({key: [cockpit_row()]})
+            self.assertEqual(error, "")
+            self.assertEqual(len(rows), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

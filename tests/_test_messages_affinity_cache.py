@@ -225,6 +225,55 @@ class TestPrebind(_Base):
         wb_proxy.prebind_prefix_second_turn({"messages": conversation("好的")["messages"]})
         self.assertEqual(len(pool.affinity.bindings), 1)
 
+    def test_noop_when_second_turn_already_bound(self):
+        pool = _FakePool()
+        wb_proxy.POOL = pool
+        msgs = conversation("好的")["messages"]
+        pool.affinity.bind(wb_proxy.affinity_prefix_key(msgs[:2], 2), "acct-1")
+        pool.affinity.bind(wb_proxy.affinity_prefix_key(msgs, 3), "acct-2")
+        wb_proxy.prebind_prefix_second_turn({"messages": msgs})
+        self.assertEqual(pool.affinity.get(wb_proxy.affinity_prefix_key(msgs, 3)), "acct-2")
+
+    def test_open_upstream_prebinds_second_turn_without_session_key(self):
+        import io
+        from unittest import mock
+        import wb_accounts
+
+        pool = wb_accounts.AccountPool(self.dir)
+        a1 = wb_accounts.Account({"uid": "acct-1-0000-0000", "accessToken": "x.y.z", "enabled": True, "realm": "intl"})
+        a2 = wb_accounts.Account({"uid": "acct-2-0000-0000", "accessToken": "x.y.z", "enabled": True, "realm": "intl"})
+        pool.accounts = [a1, a2]
+        wb_proxy.POOL = pool
+
+        class _FakeResp:
+            headers = {}
+            def read(self): return b"{}"
+            def close(self): pass
+
+        msgs = conversation("好的")["messages"]
+        seen_tokens = []
+
+        def fake_urlopen(req, timeout=30, proxy=""):
+            seen_tokens.append(req.headers.get("Authorization"))
+            return _FakeResp()
+
+        old_urlopen = wb_accounts.urlopen
+        wb_accounts.urlopen = fake_urlopen
+        try:
+            _, acc1, _ = wb_proxy.open_upstream(
+                {"model": "deepseek-v4.1-flash", "messages": msgs[:2]},
+                target_realm="intl")
+            # 第 2 轮进入 open_upstream（模拟 /v1/chat/completions 无 session_key 路径）
+            # 把第 1 轮账号从池里挪到第 2 位，确认靠 prebind 仍命中同一账号而不是轮询换号。
+            pool.accounts = [a2 if acc1 is a1 else a1, acc1]
+            _, acc2, _ = wb_proxy.open_upstream(
+                {"model": "deepseek-v4.1-flash", "messages": msgs},
+                target_realm="intl")
+        finally:
+            wb_accounts.urlopen = old_urlopen
+
+        self.assertEqual(acc2.uid, acc1.uid)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -35,7 +35,7 @@ RESULTS = ("ok", "failed")
 RESULT_ALIASES = {"ok": "ok", "success": "ok", "succeeded": "ok",
                   "failed": "failed", "fail": "failed", "failure": "failed"}
 
-REALMS = ("cn", "intl")
+REALMS = ("cn", "intl", "lingxi", "codearts")
 
 # 允许出现在 API 响应里的字段，一个不多。JSONL 是磁盘上的文件而不是我们的内存，
 # 一行里完全可能多出别的键（别的写入方、手工补的行、被塞进来的凭证），读取侧
@@ -289,7 +289,7 @@ def range_cutoff(value):
 
 
 def query(range_key=None, uid=None, task=None, result=None, limit=None,
-          usage_dir=None):
+          realm=None, usage_dir=None):
     """读取历史（最新在前）。筛选在服务端做完，limit 有默认值与上限。
 
     每一行都先投影到 ALLOWED_FIELDS 再筛选/返回：多出来的键（包括被塞进文件的
@@ -300,6 +300,9 @@ def query(range_key=None, uid=None, task=None, result=None, limit=None,
     """
     key = str(range_key or DEFAULT_RANGE).strip().lower()
     cutoff = range_cutoff(key)
+    realm = (realm or "").strip().lower()
+    if realm and realm not in REALMS:
+        raise ValueError("realm must be one of: " + ", ".join(REALMS))
     task = (task or "").strip()
     if task and task not in TASKS:
         raise ValueError("task must be one of: " + ", ".join(TASKS))
@@ -318,6 +321,8 @@ def query(range_key=None, uid=None, task=None, result=None, limit=None,
     # 文件是追加写的，追加序就是时间序，倒过来即最新在前。
     for raw in reversed(load(usage_dir=usage_dir)):
         row = project(raw)
+        if realm and row["realm"] != realm:
+            continue
         if uid and row["uid"] != uid:
             continue
         if task and row["task"] != task:
@@ -333,7 +338,8 @@ def query(range_key=None, uid=None, task=None, result=None, limit=None,
         matched.append(row)
     return {"rows": matched[:limit], "total": len(matched), "limit": limit,
             "range": key,
-            "filters": {"uid": uid, "task": task, "result": result}}
+            "filters": {"uid": uid, "task": task, "result": result,
+                        **({"realm": realm} if realm else {})}}
 
 
 def compact(usage_dir=None, max_records=None, max_age_days=None):

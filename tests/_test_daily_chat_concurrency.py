@@ -155,7 +155,7 @@ class CycleCollectsIntlAccountsTests(unittest.TestCase):
              mock.patch.object(wb_scheduler.time, "localtime",
                                return_value=at_nine):
             sched._run_cycle()
-        self.assertEqual(seen, intl)
+        self.assertCountEqual(seen, intl)
 
 
 if __name__ == "__main__":

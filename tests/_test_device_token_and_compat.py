@@ -21,6 +21,44 @@ def clear_device_token_cache():
         )
 
 
+class HeaderSanitizerTests(unittest.TestCase):
+    def test_valid_ascii_is_trimmed(self):
+        self.assertEqual(
+            wb_accounts.sanitize_header_value("  device-token-1 \n"),
+            "device-token-1",
+        )
+
+    def test_unicode_and_header_injection_become_empty(self):
+        for value in (
+            "设备令牌", "abc\nInjected: yes", "abc\rInjected: yes",
+            "abc\x00def", "abc\x7fdef",
+        ):
+            self.assertEqual(wb_accounts.sanitize_header_value(value), "")
+
+    def test_empty_values_stay_empty(self):
+        for value in (None, "", "   "):
+            self.assertEqual(wb_accounts.sanitize_header_value(value), "")
+
+    def test_account_device_token_degrades_unicode_to_empty(self):
+        with tempfile.TemporaryDirectory(prefix="device-token-san-") as tmp:
+            account = make_account(tmp, deviceToken="设备令牌\nbad")
+            self.assertEqual(account._device_token(), "")
+
+    def test_resolve_device_token_file_sanitizes_without_modifying_file(self):
+        clear_device_token_cache()
+        with tempfile.TemporaryDirectory(prefix="device-token-file-") as tmp:
+            token_path = os.path.join(tmp, "device.token")
+            with open(token_path, "w", encoding="utf-8") as fh:
+                fh.write("设备令牌\n")
+            with mock.patch.object(wb_settings, "upstream_config",
+                                   return_value={"device_token_file": token_path}):
+                self.assertEqual(wb_accounts.resolve_device_token(tmp), "")
+                status = wb_accounts.device_token_status(tmp)
+                self.assertFalse(status["loaded"])
+            with open(token_path, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "设备令牌\n")
+
+
 def make_account(directory, **extra):
     data = {
         "uid": "uid-device",

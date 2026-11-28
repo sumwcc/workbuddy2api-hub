@@ -11,6 +11,7 @@ everything.
 No network: accounts are built from dicts and written to a temp directory.
 """
 import base64
+import io
 import json
 import os
 import sys
@@ -492,6 +493,67 @@ class RetryRoundChargeTests(unittest.TestCase):
             self._drive(account, urlopen)
             self._drive(account, urlopen)
         self.assertEqual(account.fails, 2)
+
+    def test_nested_14018_parses_and_parks_until_4am_not_60s(self):
+        """HTTP 429 + 嵌套 error.data.code=14018 按余额耗尽停放到次日 04:00。"""
+        body = ('{"error":{"data":{"code":14018,"msg":"额度已用尽，请购买加量包",'
+                '"requestId":"r1"}}}')
+        self.assertEqual(wb_proxy.rate_limit_code(body), 14018)
+        self.assertTrue(wb_proxy.rate_limit_is_credit_exhausted(body))
+        self.assertTrue(wb_proxy.rate_limit_is_credit_exhausted(
+            '{"code":429,"error":{"data":{"code":"14018"}}}'))
+
+        account = load_account("u-14018")
+        seen = []
+
+        def urlopen(req, timeout=30, proxy=""):
+            seen.append(account.uid)
+            raise urllib.error.HTTPError(
+                req.full_url, 429, "Too Many Requests", {},
+                io.BytesIO(body.encode("utf-8")))
+
+        with mock.patch.object(time, "sleep"):
+            self._drive(account, urlopen)
+        self.assertEqual(len(seen), 1)
+        self.assertGreater(account.balance_until, time.time() + 120)
+        self.assertNotIn("deepseek-v4.1-flash", account.model_cooldowns)
+        self.assertFalse(account.ready(model="deepseek-v4.1-flash"))
+
+    def test_429_rotation_is_bounded_per_request(self):
+        """单次请求遇到 429 换号不超过 RATE_LIMIT_429_ROTATE_MAX 次，防止扫穿整池。"""
+        accounts = [load_account("u-rot-%02d" % i) for i in range(10)]
+        tried_uids = []
+        pool = A.AccountPool(_TMP)
+        pool.accounts = accounts
+
+        def always_429(req, timeout=30, proxy=""):
+            tried_uids.append(req.headers.get("Authorization", ""))
+            raise urllib.error.HTTPError(
+                req.full_url, 429, "Too Many Requests", {},
+                io.BytesIO(b"usage exceeds frequency limit"))
+
+        old_pool, old_urlopen, old_max = (
+            wb_proxy.POOL, A.urlopen, wb_proxy.RATE_LIMIT_429_ROTATE_MAX)
+        wb_proxy.POOL = pool
+        A.urlopen = always_429
+        wb_proxy.RATE_LIMIT_429_ROTATE_MAX = 3
+        try:
+            with mock.patch.object(wb_proxy, "ACCOUNTS_DIR", _TMP), \
+                 mock.patch.object(time, "sleep"):
+                with self.assertRaises(wb_proxy.RateLimited):
+                    wb_proxy.open_upstream(
+                        {"model": "deepseek-v4.1-flash",
+                         "messages": [{"role": "user", "content": "hi"}]},
+                        target_realm="intl")
+        finally:
+            wb_proxy.POOL = old_pool
+            A.urlopen = old_urlopen
+            wb_proxy.RATE_LIMIT_429_ROTATE_MAX = old_max
+
+        # 初始 1 次 + 最多换 3 个号 = 4 次尝试，剩余 6 个号保持未冷却 ready。
+        self.assertEqual(len(tried_uids), 4)
+        still_ready = [a for a in accounts if a.ready(model="deepseek-v4.1-flash-sg")]
+        self.assertEqual(len(still_ready), 6)
 
 
 if __name__ == "__main__":
