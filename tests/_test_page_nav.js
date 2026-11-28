@@ -253,9 +253,9 @@ pageMarkers.forEach((m, i) => {
   const end = i + 1 < pageMarkers.length ? pageMarkers[i + 1].index : html.length;
   regions[m[1].toLowerCase()] = (html.slice(start, end).match(/<section/g) || []).length;
 });
-assert.ok((regions.overview || 0) + (regions.gateway || 0) >= 2,
-  'overview + gateway 应有多个区块，实际 ' + ((regions.overview || 0) + (regions.gateway || 0)));
-assert.ok(regions.accounts >= 3, 'accounts 应有多个区块，实际 ' + regions.accounts);
+assert.ok((regions.overview || 0) + (regions.gateway || 0) >= 1,
+  'overview + gateway 至少保留网关模型清单区块，实际 ' + ((regions.overview || 0) + (regions.gateway || 0)));
+assert.ok(regions.accounts >= 4, 'accounts 应包含账号与迁入的使用记录区块，实际 ' + regions.accounts);
 assert.ok(regions.analytics >= 3, 'analytics 应有多个区块，实际 ' + regions.analytics);
 assert.ok(regions.settings >= 9, 'settings 应有多个区块，实际 ' + regions.settings);
 assert.strictEqual(regions.logs, 0, 'logs 目前是单一视图，没有 section');

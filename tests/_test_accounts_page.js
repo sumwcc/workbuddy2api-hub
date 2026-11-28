@@ -190,7 +190,10 @@ try {
       updateProductAllButton: updateProductAllButton,
       cycleAllProducts: cycleAllProducts,
       accountErrorCode: accountErrorCode,
+      accountStatusKey: accountStatusKey,
       accountMatchesFilters: accountMatchesFilters,
+      accountRow: accountRow,
+      WB_I18N: window.WB_I18N,
       filteredAccountsForBulk: filteredAccountsForBulk,
       setAccountErrorFilter: setAccountErrorFilter,
       selectFilteredAccounts: selectFilteredAccounts,
@@ -592,6 +595,55 @@ function check(label, ok, detail){
   POSTS = [];
   await api.cycleAllProducts(null);
   check('没有账号时不发请求', POSTS.length === 0, JSON.stringify(POSTS));
+
+
+  // 2l. 账号状态筛选下拉与表格「状态」列徽章 1:1 对齐
+  api.ACCOUNT_FILTERS.query = '';
+  api.ACCOUNT_FILTERS.group = '';
+  api.ACCOUNT_FILTERS.errorCode = '';
+  const statusSamples = [
+    {status: 'healthy', badge: '>可用<', acct: {uid: 's-ok', enabled: true}},
+    {status: 'token_expired', badge: '>凭证失效<', acct: {uid: 's-exp', enabled: true, tokenExpired: true}},
+    {status: 'reserve', badge: '>保留积分<', acct: {uid: 's-res', enabled: true, reserveBlocked: true}},
+    {status: 'cooldown', badge: '>冷却 15s<', acct: {uid: 's-cool', enabled: true, inCooldown: true, cooldownFor: 15}},
+    {status: 'breaker', badge: '熔断 ', acct: {uid: 's-brk', enabled: true, breakerFor: 120}},
+    {status: 'degrade', badge: '降权 ', acct: {uid: 's-deg', enabled: true, degradeFor: 60}},
+    {status: 'daily_limit', badge: '>日限额<', acct: {uid: 's-day', enabled: true, dailyLimitBlocked: true}},
+    {status: 'credit_limit', badge: '>积分限额<', acct: {uid: 's-cred', enabled: true, creditLimitReached: true}},
+    {status: 'banned', badge: '>账号封禁<', acct: {uid: 's-ban', enabled: false, accountBanned: true}},
+    {status: 'disabled', badge: '>已停用<', acct: {uid: 's-dis', enabled: false, accountBanned: false}},
+  ];
+  window.VIEW_REALM = 'cn';
+  window.ACCOUNTS = statusSamples.map(s => Object.assign({nickname: s.status, realm: 'cn'}, s.acct));
+  for(const item of statusSamples){
+    api.ACCOUNT_FILTERS.status = item.status;
+    const matched = api.filteredAccountsForBulk();
+    check('状态筛选 ' + item.status + ' 精确命中对应行',
+      matched.length === 1 && matched[0].uid === item.acct.uid,
+      JSON.stringify(matched.map(x => x.uid)));
+    check('状态筛选 ' + item.status + ' 与状态列徽章一致',
+      api.accountRow(matched[0]).includes(item.badge),
+      api.accountRow(matched[0]));
+  }
+  api.ACCOUNT_FILTERS.status = 'attention';
+  check('attention 仍覆盖全部非可用账号',
+    api.filteredAccountsForBulk().length === statusSamples.length - 1,
+    String(api.filteredAccountsForBulk().length));
+  api.ACCOUNT_FILTERS.status = '';
+
+  const statusSelMatch = html.match(/<select id="accountStatusFilter"[\s\S]*?<\/select>/);
+  const optLabels = Array.from((statusSelMatch ? statusSelMatch[0] : '').matchAll(/<option value="([^"]*)">([^<]+)<\/option>/g));
+  check('accountStatusFilter 覆盖全部状态选项', optLabels.length === 12, String(optLabels.length));
+  for(const [, val, text] of optLabels){
+    if(val){
+      check('下拉项与样本键一一对应: ' + val,
+        val === 'attention' || statusSamples.some(s => s.status === val));
+    }
+    const enText = api.WB_I18N.translate(text);
+    const hantText = api.WB_I18N.translateHant(text);
+    check('EN 翻译不漏中文: ' + text + ' -> ' + enText, !/[\u4e00-\u9fff]/.test(enText));
+    check('繁中翻译完整: ' + text + ' -> ' + hantText, hantText.length > 0 && !/[额权断证凭账号却]/.test(hantText));
+  }
 
 
   console.log = realLog;

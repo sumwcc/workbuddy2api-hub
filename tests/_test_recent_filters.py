@@ -184,6 +184,29 @@ check("截断且命中整页时 total_pages 多一页",
       hit_two["total_pages"] >= 2 and hit_two["total_exact"] is False,
       (hit_two["total_pages"], hit_two["total_exact"]))
 
+# --------------------------------------------------------------------------
+# 8. request_id 落盘、按 req_id 筛选与 CodeArts accounts_map
+P.record_usage("glm-5.2", False, 120, {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
+               account="ca-uid-1", realm="codearts", request_id="req-cf-ca-001")
+P.record_error("deepseek-v4.1-flash", 429, "rate limit", elapsed_ms=88,
+               account="acct-a", realm="intl", stream=True, request_id="req-cf-intl-429")
+by_rid = P.recent_usage(limit=10, realm="codearts", req_id="req-cf-ca-001")
+check("按 req_id 筛选命中 CodeArts 成功请求",
+      len(by_rid["rows"]) == 1 and by_rid["rows"][0].get("request_id") == "req-cf-ca-001",
+      by_rid)
+by_err_rid = P.recent_usage(limit=10, realm="intl", req_id="INTL-429")
+check("按 req_id 筛选忽略大小写命中失败请求",
+      len(by_err_rid["rows"]) == 1 and by_err_rid["rows"][0].get("request_id") == "req-cf-intl-429",
+      by_err_rid)
+
+import types
+ca_pool = P.wb_codearts.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+ca_pool.accounts.append(types.SimpleNamespace(uid="ca-uid-1", nickname="CA账号1"))
+snap = P.usage_snapshot(realm="codearts")
+check("usage_snapshot accounts_map 包含 CodeArts 账号并标明 realm",
+      snap["accounts_map"].get("ca-uid-1") == {"nickname": "CA账号1", "realm": "codearts"},
+      snap["accounts_map"].get("ca-uid-1"))
+
 shutil.rmtree(_TMP, ignore_errors=True)
 print("\n  %d passed, %d failed (recent request filters)" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

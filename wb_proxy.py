@@ -18,6 +18,7 @@ import argparse
 import base64
 import bisect
 import calendar
+import contextlib
 import copy
 import errno
 import gzip
@@ -26,7 +27,7 @@ import heapq
 import http.client
 import io
 import ipaddress
-from collections import deque
+from collections import OrderedDict, deque
 import re
 import atexit
 import json
@@ -76,6 +77,7 @@ import wb_catalog
 import wb_codearts
 import wb_egress
 import wb_ipintel
+import wb_lingxi
 import wb_logstore
 import wb_media
 import wb_media_client
@@ -85,6 +87,7 @@ import wb_pool_scope
 import wb_pool_text
 import wb_pricing
 import wb_usage_io
+from wb_usage_board import UsageBoard
 import wb_settings
 import wb_webprompts
 import wb_tiers
@@ -760,7 +763,7 @@ def backfill_media_prices():
             learned += 1
     # 生图没有任务表（同步调用），实扣只落在 usage.jsonl 里，也从那儿回填。
     try:
-        with open(USAGE_LOG, encoding="utf-8") as handle:
+        with _open_usage_or_file(mode="r", encoding="utf-8") as handle:
             for line in handle:
                 line = line.strip()
                 if not line:
@@ -1227,7 +1230,7 @@ CORS_PATH_PREFIXES = ("/v1", "/chat", "/completions", "/models", "/responses")
 # /v1/usage reports account-level spend and is gated by the panel session.
 MANAGEMENT_PATH_PREFIXES = ("/v1/usage", "/usage", "/accounts", "/settings",
                             "/tasks", "/scheduler", "/panel", "/logs",
-                            "/codearts")
+                            "/codearts", "/lingxi")
 def cors_origin_allowed(path):
     """True when the OpenAI-style API path should advertise CORS."""
     path = (path or "").split("?")[0]
@@ -1681,10 +1684,58 @@ def _best_cached_tokens(usage):
     return 0
 
 
+_CURRENT_REQ_ID = threading.local()
+
+
+def _set_current_request_id(req_id):
+    _CURRENT_REQ_ID.value = str(req_id or "")
+
+
+def _current_request_id():
+    return str(getattr(_CURRENT_REQ_ID, "value", "") or "")
+
+
+def _sanitize_request_id(raw):
+    text = re.sub(r"[^\x21-\x7e]", "", str(raw or "")).strip()
+    return text[:128]
+
+
+def _sanitize_codearts_public_error(message):
+    """Strip vendor and internal pool identifiers before returning CodeArts errors."""
+    text = str(message or "")
+    if not text:
+        return "上游服务请求异常，请稍后重试。"
+    text = re.sub(r"华为云", "上游服务", text)
+    text = re.sub(r"\bcodearts\b", "上游服务", text, flags=re.IGNORECASE)
+    text = re.sub(r"\binferhub(?:\.[a-z0-9_.-]+)?", "upstream_error", text, flags=re.IGNORECASE)
+    return text
+
+
+def _sanitize_lingxi_public_error(message):
+    """Strip vendor, domains and internal pool identifiers before returning Lingxi errors."""
+    text = str(message or "")
+    if not text:
+        return "上游服务请求异常，请稍后重试。"
+    text = re.sub(r"https?://[^\s\"'<>()]+", "upstream_url", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(?:[a-z0-9-]+\.)*(?:wps|kdocs)\.cn\b", "upstream_host", text, flags=re.IGNORECASE)
+    text = re.sub(r"灵犀|金山办公|\bwps\b", "上游服务", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(?:lingxi|kdocs)\b", "upstream_service", text, flags=re.IGNORECASE)
+    return text
+
+
+def _sanitize_public_upstream_error(exc):
+    """Strip vendor identifiers for any upstream domain exception."""
+    if isinstance(exc, wb_codearts.CodeArtsError):
+        return _sanitize_codearts_public_error(exc)
+    if isinstance(exc, wb_lingxi.LingxiError):
+        return _sanitize_lingxi_public_error(exc)
+    return exc
+
+
 def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None, gen_ms=None, fp=None,
                 account=None, outcome="completed", key=None, effort=None,
                 requested_model=None, realm=None, proxy_slot=None, proxy_exit=None,
-                kind="chat", media=None):
+                kind="chat", media=None, request_id=None):
     """Record one finished request as exactly one JSONL row.
 
     A request without a usage block still gets a row (flagged usage_missing):
@@ -1734,6 +1785,9 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None, gen_m
         row["proxy_slot"] = proxy_slot
     if proxy_exit:
         row["proxy_exit"] = proxy_exit
+    rid = (request_id if request_id is not None else _current_request_id()) or ""
+    if rid:
+        row["request_id"] = str(rid)
     acc = POOL.get(account) if (account and POOL) else None
     row["realm"] = realm or (acc.realm if acc else CURRENT_REALM)
     # The refresher visits one account per tick, so on a large pool the cached
@@ -1754,7 +1808,7 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None, gen_m
         # 那会让「按价目表统计」把媒体请求算进某个 chat 策略的样本里。
         row["cost_policy"] = "media"
     else:
-        row["cost_policy"] = ("codearts:unpriced" if realm == "codearts"
+        row["cost_policy"] = (f"{realm}:unpriced" if realm in ("codearts", "lingxi")
                               else wb_pricing.current_policy_id(model))
     # Only when the request had one: the panel shows a chip for rows that carry
     # the field, and a model without reasoning controls has nothing to report.
@@ -1798,12 +1852,21 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None, gen_m
 
 def record_upstream_usage(upstream, requested_model, usage, **kwargs):
     """Record the model actually billed upstream, preserving the client alias."""
+    pre_credit = float(kwargs.pop("pre_credit", 0.0) or 0.0)
     finalize = getattr(upstream, "finish_credit_sample", None)
     if callable(finalize):
         # CodeArts reports token usage but not a per-request credit value.
         # Settle the cumulative-credit delta here, at the single accounting
         # point shared by chat/responses/messages and streaming/non-streaming.
         usage = finalize(usage)
+    if pre_credit > 0:
+        base = dict(usage) if isinstance(usage, dict) else {}
+        try:
+            cur_credit = float(base.get("credit") or 0.0)
+        except (TypeError, ValueError):
+            cur_credit = 0.0
+        base["credit"] = round(cur_credit + pre_credit, 4)
+        usage = base
     billed_model = getattr(upstream, "_wb_billed_model", requested_model)
     # 出口归因（#743）：每条完成行都带上响应对象的账号槽位与实际出口。
     account = POOL.get(getattr(upstream, "_wb_account_uid", "")) if POOL else None
@@ -1823,9 +1886,10 @@ def _persist_usage(row, fail_label):
     pure overhead on the request path. One append per request now.
     """
     try:
-        os.makedirs(USAGE_DIR, exist_ok=True)
-        with open(USAGE_LOG, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        if not wb_usage_io.append_line(
+                USAGE_LOG, json.dumps(row, ensure_ascii=False),
+                lambda error: log("%s: %s" % (fail_label, error))):
+            return
         # The daily guard is evaluated on the next request. Let its cached fold
         # observe this row immediately instead of handing the same account a
         # request for up to _STATS_TTL seconds after it crossed the limit.
@@ -1860,7 +1924,7 @@ def upstream_failure_response(handler, model, exc, t_start, key_id=None):
 def record_error(model, status, message, elapsed_ms=None, account=None,
                  usage=None, stream=None, ttft_ms=None, gen_ms=None, fp=None,
                  outcome="failed", key=None, realm=None, proxy_slot=None,
-                 proxy_exit=None):
+                 proxy_exit=None, request_id=None):
     """Record one failed request as exactly one JSONL row.
 
     Passing the account uid records which account the request was bound to, so
@@ -1911,6 +1975,9 @@ def record_error(model, status, message, elapsed_ms=None, account=None,
         row["proxy_slot"] = proxy_slot
     if proxy_exit:
         row["proxy_exit"] = proxy_exit
+    rid = (request_id if request_id is not None else _current_request_id()) or ""
+    if rid:
+        row["request_id"] = str(rid)
     row["key"] = key or ""
     _persist_usage(row, "error persist failed")
     dur = f" {elapsed_ms:.0f}ms" if elapsed_ms is not None else ""
@@ -2483,7 +2550,7 @@ def _perf_fold(state):
     offset = state["offset"]
     pending_raw = None
     try:
-        with open(USAGE_LOG, "rb") as fh:
+        with _open_usage_or_file() as fh:
             fh.seek(offset)
             while True:
                 raw = fh.readline()
@@ -2634,13 +2701,13 @@ def _log_complete_frontier(path=None):
     """
     path = path or USAGE_LOG
     try:
-        size = os.path.getsize(path)
+        size = _usage_log_key()[0] if path == USAGE_LOG else os.path.getsize(path)
     except OSError:
         return 0
     chunk = 256 * 1024
     pos = size
     try:
-        with open(path, "rb") as fh:
+        with _open_usage_or_file(path) as fh:
             while pos > 0:
                 step = min(chunk, pos)
                 pos -= step
@@ -2663,13 +2730,13 @@ def _perf_rebuild(key, sample, realm, since, until):
     raw_lines = _tail_lines(USAGE_LOG, sample)
     frontier = _log_complete_frontier()
     try:
-        size = os.path.getsize(USAGE_LOG)
+        size = _usage_log_key()[0]
     except OSError:
         size = 0
     pending_raw = None
     if size > frontier:
         try:
-            with open(USAGE_LOG, "rb") as fh:
+            with _open_usage_or_file() as fh:
                 fh.seek(frontier)
                 pending_raw = fh.read()
         except OSError:
@@ -2796,46 +2863,35 @@ def _scan_daily_usage(offset, state):
     this read raced the writer.
     """
     midnight = _local_midnight()
-    with open(USAGE_LOG, encoding="utf-8") as fh:
-        fh.seek(offset)
-        while True:
-            pos = fh.tell()
-            line = fh.readline()
-            if not line:
-                break
-            if not line.endswith("\n"):
-                return state, pos
-            offset = fh.tell()
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except Exception:
-                continue
-            if (row.get("at") or 0) < midnight:
-                continue
-            # Same rule as the analytics scan: a client cancellation is not a
-            # consumed request, and its token counts are incomplete.
-            if row_outcome(row) == "client_aborted":
-                continue
-            tokens = row.get("total_tokens") or 0
-            # key 维度累加必须先于 uid 判空：400 失败行没有 account 字段
-            # （全库仅 24.3% 的失败行带账号），但它一定有 key。
-            kid = row.get("key")
-            if kid:
-                state["keytokens"][kid] = state["keytokens"].get(kid, 0) + tokens
-            uid = row.get("account")
-            if not uid:
-                continue
-            state["tokens"][uid] = state["tokens"].get(uid, 0) + tokens
-            credit = row.get("credit") or 0
-            if credit:
-                state["credits"][uid] = state["credits"].get(uid, 0.0) + credit
-            mid = row.get("model")
-            if mid:
-                per = state["models"].setdefault(uid, {})
-                per[mid] = per.get(mid, 0) + tokens
+    if not wb_usage_io.log_key(USAGE_LOG)[0]:
+        if not os.path.isfile(USAGE_LOG):
+            raise FileNotFoundError(USAGE_LOG)
+
+    def fold(row):
+        if (row.get("at") or 0) < midnight or row_outcome(row) == "client_aborted":
+            return
+        tokens = row.get("total_tokens") or 0
+        # Count key usage even if the request failed before selecting an account.
+        kid = row.get("key")
+        if kid:
+            state["keytokens"][kid] = state["keytokens"].get(kid, 0) + tokens
+        uid = row.get("account")
+        if not uid:
+            return
+        state["tokens"][uid] = state["tokens"].get(uid, 0) + tokens
+        credit = row.get("credit") or 0
+        if credit:
+            state["credits"][uid] = state["credits"].get(uid, 0.0) + credit
+        mid = row.get("model")
+        if mid:
+            per = state["models"].setdefault(uid, {})
+            per[mid] = per.get(mid, 0) + tokens
+
+    offset, error = _scan_usage_from(
+        offset, fold, skip_raw=lambda raw: _line_outside_window_bytes(raw, midnight, None),
+        bounds=(midnight, None))
+    if error is not None:
+        raise error
     return state, offset
 
 
@@ -2964,6 +3020,37 @@ def apply_reserve_credits(refresh=False):
         return values
     return POOL.apply_reserve_credits(
         values, free_models_by_realm() if on else None)
+
+
+def _sync_redis_ttl():
+    if REDIS_SYNC is None:
+        return
+    wb_ttl = int(wb_settings.core_session_ttl_minutes(ACCOUNTS_DIR) or 30)
+    try:
+        ca_ttl = int(wb_codearts.load_config(ACCOUNTS_DIR).get("core_session_ttl_minutes") or 30)
+    except Exception:
+        ca_ttl = 30
+    try:
+        lx_ttl = int(wb_lingxi.load_config(ACCOUNTS_DIR).get("core_session_ttl_minutes") or 30)
+    except Exception:
+        lx_ttl = 30
+    REDIS_SYNC.set_ttl(max(300, max(wb_ttl, ca_ttl, lx_ttl) * 120))
+
+
+def apply_core_pool(refresh=False):
+    """Sync core working-set settings into POOL without clobbering test state when off."""
+    if POOL is None or not hasattr(POOL, "apply_core_pool"):
+        return {}
+    size = wb_settings.core_pool_size(ACCOUNTS_DIR)
+    if size <= 0 and not refresh:
+        return {}
+    res = POOL.apply_core_pool(
+        size=size,
+        max_sessions=wb_settings.core_max_sessions(ACCOUNTS_DIR),
+        ttl_minutes=wb_settings.core_session_ttl_minutes(ACCOUNTS_DIR),
+    )
+    _sync_redis_ttl()
+    return res
 
 
 def apply_model_daily_token_limit(refresh=False):
@@ -4204,7 +4291,13 @@ def remaining_schedule_weights():
 
 
 _free_models_cache = {"at": 0.0, "data": None}
+_free_models_lock = threading.Lock()
 _FREE_MODELS_TTL = 60.0
+
+
+def _invalidate_free_models_cache():
+    with _free_models_lock:
+        _free_models_cache.update({"at": 0.0, "data": None})
 
 
 def credits_is_free(value):
@@ -4217,42 +4310,71 @@ def credits_is_free(value):
     return str(value or "").strip().lower() in ("x0.00", "x0", "0", "0.00")
 
 
-def free_models_by_realm():
-    """realm -> set of model ids the catalogue marks free ("x0.00").
+def model_id_is_free(mid, item=None):
+    """True when this model costs nothing.
 
-    Built from the bundled snapshot, the desktop cache file, and the live
-    ``_models_cache`` entry when it exists - all local reads, no network - and
-    cached for a minute so the request path pays nothing. The daily credit
-    guard uses it to tell paid models from free ones, per realm: the same id
-    can be free on one exit and paid on the other.
+    A known price always wins: ``credits: x0.30`` is paid even if the id ends
+    in ``free`` - the operator's low-credit guard must not be bypassed by a
+    misleading name. Only when the price is missing/unparsable does the
+    ``free`` suffix come in: upstream names its zero-cost tiers that way
+    (``hy4flash-free``, ``hy4free``) and those ids are not always present in
+    the priced catalogue table.
+    """
+    credits = (item or {}).get("credits")
+    if credits_is_free(credits):
+        return True
+    if str(credits or "").strip():
+        # 明确写了价格但不是免费：付费判定优先于任何名称推断。
+        return False
+    return str(mid or "").strip().lower() in wb_accounts.CONFIRMED_FREE_MODEL_IDS
+
+
+def free_models_by_realm():
+    """realm -> set of model ids that cost nothing ("x0.00" or confirmed free).
+
+    Built in precedence order: ``CONFIRMED_FREE_MODEL_IDS`` -> bundled static
+    snapshot -> desktop cache file -> live ``_models_cache`` - all local
+    reads, no network - and cached for a minute so the request path pays
+    nothing. An explicit non-zero price in a higher layer removes the model
+    from the free set even if a lower layer or the confirmed list included it.
     """
     now = time.time()
-    data = _free_models_cache.get("data")
-    if data is not None and (now - _free_models_cache.get("at", 0.0)) < _FREE_MODELS_TTL:
-        return data
+    with _free_models_lock:
+        data = _free_models_cache.get("data")
+        if data is not None and (now - _free_models_cache.get("at", 0.0)) < _FREE_MODELS_TTL:
+            return data
     out = {}
     for realm, source in (("intl", getattr(wb_catalog, "STATIC_INTL_MODELS", [])),
                           ("cn", getattr(wb_catalog, "STATIC_CN_MODELS", []))):
-        free = set()
+        by_lower = {mid.lower(): mid
+                    for mid in wb_accounts.CONFIRMED_FREE_MODEL_IDS}
+
+        def _apply(mid, item):
+            key = str(mid or "").strip()
+            low = key.lower()
+            if not low:
+                return
+            credits = item.get("credits") if isinstance(item, dict) else None
+            if credits_is_free(credits):
+                by_lower[low] = key
+            elif str(credits or "").strip():
+                by_lower.pop(low, None)
+
         for item in source or []:
-            if not isinstance(item, dict):
-                continue
-            mid = str(item.get("id") or "").strip()
-            if mid and credits_is_free(item.get("credits")):
-                free.add(mid)
+            if isinstance(item, dict):
+                _apply(item.get("id"), item)
         cached = read_cached_remote_catalog(realm)
         if cached:
             for mid, item in (cached[1] or {}).items():
-                if isinstance(item, dict) and credits_is_free(item.get("credits")):
-                    free.add(str(mid))
+                _apply(mid, item)
         # The live /v3/config result can contain a newly free model that neither
         # the bundled snapshot nor the desktop cache file knows yet (hy4free).
         live = (_models_cache.get(realm) or {}).get("data") or []
         for mid, item in live:
-            if isinstance(item, dict) and credits_is_free(item.get("credits")):
-                free.add(str(mid))
-        out[realm] = free
-    _free_models_cache.update({"at": now, "data": out})
+            _apply(mid, item)
+        out[realm] = set(by_lower.values())
+    with _free_models_lock:
+        _free_models_cache.update({"at": time.time(), "data": out})
     return out
 
 
@@ -4402,6 +4524,23 @@ _EMPTY_POLICIES = {}
 _EMPTY_TIMELINE = []
 
 
+def _open_usage_or_file(path=None, mode="rb", encoding=None):
+    path = path or USAGE_LOG
+    if path != USAGE_LOG:
+        return open(path, mode, encoding=encoding)
+    if not wb_usage_io.has_archive(path):
+        try:
+            handle = open(path, mode, encoding=encoding) if encoding else open(path, mode)
+        except FileNotFoundError:
+            if not wb_usage_io.has_archive(path):
+                raise
+        else:
+            if not wb_usage_io.has_archive(path):
+                return handle
+            handle.close()
+    return wb_usage_io.open_log(path, mode, encoding)
+
+
 def _usage_log_key(path=None):
     """(size, device, inode) of the usage log, or a zero key when it is gone.
 
@@ -4417,7 +4556,9 @@ def _usage_log_key(path=None):
     event journal with the same rule.
     """
     try:
-        info = os.stat(path or USAGE_LOG)
+        if path is None or path == USAGE_LOG:
+            return wb_usage_io.log_key(USAGE_LOG)
+        info = os.stat(path)
         return (info.st_size, info.st_dev, info.st_ino)
     except OSError:
         return (0, 0, 0)
@@ -4455,7 +4596,7 @@ def _log_tail_signature(offset, path=None):
     if offset <= 0:
         return b""
     try:
-        with open(path or USAGE_LOG, "rb") as fh:
+        with _open_usage_or_file(path) as fh:
             start = max(0, offset - _TAIL_SIGNATURE)
             fh.seek(start)
             return fh.read(offset - start)
@@ -4872,7 +5013,63 @@ def _realm_fold_reproducible(disk):
     return pool == disk
 
 
-def _scan_usage_from(offset, fold, stop_at=None, skip=None, skip_raw=None, path=None):
+_usage_scan_local = threading.local()
+
+
+def _scan_usage_from(offset, fold, stop_at=None, skip=None, skip_raw=None, path=None,
+                     bounds=None):
+    is_usage = path is None or path == USAGE_LOG
+    batch = getattr(_usage_scan_local, "batch", None) if is_usage else None
+    if batch is not None:
+        ceiling, parsed, boundaries = batch
+        stop_at = ceiling if stop_at is None else min(ceiling, stop_at)
+        if skip is None and skip_raw is None and bounds is None and offset < stop_at:
+            if stop_at - offset > _BOARD_SCAN_BYTES:
+                key = offset, stop_at
+                if key not in boundaries:
+                    boundaries[key] = wb_usage_io.scan_boundary(
+                        USAGE_LOG, offset, stop_at, _BOARD_SCAN_BYTES)
+                stop_at = boundaries[key]
+            key = offset, stop_at
+            if key not in parsed:
+                rows = []
+                end, error = _read_usage_rows(offset, None, stop_at, capture=rows)
+                parsed[key] = rows, end, error
+            rows, end, error = parsed[key]
+            for row_end, row in rows:
+                try:
+                    fold(row)
+                except Exception as exc:
+                    return row_end, exc
+            return end, error
+    if is_usage and bounds is not None and wb_usage_io.has_archive(USAGE_LOG):
+        end = offset
+        span = None
+        for begin, finish in wb_usage_io.iter_blocks(
+                USAGE_LOG, *bounds, offset=offset, stop_at=stop_at):
+            if finish <= offset:
+                continue
+            begin = max(offset, begin)
+            if stop_at is not None:
+                if begin >= stop_at:
+                    break
+                finish = min(stop_at, finish)
+            if span is not None and span[1] == begin:
+                span = span[0], finish
+                continue
+            if span is not None:
+                end, error = _read_usage_rows(span[0], fold, span[1], skip, skip_raw)
+                if error is not None:
+                    return end, error
+            span = begin, finish
+        if span is not None:
+            return _read_usage_rows(span[0], fold, span[1], skip, skip_raw)
+        return end, None
+    return _read_usage_rows(offset, fold, stop_at, skip, skip_raw, path)
+
+
+def _read_usage_rows(offset, fold, stop_at=None, skip=None, skip_raw=None, path=None,
+                     capture=None):
     """Fold every row past `offset` into `fold(row)`; returns (offset, error).
 
     The offset handed back is the end of the last row the pass got through.
@@ -4915,7 +5112,7 @@ def _scan_usage_from(offset, fold, stop_at=None, skip=None, skip_raw=None, path=
     if stop_at is not None and offset >= stop_at:
         return offset, None
     try:
-        with open(path or USAGE_LOG, "rb") as fh:
+        with _open_usage_or_file(path) as fh:
             fh.seek(offset)
             while True:
                 if stop_at is not None and offset >= stop_at:
@@ -4960,7 +5157,10 @@ def _scan_usage_from(offset, fold, stop_at=None, skip=None, skip_raw=None, path=
                     offset = end
                     continue
                 try:
-                    fold(row)
+                    if capture is None:
+                        fold(row)
+                    else:
+                        capture.append((end, row))
                 except Exception as exc:
                     return end, exc
                 offset = end
@@ -5339,6 +5539,14 @@ def _usage_snap_state_cold(r, pricing_on):
     return _usage_snap_state[r]["offset"] <= 0
 
 
+def _fold_snapshot_state(row, state, r, pricing_on, pricing):
+    day = _usage_day_bucket(state, row, r, _day_snapshot_bucket)
+    hour = None if day is None else _usage_hour_bucket(state, row, day)
+    extras = () if day is None else ((day,) if hour is None else (day, hour))
+    _fold_usage_snapshot(row, state["snap"], r, None, None, pricing_on,
+                         also=extras, pricing=pricing, priced=state["pricing"])
+
+
 def _usage_snap_state_ready(r, pricing_on):
     """把 `r` 的 all-time 折叠推进到文件尾；返回 (state, offset, error)。
 
@@ -5353,16 +5561,8 @@ def _usage_snap_state_ready(r, pricing_on):
     state = _usage_snap_state[r]
     priced = state["pricing"]
 
-    def fold(row):
-        # 一行折三处：all-time 半 + 它所属那天的窗口半 + 那个小时的小时桶。
-        # 过滤与算价在 _fold_usage_snapshot 里只做一次。
-        day = _usage_day_bucket(state, row, r, _day_snapshot_bucket)
-        hour = None if day is None else _usage_hour_bucket(state, row, day)
-        extras = () if day is None else ((day,) if hour is None else (day, hour))
-        _fold_usage_snapshot(row, state["snap"], r, None, None, pricing_on,
-                             also=extras, pricing=pricing, priced=priced)
-
-    offset, error = _scan_usage_from(state["offset"], fold)
+    offset, error = _scan_usage_from(state["offset"], lambda row:
+        _fold_snapshot_state(row, state, r, pricing_on, pricing))
     if error is None:
         state["offset"] = offset
         state["tail"] = _log_tail_signature(offset)
@@ -5431,7 +5631,8 @@ def _scan_usage_snapshot_window(r, since, until, pricing_on=None):
         skip=lambda line: _line_outside_window(line, since or None,
                                                  until or None),
         skip_raw=lambda raw: _line_outside_window_bytes(raw, since or None,
-                                                        until or None))
+                                                        until or None),
+        bounds=(since or None, until or None))
     if error is not None:
         log(f"usage snapshot read failed: {error}")
     return snap
@@ -5571,6 +5772,31 @@ def _usage_snapshot_window_from_hours(r, since, until, pricing_on):
     return snap
 
 
+def _usage_day_window_parts(state, since, until):
+    """Full local days and inclusive partial edges in a covered window."""
+    if not since or not _usage_day_buckets_enabled():
+        return None
+    try:
+        first = _local_day_key(since)
+        last = _local_day_key(until) if until is not None else None
+        if first == last or not _days_cover(state, first):
+            return None
+        next_day = _local_midnight(since, -1)
+        last_start = _day_key_start(last) if last is not None else None
+        if not next_day > since or (last_start is not None and last_start > until):
+            return None
+        whole = [state["days"][key] for key in sorted(state["days"])
+                 if key > first and (last is None or key < last)]
+        if not whole:
+            return None
+        edges = [(since, math.nextafter(next_day, -math.inf))]
+        if last is not None:
+            edges.append((last_start, until))
+        return whole, edges
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def _usage_snapshot_window(r, since, until, pricing_on=None):
     """窗口半快照：对齐窗口由日桶/小时桶相加，其余保持整段扫描。
 
@@ -5638,7 +5864,22 @@ def _usage_snapshot_uncached(realm=None, since=None, until=None):
     # Cost figures are CNY; the panel divides by this rate to show USD
     # without a round trip.
     snap["usd_cny"] = wb_pricing.usd_cny()
-    snap["accounts_map"] = {a.uid: {"nickname": a.nickname, "realm": a.realm} for a in POOL.accounts} if POOL else {}
+    acct_map = {a.uid: {"nickname": a.nickname, "realm": a.realm} for a in POOL.accounts} if POOL else {}
+    try:
+        ca_pool = wb_codearts.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+        for ca in list(ca_pool.accounts):
+            if ca.uid and ca.uid not in acct_map:
+                acct_map[ca.uid] = {"nickname": ca.nickname, "realm": "codearts"}
+    except Exception:
+        pass
+    try:
+        lx_pool = wb_lingxi.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+        for lx in list(lx_pool.accounts):
+            if lx.uid and lx.uid not in acct_map:
+                acct_map[lx.uid] = {"nickname": lx.nickname, "realm": "lingxi"}
+    except Exception:
+        pass
+    snap["accounts_map"] = acct_map
     snap["account"] = {
         "uid": (rep.uid if rep else ""),
         "domain": (rep.domain if rep else ""),
@@ -5669,7 +5910,7 @@ def _tail_lines(path, max_lines, chunk=256 * 1024):
     """
     lines = []
     try:
-        with open(path, "rb") as fh:
+        with _open_usage_or_file(path) as fh:
             fh.seek(0, os.SEEK_END)
             pos = fh.tell()
             buf = b""
@@ -5940,61 +6181,48 @@ def _usage_timeseries_scan(realm, lo, hi, step):
     # 逐条一致（键唯一，堆的替换规则与稳定排序的取舍等价）。
     credits = []
     credit_seq = 0
-    try:
-        with open(USAGE_LOG, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                # Cheap window test first: a day or week window covers a small
-                # slice of a multi-day log, and the json.loads this skips is
-                # what made a cold scan expensive. A line the check cannot read
-                # exactly falls through to the full parse and the full test
-                # below, so a skipped row is always one the parse would have
-                # skipped as well - same output, fewer parses.
-                if _line_outside_window(line, lo, hi):
-                    continue
-                try:
-                    row = json.loads(line)
-                except Exception:
-                    continue
-                if realm and not row_matches_realm(row, realm):
-                    continue
-                at = row.get("at") or 0
-                if at < lo or at > hi:
-                    continue
-                key = int((at - origin) // step)
-                bucket = buckets.setdefault(key, {
-                    "at": origin + key * step, "requests": 0, "errors": 0,
-                    "prompt_tokens": 0, "completion_tokens": 0,
-                    "reasoning_tokens": 0, "cached_tokens": 0,
-                    "total_tokens": 0, "credit": 0.0,
-                })
-                outcome = row_outcome(row)
-                if outcome == "completed":
-                    bucket["requests"] += 1
-                    for field in ("prompt_tokens", "completion_tokens",
-                                  "reasoning_tokens", "cached_tokens",
-                                  "total_tokens"):
-                        bucket[field] += (row.get(field) or 0)
-                else:
-                    bucket["errors"] += 1
-                credit = row.get("credit") or 0
-                if outcome != "client_aborted":
-                    bucket["credit"] += credit
-                if credit > 0:
-                    seq = -credit_seq
-                    credit_seq += 1
-                    if len(credits) < _SERIES_CREDITS_KEEP:
-                        heapq.heappush(credits,
-                                       (at, seq, _series_credit_entry(at, row)))
-                    elif (at, seq) > (credits[0][0], credits[0][1]):
-                        heapq.heapreplace(credits,
-                                          (at, seq, _series_credit_entry(at, row)))
-    except FileNotFoundError:
-        pass
-    except Exception as exc:
-        log("usage timeseries read failed: %s" % exc)
+    def fold(row):
+        nonlocal credit_seq
+        if realm and not row_matches_realm(row, realm):
+            return
+        at = row.get("at") or 0
+        if at < lo or at > hi:
+            return
+        key = int((at - origin) // step)
+        bucket = buckets.setdefault(key, {
+            "at": origin + key * step, "requests": 0, "errors": 0,
+            "prompt_tokens": 0, "completion_tokens": 0,
+            "reasoning_tokens": 0, "cached_tokens": 0,
+            "total_tokens": 0, "credit": 0.0,
+        })
+        outcome = row_outcome(row)
+        if outcome == "completed":
+            bucket["requests"] += 1
+            for field in ("prompt_tokens", "completion_tokens",
+                          "reasoning_tokens", "cached_tokens",
+                          "total_tokens"):
+                bucket[field] += (row.get(field) or 0)
+        else:
+            bucket["errors"] += 1
+        credit = row.get("credit") or 0
+        if outcome != "client_aborted":
+            bucket["credit"] += credit
+        if credit > 0:
+            seq = -credit_seq
+            credit_seq += 1
+            if len(credits) < _SERIES_CREDITS_KEEP:
+                heapq.heappush(credits,
+                               (at, seq, _series_credit_entry(at, row)))
+            elif (at, seq) > (credits[0][0], credits[0][1]):
+                heapq.heapreplace(credits,
+                                  (at, seq, _series_credit_entry(at, row)))
+
+    _, error = _scan_usage_from(
+        0, fold, skip=lambda line: _line_outside_window(line, lo, hi),
+        skip_raw=lambda raw: _line_outside_window_bytes(raw, lo, hi),
+        bounds=(lo, hi))
+    if error is not None:
+        log("usage timeseries read failed: %s" % error)
     # 堆里就是窗口内的前 50 条；按同一把键排出（键唯一，等于旧实现的稳定
     # 排序结果：at 倒序、同 at 保持日志顺序）。
     credits.sort(key=lambda item: (item[0], item[1]), reverse=True)
@@ -6131,7 +6359,7 @@ def _count_usage_scan(state):
     """
     offset = state["offset"]
     try:
-        with open(USAGE_LOG, "rb") as fh:
+        with _open_usage_or_file() as fh:
             fh.seek(offset)
             while True:
                 raw = fh.readline()
@@ -6228,7 +6456,7 @@ def _recent_index_enabled():
 
     与 WB_USAGE_CACHE 同款：每次调用读环境变量，不在导入时定死。
     """
-    return os.environ.get("WB_RECENT_INDEX", "0").strip().lower() in (
+    return os.environ.get("WB_RECENT_INDEX", "1").strip().lower() in (
         "1", "true", "yes", "on")
 
 
@@ -6420,7 +6648,7 @@ def _recent_index_extend(state):
         return False
     offset = state["size"]
     try:
-        with open(USAGE_LOG, "rb") as fh:
+        with _open_usage_or_file() as fh:
             fh.seek(offset)
             while True:
                 raw = fh.readline()
@@ -6774,7 +7002,7 @@ def _recent_index_read(start, realm, skip, take):
     rows = []
     seen = 0
     try:
-        with open(USAGE_LOG, "rb") as fh:
+        with _open_usage_or_file() as fh:
             fh.seek(start)
             buf = b""
             while len(rows) < take:
@@ -6823,7 +7051,7 @@ def _recent_backward_page(realm, page, limit):
     matching = []
     chunk = 256 * 1024
     try:
-        with open(USAGE_LOG, "rb") as fh:
+        with _open_usage_or_file() as fh:
             fh.seek(0, os.SEEK_END)
             pos = fh.tell()
             buf = b""
@@ -6891,7 +7119,7 @@ def _recent_scan_filtered(realm, need, filters, scan_cap=None):
     truncated = False
     chunk = 256 * 1024
     try:
-        with open(USAGE_LOG, "rb") as fh:
+        with _open_usage_or_file() as fh:
             fh.seek(0, os.SEEK_END)
             pos = fh.tell()
             buf = b""
@@ -6941,7 +7169,7 @@ def _recent_scan_filtered(realm, need, filters, scan_cap=None):
     return matching, scanned, truncated
 
 
-def recent_filter_match(item, account=None, model=None, key=None, outcome=None):
+def recent_filter_match(item, account=None, model=None, key=None, outcome=None, req_id=None):
     """一条 usage 行是否命中「最近请求」的过滤条件。
 
     outcome 里的 failed 是一个桶：failed / upstream_aborted / client_aborted 都算
@@ -6954,6 +7182,12 @@ def recent_filter_match(item, account=None, model=None, key=None, outcome=None):
         return False
     if key and (item.get("key") or "") != key:
         return False
+    if req_id:
+        q_req = str(req_id).strip().lower()
+        cand_req = str(item.get("request_id") or "").lower()
+        cand_up = str(item.get("upstream_request_id") or "").lower()
+        if q_req not in cand_req and q_req not in cand_up:
+            return False
     if outcome:
         o = row_outcome(item)
         if outcome == "failed":
@@ -6967,8 +7201,49 @@ def recent_filter_match(item, account=None, model=None, key=None, outcome=None):
     return True
 
 
+_recent_reply_lock = threading.Lock()
+_recent_replies = OrderedDict()
+
+
+def _recent_reply_stamp():
+    pricing = _pricing_inputs()
+    return (USAGE_LOG, wb_usage_io.log_key(USAGE_LOG), wb_usage_io.active_stamp(USAGE_LOG),
+            _realm_inputs(), wb_usage_io.active_stamp(wb_settings.settings_path(ACCOUNTS_DIR)),
+            tuple(_object_digest(item) for item in pricing) if pricing else None,
+            wb_pricing.usd_cny(), _recent_index_enabled(), RECENT_FILTER_SCAN_ROWS)
+
+
+def _versioned_recent_reply(query_key, revision):
+    # Resolve a stable response body before publishing its version. Never
+    # hold the page cache lock across an index rebuild or a filtered scan.
+    try:
+        stamp = _recent_reply_stamp()
+    except OSError:
+        stamp = None
+    now = time.monotonic()
+    with _recent_reply_lock:
+        cached = _recent_replies.get(query_key)
+        if (stamp is not None and cached is not None and stamp == cached[0]
+                and now - cached[1] < 15):
+            _recent_replies.move_to_end(query_key)
+            payload = cached[2]
+            if revision == payload["revision"]:
+                return {"revision": revision, "unchanged": True}
+            return payload
+    payload = _redact_account_names(recent_usage(*query_key))
+    version = hashlib.sha256(json.dumps(
+        payload, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()[:32]
+    payload["revision"] = version
+    with _recent_reply_lock:
+        _recent_replies[query_key] = stamp, now, payload
+        _recent_replies.move_to_end(query_key)
+        while len(_recent_replies) > 16:
+            _recent_replies.popitem(last=False)
+    return {"revision": version, "unchanged": True} if revision == version else payload
+
+
 def recent_usage(limit=100, realm=None, page=1, account=None, model=None, key=None,
-                 outcome=None):
+                 outcome=None, req_id=None):
     """Paginated rows from the tail of the log (page 1 is latest).
 
     Reading backward in chunks keeps this in the millisecond range while
@@ -7001,6 +7276,8 @@ def recent_usage(limit=100, realm=None, page=1, account=None, model=None, key=No
         filters["key"] = str(key)
     if outcome:
         filters["outcome"] = str(outcome)
+    if req_id:
+        filters["req_id"] = str(req_id)
     scanned = None
     total_exact = True
     if filters:
@@ -7118,6 +7395,15 @@ def _bind_pools():
     else:
         TEXTS = wb_pool_text.TextPool(POOL, log=log)
         MEDIAS = wb_pool_media.MediaPool(POOL, log=log)
+        if getattr(POOL, "_inflight_keys_fn", None) is None:
+            POOL._inflight_keys_fn = session_inflight_keys
+        if getattr(POOL, "_account_inflight_fn", None) is None:
+            POOL._account_inflight_fn = account_inflight_snapshot
+        if getattr(POOL, "_stale_wake_hook", None) is None:
+            POOL._stale_wake_hook = (
+                lambda: CREDITS_REFRESHER.wake()
+                if globals().get("CREDITS_REFRESHER") is not None else None
+            )
     return TEXTS, MEDIAS
 
 
@@ -7141,6 +7427,35 @@ def pinned_account():
 SCHEDULER = None
 PRICING = None
 CREDITS_REFRESHER = None
+REDIS_SYNC = None
+
+
+def _redis_state_key():
+    raw = (os.environ.get("WB_REDIS_STATE_KEY") or "").strip()
+    if raw:
+        return raw
+    host = (socket.gethostname() or "default").strip() or "default"
+    return "wb:core_state:%s" % host
+
+
+def _core_pool_view():
+    if POOL is None or not hasattr(POOL, "core_pool_status"):
+        return {}
+    status = POOL.core_pool_status()
+    status["redis_sync"] = (
+        REDIS_SYNC.status() if REDIS_SYNC is not None else {"enabled": False}
+    )
+    try:
+        ca_pool = wb_codearts.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+        status["codearts"] = ca_pool.core_pool_status()
+    except Exception:
+        pass
+    try:
+        lx_pool = wb_lingxi.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+        status["lingxi"] = lx_pool.core_pool_status()
+    except Exception:
+        pass
+    return status
 
 # ------------------------------------------------- 全量刷积分的并发与节奏护栏
 # 「一键刷新积分」与账号页的自动补快照都会打这条全扫路径：不带 uid/realm 时它对
@@ -7260,14 +7575,21 @@ def _realm_selectable(realm):
             return wb_settings.codearts_configured(ACCOUNTS_DIR)
         except Exception:
             return False
+    if realm == "lingxi":
+        try:
+            return wb_settings.lingxi_configured(ACCOUNTS_DIR)
+        except Exception:
+            return False
     return False
 
 
 def realm_options():
-    """看板/`/realm` 的出口选项。CodeArts 未配置时不出现在列表里。"""
+    """看板/`/realm` 的出口选项。CodeArts/灵犀未配置时不出现在列表里。"""
     options = ["intl", "cn"]
     if _realm_selectable("codearts"):
         options.append("codearts")
+    if _realm_selectable("lingxi"):
+        options.append("lingxi")
     return options
 
 
@@ -7283,6 +7605,15 @@ def reconcile_codearts_realm():
     return False
 
 
+def reconcile_lingxi_realm():
+    """灵犀被关闭后，把默认出口从 lingxi 收敛回 intl。"""
+    if CURRENT_REALM == "lingxi" and not _realm_selectable("lingxi"):
+        save_persisted_realm("intl")
+        log("lingxi realm disabled; default exit reset to intl")
+        return True
+    return False
+
+
 def load_persisted_realm():
     global CURRENT_REALM
     path = realm_state_file()
@@ -7291,10 +7622,10 @@ def load_persisted_realm():
             with open(path, "r", encoding="utf-8") as fh:
                 d = json.load(fh)
                 r = d.get("realm")
-                if r in ("intl", "cn", "codearts"):
-                    if r == "codearts" and not _realm_selectable(r):
-                        log("persisted realm 'codearts' is not configured; "
-                            "falling back to intl")
+                if r in ("intl", "cn", "codearts", "lingxi"):
+                    if r in ("codearts", "lingxi") and not _realm_selectable(r):
+                        log("persisted realm '%s' is not configured; "
+                            "falling back to intl" % r)
                         return CURRENT_REALM
                     CURRENT_REALM = r
                     return CURRENT_REALM
@@ -7303,8 +7634,8 @@ def load_persisted_realm():
     return CURRENT_REALM
 def save_persisted_realm(realm):
     global CURRENT_REALM
-    if realm in ("intl", "cn", "codearts"):
-        if realm == "codearts" and not _realm_selectable(realm):
+    if realm in ("intl", "cn", "codearts", "lingxi"):
+        if realm in ("codearts", "lingxi") and not _realm_selectable(realm):
             return CURRENT_REALM
         CURRENT_REALM = realm
         try:
@@ -7924,6 +8255,13 @@ def proxy_slots_view():
         # CodeArts is optional; a broken account file must not take down the
         # WorkBuddy proxy-slot panel.
         pass
+    try:
+        for account in wb_lingxi.pool_for(ACCOUNTS_DIR).accounts:
+            slot_id = account.proxy_slot
+            if slot_id and not account.disabled:
+                counts[slot_id] = counts.get(slot_id, 0) + 1
+    except Exception:
+        pass
     out = []
     for entry in wb_settings.proxy_slots(ACCOUNTS_DIR):
         item = dict(entry)
@@ -8097,7 +8435,7 @@ def _fold_usage_by_account(row, buckets):
         bucket = buckets[key] = {
             "account": key, "requests": 0, "prompt_tokens": 0,
             "completion_tokens": 0, "reasoning_tokens": 0,
-            "cached_tokens": 0, "total_tokens": 0, "models": {},
+            "cached_tokens": 0, "total_tokens": 0, "credit": 0.0, "models": {},
         }
     bucket["requests"] += 1
     bucket["prompt_tokens"] += row.get("prompt_tokens") or 0
@@ -8105,6 +8443,14 @@ def _fold_usage_by_account(row, buckets):
     bucket["reasoning_tokens"] += row.get("reasoning_tokens") or 0
     bucket["cached_tokens"] += row.get("cached_tokens") or 0
     bucket["total_tokens"] += row.get("total_tokens") or 0
+    raw_credit = row.get("credit")
+    try:
+        credit_val = float(raw_credit) if raw_credit is not None else 0.0
+        if not math.isfinite(credit_val):
+            credit_val = 0.0
+    except (TypeError, ValueError):
+        credit_val = 0.0
+    bucket["credit"] = float(bucket.get("credit") or 0.0) + credit_val
     model = row.get("model") or "?"
     models = bucket["models"]
     models[model] = models.get(model, 0) + 1
@@ -8155,6 +8501,7 @@ def _usage_by_account_uncached():
     buckets = _usage_by_account_buckets()
     out = sorted(buckets.values(), key=lambda b: -b["total_tokens"])
     for item in out:
+        item["credit"] = round(float(item.get("credit") or 0.0), 4)
         item["models"] = sorted(item["models"].items(), key=lambda kv: -kv[1])[:5]
     return out
 _analytics_cache = {}
@@ -8502,6 +8849,16 @@ def _analytics_state_cold(realm, pricing_on=None):
     return _analytics_state[realm]["offset"] <= 0
 
 
+def _fold_analytics_state(row, state, realm, pricing_on, pricing):
+    at = row.get("at") or 0
+    state["max_at"] = max(state["max_at"], at)
+    day = _usage_day_bucket(state, row, realm, _day_analytics_bucket)
+    hour = _analytics_hour_bucket(day, at)
+    also = [(bucket, _ANALYTICS_WINDOW) for bucket in (day, hour) if bucket is not None]
+    _fold_usage_analytics(row, realm, state["maps"], _ANALYTICS_ALL, pricing_on,
+                          also=also, pricing=pricing, priced=state["pricing"])
+
+
 def _analytics_state_ready(realm, pricing_on=None):
     """把 `realm` 的 all-time 折叠推进到文件尾；返回 (state, offset, error)。
 
@@ -8524,25 +8881,8 @@ def _analytics_state_ready(realm, pricing_on=None):
     state = _analytics_state[realm]
     priced = state["pricing"]
 
-    def fold(row):
-        # 一行折三处：all-time 半 + 它所属那天的窗口半 + 那天里它所属那小时
-        # 的窗口半（过滤与算价只做一次）。
-        at = row.get("at") or 0
-        if at > state["max_at"]:
-            state["max_at"] = at
-        day = _usage_day_bucket(state, row, realm, _day_analytics_bucket)
-        hour = _analytics_hour_bucket(day, at)
-        if day is None:
-            also = None
-        elif hour is None:
-            also = ((day, _ANALYTICS_WINDOW),)
-        else:
-            also = ((day, _ANALYTICS_WINDOW), (hour, _ANALYTICS_WINDOW))
-        _fold_usage_analytics(
-            row, realm, state["maps"], _ANALYTICS_ALL, pricing_on, also=also,
-            pricing=pricing, priced=priced)
-
-    offset, error = _scan_usage_from(state["offset"], fold)
+    offset, error = _scan_usage_from(state["offset"], lambda row:
+        _fold_analytics_state(row, state, realm, pricing_on, pricing))
     if error is None:
         state["offset"] = offset
         state["tail"] = _log_tail_signature(offset)
@@ -8715,8 +9055,27 @@ def _analytics_window(realm, since, until, stop_at, pricing_on):
         if maps is not None:
             return maps
         # 小时层没盖住：冷路径现折一份按小时分组的窗口半，口径与小时层一致。
-        return _scan_usage_analytics_window_hours(realm, since, until, stop_at,
-                                                  pricing_on)
+        if (not getattr(_usage_scan_local, "board_window", False)
+                or until is None or _window_hour_aligned(until)):
+            return _scan_usage_analytics_window_hours(realm, since, until, stop_at,
+                                                      pricing_on)
+    if not getattr(_usage_scan_local, "board_window", False):
+        return _scan_usage_analytics_window(realm, since, until, stop_at=stop_at,
+                                            pricing_on=pricing_on)
+    with _analytics_state_lock:
+        state = _analytics_state.get(realm)
+        parts = (_usage_day_window_parts(state, since, until)
+                 if state is not None and state["offset"] == stop_at else None)
+        if parts is not None:
+            whole, edges = parts
+            maps = _new_analytics_maps()
+            for day in whole:
+                _add_analytics_window_maps(maps, day)
+    if parts is not None:
+        for lo, hi in edges:
+            _add_analytics_window_maps(maps, _scan_usage_analytics_window(
+                realm, lo, hi, stop_at=stop_at, pricing_on=pricing_on))
+        return maps
     return _scan_usage_analytics_window(realm, since, until, stop_at=stop_at,
                                         pricing_on=pricing_on)
 
@@ -8748,7 +9107,8 @@ def _scan_usage_analytics_window(realm, since, until, stop_at=None, pricing_on=N
     _, error = _scan_usage_from(
         0, fold, stop_at=stop_at,
         skip=lambda line: _line_outside_window(line, since, until),
-        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until))
+        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until),
+        bounds=(since, until))
     if error is not None:
         log("compute_usage_analytics failed: %s" % error)
     return maps
@@ -9280,8 +9640,10 @@ def _prune_day_buckets(state, days, newest_key):
     留满保留天数。被摘掉的天由查询侧按「这一天还有没有 hours」自己表达
     （见 _analytics_window_from_hours），所以这里不用另存一个 floor。
     """
-    horizon = _local_day_key(_day_key_start(newest_key)
-                             - _usage_day_keep_days() * 86400)
+    newest_at = _day_key_start(newest_key)
+    keep_days = _usage_day_keep_days()
+    horizon = _local_day_key(newest_at - max(
+        keep_days, state.get("history_days", 0)) * 86400)
     for old in [k for k in days if k < horizon]:
         del days[old]
     floor = state.get("days_floor")
@@ -9298,6 +9660,11 @@ def _prune_day_buckets(state, days, newest_key):
     if state.get("hours_keep"):
         hour_horizon = _local_day_key(_day_key_start(newest_key)
                                       - _usage_hour_keep_hours() * 3600)
+        for key, bucket in days.items():
+            if key < hour_horizon:
+                bucket.pop("hours", None)
+    if state.get("history_days"):
+        hour_horizon = _local_day_key(newest_at - keep_days * 86400)
         for key, bucket in days.items():
             if key < hour_horizon:
                 bucket.pop("hours", None)
@@ -9451,37 +9818,37 @@ def _add_analytics_models(dst, src):
             tgt[field] += stat.get(field) or 0
 
 
-def _add_analytics_window_maps(dst, src):
+def _add_analytics_window_maps(dst, src, half=_ANALYTICS_WINDOW):
     """把一份窗口形状的 analytics maps 并入另一份（日桶求和用）。
 
     日桶本身就是 _ANALYTICS_WINDOW 那一半的形状（window / window_models），
     所以这里只动这两个键；realms / last_at 照并，虽然 _merge_analytics_halves
     最终取的是 all-time 侧的值。
     """
+    stat, models = half
     _add_analytics_stat(dst["summary"], src["summary"])
     for uid, entry in src["accts"].items():
         tgt = dst["accts"].get(uid)
         if tgt is None:
             tgt = dst["accts"][uid] = {
                 "uid": uid, "nickname": uid, "realm": entry["realm"],
-                "domain": "", "window": _new_analytics_stat(),
-                "window_models": {}}
-        _add_analytics_stat(tgt["window"], entry["window"])
-        _add_analytics_models(tgt["window_models"], entry["window_models"])
+                "domain": "", stat: _new_analytics_stat(), models: {}}
+        _add_analytics_stat(tgt[stat], entry[stat])
+        _add_analytics_models(tgt[models], entry[models])
     for mid, entry in src["models"].items():
         tgt = dst["models"].get(mid)
         if tgt is None:
             tgt = dst["models"][mid] = {"model": mid,
-                                        "window": _new_analytics_stat()}
-        _add_analytics_stat(tgt["window"], entry["window"])
+                                        stat: _new_analytics_stat()}
+        _add_analytics_stat(tgt[stat], entry[stat])
     for kid, entry in src["keys"].items():
         tgt = dst["keys"].get(kid)
         if tgt is None:
             tgt = dst["keys"][kid] = {
-                "key": kid, "window": _new_analytics_stat(),
-                "window_models": {}, "realms": {}, "last_at": 0}
-        _add_analytics_stat(tgt["window"], entry["window"])
-        _add_analytics_models(tgt["window_models"], entry["window_models"])
+                "key": kid, stat: _new_analytics_stat(),
+                models: {}, "realms": {}, "last_at": 0}
+        _add_analytics_stat(tgt[stat], entry[stat])
+        _add_analytics_models(tgt[models], entry[models])
         for rr, count in entry["realms"].items():
             tgt["realms"][rr] = tgt["realms"].get(rr, 0) + count
         if entry["last_at"] > tgt["last_at"]:
@@ -9553,7 +9920,8 @@ def _scan_usage_snapshot_window_days(r, since, until, pricing_on=None):
         skip=lambda line: _line_outside_window(line, since or None,
                                                until or None),
         skip_raw=lambda raw: _line_outside_window_bytes(raw, since or None,
-                                                        until or None))
+                                                        until or None),
+        bounds=(since or None, until or None))
     if error is not None:
         log(f"usage snapshot read failed: {error}")
     snap = _empty_stats()
@@ -9604,7 +9972,8 @@ def _scan_usage_snapshot_window_hours(r, since, until, pricing_on=None):
         skip=lambda line: _line_outside_window(line, since or None,
                                                until or None),
         skip_raw=lambda raw: _line_outside_window_bytes(raw, since or None,
-                                                        until or None))
+                                                        until or None),
+        bounds=(since or None, until or None))
     if error is not None:
         log(f"usage snapshot read failed: {error}")
     snap = _empty_stats()
@@ -9635,7 +10004,8 @@ def _scan_usage_analytics_window_days(realm, since, until, stop_at=None,
     _, error = _scan_usage_from(
         0, fold, stop_at=stop_at,
         skip=lambda line: _line_outside_window(line, since, until),
-        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until))
+        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until),
+        bounds=(since, until))
     if error is not None:
         log("compute_usage_analytics failed: %s" % error)
     out = _new_analytics_maps()
@@ -9682,7 +10052,8 @@ def _scan_usage_analytics_window_hours(realm, since, until, stop_at=None,
     _, error = _scan_usage_from(
         0, fold, stop_at=stop_at,
         skip=lambda line: _line_outside_window(line, since, until),
-        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until))
+        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until),
+        bounds=(since, until))
     if error is not None:
         log("compute_usage_analytics failed: %s" % error)
     out = _new_analytics_maps()
@@ -9832,6 +10203,10 @@ def _fold_usage_series(row, r, state):
     # 分钟环放在小时桶的午夜兜底之前：兜底会 return（那一天的 hours 摘掉），
     # 而分钟环与日/小时格点无关，漏折一行就会让它的覆盖出现空洞。
     _fold_usage_series_minute(state, row, at)
+    if "hours" not in bucket:
+        if state.get("history_days") and (row.get("credit") or 0) > 0:
+            _series_credit_push(state["credits"], row, at)
+        return
     if at < bucket["at"]:
         # 本地午夜落在不存在的小时里（极少数时区的夏令时正好在午夜切换）：
         # 这一天的行放不进小时格点，把 hours 摘掉让切片对这一天整体退回扫描
@@ -9864,12 +10239,14 @@ def _usage_series_state_ready(r):
     _usage_cache_adopt_series）。
     """
     state = _series_state.get(r)
-    if state is None:
+    history = 374 if r is None and USAGE_BOARD is not None else 0
+    if state is None or state.get("history_days", 0) != history:
         state = _series_state[r] = {
             "days": {}, "days_floor": None, "max_at": 0, "credits": [],
             "minutes": {}, "minutes_from": None,
             "hits": [], "hits_overflow": False,
-            "offset": 0, "key": None, "realm": None, "tail": b""}
+            "offset": 0, "key": None, "realm": None, "tail": b"",
+            "history_days": history}
     realm = _realm_inputs()
     log_key = _usage_log_key()
     if state["key"] is None:
@@ -10000,6 +10377,10 @@ def _series_slice_minutes(state, realm, lo, hi, day_key):
             return None
     if not _days_cover(state, day_key):
         return None
+    if state.get("history_days") and cut and len(state["credits"]) >= _SERIES_CREDITS_KEEP:
+        stamps = [entry["at"] for entry in state["credits"]]
+        if min(stamps) >= lo and sum(lo <= at <= hi for at in stamps) < _SERIES_CREDITS_KEEP:
+            return None
     series = []
     for key in sorted(minutes):
         sub = minutes[key]
@@ -10319,6 +10700,431 @@ def _compute_usage_analytics_uncached(realm=None, since=None, until=None):
         # is a second view of the same spend, not a breakdown of it.
         "keys": keys_list,
     }
+
+
+USAGE_BOARD = None
+_BOARD_SCAN_BYTES = 1024 * 1024
+_ARCHIVE_ROLLUP_VERSION = 1
+_archive_rollup_lock = threading.Lock()
+
+
+def _archive_rollup_context(plain):
+    archive = [list(stamp) if stamp else None for stamp in wb_usage_io.archive_stamp(plain)]
+    realm = _realm_inputs()
+    if not any(archive) or realm is None or not _realm_fold_reproducible(realm[1]):
+        return None
+    return [_ARCHIVE_ROLLUP_VERSION, archive, _realm_inputs_key(realm),
+            [os.environ.get("TZ"), list(time.tzname), time.timezone, time.altzone],
+            [_usage_day_buckets_enabled(), _usage_day_keep_days(),
+             _usage_hour_keep_days(), _usage_hour_keep_hours()]]
+
+
+def _archive_rollup_states(pricing):
+    snap, analytics, series = [
+        {"days": {}, "days_floor": None, "hits": [], "hits_overflow": False}
+        for _ in range(3)]
+    snap.update(snap=_empty_stats(), hours_floor_at=None)
+    analytics.update(maps=_new_analytics_maps(), max_at=0, hours_keep=True)
+    series.update(max_at=0, credits=[], minutes={}, history_days=374)
+    for state in (snap, analytics):
+        state["pricing"] = _pricing_record_new() if pricing[0] else None
+    return snap, analytics, series
+
+
+def _archive_rollup_valid(value, context, pricing):
+    if not isinstance(value, dict) or value.get("context") != context:
+        return False
+    states = value.get("states")
+    if not isinstance(states, list) or len(states) != 3:
+        return False
+    if not all(isinstance(state, dict) and "days_floor" in state and _usage_cache_hits_ok(
+            state.get("hits"), state.get("hits_overflow")) for state in states):
+        return False
+    snap, analytics, series = states
+    return (
+        _usage_cache_snapshot_ok(snap.get("snap"))
+        and _usage_cache_analytics_ok(analytics.get("maps"))
+        and _usage_cache_days_ok(snap.get("days"), snap.get("days_floor"),
+                                 _usage_cache_snapshot_ok)
+        and _usage_cache_days_ok(analytics.get("days"), analytics.get("days_floor"),
+                                 _usage_cache_analytics_day_ok)
+        and _usage_cache_days_ok(series.get("days"), series.get("days_floor"),
+                                 _usage_cache_series_bucket_ok)
+        and "hours_floor_at" in snap
+        and (snap["hours_floor_at"] is None or _usage_cache_number(snap["hours_floor_at"]))
+        and _usage_cache_number(analytics.get("max_at"))
+        and _usage_cache_number(series.get("max_at"))
+        and isinstance(series.get("minutes"), list)
+        and _usage_cache_series_minutes_ok(series["minutes"])
+        and _usage_cache_credits_ok(series.get("credits"))
+        and all("pricing" in state and _pricing_used_unchanged(state["pricing"], pricing)
+                for state in (snap, analytics)))
+
+
+def _get_archive_rollup(segment, stop, progress=None):
+    start, size, _, _, plain = segment
+    with _archive_rollup_lock:
+        if stop.is_set():
+            return None
+        context = _archive_rollup_context(plain)
+        pricing = _pricing_inputs()
+        if context is None or pricing is None:
+            return None
+        cached = wb_usage_io.read_rollup(plain)
+        if _archive_rollup_valid(cached, context, pricing):
+            return cached["states"]
+        snap, analytics, series = _archive_rollup_states(pricing)
+
+        def fold(row):
+            _fold_snapshot_state(row, snap, None, pricing[0], pricing)
+            _fold_analytics_state(row, analytics, None, pricing[0], pricing)
+            _fold_usage_series(row, None, series)
+
+        end, offset = start + size, start
+        while offset < end and not stop.is_set():
+            cap = wb_usage_io.scan_boundary(USAGE_LOG, offset, end, _BOARD_SCAN_BYTES)
+            advanced, error = _read_usage_rows(offset, fold, cap)
+            if error is not None or advanced <= offset:
+                return None
+            offset = advanced
+            if progress is not None:
+                progress(offset)
+            stop.wait(.005)
+        if offset != end or context != _archive_rollup_context(plain):
+            return None
+        for state in (snap, analytics):
+            _pricing_record_close(state["pricing"], pricing)
+        if not _pricing_unchanged(pricing, _pricing_inputs()):
+            return None
+        _prune_series_minutes(series)
+        series["minutes"] = _usage_cache_minutes_copy(series["minutes"])
+        value = {"context": context, "states": [snap, analytics, series]}
+        try:
+            wb_usage_io.write_rollup(plain, value)
+        except (OSError, ValueError) as exc:
+            log("usage archive rollup write failed: %s" % exc, level="WARN", tag="usage")
+        return value["states"]
+
+
+def _merge_rollup_price(dst, src):
+    if src is None or dst is None:
+        return
+    dst["refs"].update(src["refs"])
+    stamps = [at for at in (dst["timeline_at"], src["timeline_at"]) if at is not None]
+    dst["timeline_at"] = max(stamps) if stamps else None
+    for key in ("timeline_models", "unresolved"):
+        dst[key] = sorted(set(dst[key]) | set(src[key]))
+    dst["backfilled"] |= src["backfilled"]
+    dst["builtin"] = src["builtin"] or dst["builtin"]
+
+
+def _add_series_totals(dst, src):
+    for field in _USAGE_CACHE_SERIES_NUMBERS:
+        if field != "at":
+            dst[field] += src[field]
+
+
+def _merge_rollup_days(dst, src, add):
+    floors = [v for v in (dst["days_floor"], src["days_floor"]) if v is not None]
+    floor = max(floors) if floors else None
+    dst["days_floor"] = floor
+    days = dst["days"]
+    for key, bucket in src["days"].items():
+        if floor is not None and key < floor:
+            continue
+        if key not in days:
+            days[key] = bucket
+            continue
+        current = days[key]
+        add(current, bucket)
+        left, right = current.get("hours"), bucket.get("hours")
+        if left is not None and right is not None:
+            for hour, sub in right.items():
+                if hour in left:
+                    add(left[hour], sub)
+                else:
+                    left[hour] = sub
+        elif "hours_floor_at" in dst:
+            current["hours"] = None
+        else:
+            current.pop("hours", None)
+    for key in list(days):
+        if floor is not None and key < floor:
+            del days[key]
+    if days:
+        _prune_day_buckets(dst, days, max(days))
+    hits = dst["hits"] + src["hits"]
+    dst["hits_overflow"] |= src["hits_overflow"] or len(hits) > _CLOSED_WINDOW_HITS_MAX
+    dst["hits"] = hits[:_CLOSED_WINDOW_HITS_MAX]
+
+
+def _merge_archive_rollup(name, dst, src, pricing):
+    if name == "snapshot":
+        _add_usage_snapshot(dst["snap"], src["snap"])
+        floors = [v for v in (dst["hours_floor_at"], src["hours_floor_at"]) if v is not None]
+        dst["hours_floor_at"] = max(floors) if floors else None
+        _merge_rollup_days(dst, src, _add_usage_snapshot)
+    elif name == "analytics":
+        _add_analytics_window_maps(dst["maps"], src["maps"], _ANALYTICS_ALL)
+        dst["max_at"] = max(dst["max_at"], src["max_at"])
+        _merge_rollup_days(dst, src, _add_analytics_window_maps)
+    else:
+        dst["max_at"] = max(dst["max_at"], src["max_at"])
+        _merge_rollup_days(dst, src, _add_series_totals)
+        dst["credits"] = sorted(
+            dst["credits"] + src["credits"], key=lambda row: -row["at"])[:_SERIES_CREDITS_KEEP]
+        for key, bucket in _usage_cache_minutes_state(src["minutes"]).items():
+            if key in dst["minutes"]:
+                _add_series_totals(dst["minutes"][key], bucket)
+            else:
+                dst["minutes"][key] = bucket
+        _prune_series_minutes(dst)
+        return
+    _merge_rollup_price(dst["pricing"], src["pricing"])
+    _pricing_record_close(dst["pricing"], pricing)
+
+
+def _apply_archive_rollup(readers, segment, chunks):
+    start, size = segment[:2]
+    end = start + size
+    pricing = _pricing_inputs()
+    realm = _realm_inputs()
+    if pricing is None or not all(
+            _pricing_used_unchanged(state["pricing"], pricing) for state in chunks[:2]):
+        return False
+    tail = _log_tail_signature(end)
+    if tail is None:
+        return False
+    advanced = False
+    for (name, lock, states, _), chunk in zip(readers, chunks):
+        with lock:
+            state = states.get(None)
+            if state is None or state["offset"] != start or state["realm"] != realm:
+                continue
+            if name != "series" and not _pricing_used_unchanged(state["pricing"], pricing):
+                continue
+            _merge_archive_rollup(name, state, chunk, pricing)
+            state.update(offset=end, tail=tail)
+            advanced = True
+    return advanced
+
+
+def _warm_usage_board(stop, progress):
+    """Advance the three dashboard folds together, sharing each parsed batch."""
+    target = wb_usage_io.log_key(USAGE_LOG)[0]
+    readers = (
+        ("snapshot", _usage_snap_state_lock, _usage_snap_state, _usage_snap_state_ready),
+        ("analytics", _analytics_state_lock, _analytics_state, _analytics_state_ready),
+        ("series", _series_state_lock, _series_state, _usage_series_state_ready),
+    )
+    pricing = wb_pricing.pricing_enabled()
+    segments = (wb_usage_io.sealed_segments(USAGE_LOG)
+                if USAGE_BOARD is not None and _usage_cache_enabled() else ())
+    starts = [segment[0] for segment in segments]
+    if segments:
+        # Adopt existing checkpoints before deciding which sealed segment is
+        # next. A zero ceiling lets all three readers validate without I/O
+        # past their current offsets.
+        _usage_scan_local.batch = 0, {}, {}
+        try:
+            for name, lock, _, advance in readers:
+                with lock:
+                    advance(None) if name == "series" else advance(None, pricing)
+        finally:
+            del _usage_scan_local.batch
+    previous = None
+    next_checkpoint = time.monotonic() + 30
+    while not stop.is_set():
+        offsets = []
+        for _, lock, states, _ in readers:
+            with lock:
+                offsets.append(states.get(None, {}).get("offset", 0))
+        start = min(offsets)
+        progress(min(start, target), target)
+        if offsets == previous:
+            # An unfinished line is left for the next append.
+            return
+        previous = offsets
+        index = bisect.bisect_left(starts, start)
+        if index < len(starts):
+            if starts[index] == start and start + segments[index][1] <= target:
+                rollup = _get_archive_rollup(
+                    segments[index], stop, lambda current: progress(current, target))
+                if rollup is not None and _apply_archive_rollup(readers, segments[index], rollup):
+                    continue
+        cap = wb_usage_io.scan_boundary(USAGE_LOG, min(start, target), target,
+                                        _BOARD_SCAN_BYTES)
+        if index < len(starts) and starts[index] > start:
+            cap = min(cap, starts[index])
+        completed = []
+        _usage_scan_local.batch = cap, {}, {}
+        try:
+            for name, lock, states, advance in readers:
+                with lock:
+                    if name == "series":
+                        _, offset, error = advance(None)
+                    else:
+                        _, offset, error = advance(None, pricing)
+                    if error is not None:
+                        states.pop(None, None)
+                        raise error
+                completed.append(offset)
+        finally:
+            del _usage_scan_local.batch
+        done = min(completed) >= target
+        if done or time.monotonic() >= next_checkpoint or previous == completed:
+            for reader, offset in zip(readers, completed):
+                _usage_cache_maybe_save(reader[0], offset)
+            next_checkpoint = time.monotonic() + 30
+        if done:
+            progress(target, target)
+            return
+        stop.wait(0.01)
+
+
+def _maintain_usage_archive(stop):
+    limit = wb_usage_io.rotation_bytes()
+    wb_usage_io.rotate(USAGE_LOG, limit)
+    wb_usage_io.maintain_archive(USAGE_LOG, limit, stop)
+    if _usage_cache_enabled() and not stop.is_set():
+        for segment in reversed(wb_usage_io.sealed_segments(USAGE_LOG)):
+            plain = segment[4]
+            if not os.path.isfile(plain + ".rollup.gz"):
+                _get_archive_rollup(segment, stop)
+                break
+
+
+def _board_series(lo, hi, step):
+    """Reuse full days, with exact row scans for the two edges."""
+    parts = None
+    if step in (3600, 86400):
+        with _series_state_lock:
+            state = _series_state.get(None)
+            if state:
+                parts = _usage_day_window_parts(state, lo, hi)
+            if parts:
+                days, edges = parts
+                origin = _local_midnight(lo) if step == 86400 else _local_hour_start(lo)
+                if any((day["at"] - origin) % step for day in days):
+                    parts = None
+                elif step == 86400:
+                    entries = [_series_output_bucket(day) for day in days]
+                elif all("hours" in day for day in days):
+                    entries = [_series_output_bucket(hour) for day in days
+                               for hour in day["hours"].values()]
+                else:
+                    parts = None
+    if parts is None:
+        out = _usage_timeseries_uncached(None, lo, hi, step)
+        out.pop("credits", None)
+        return out
+    for start, end in edges:
+        edge = _usage_timeseries_scan(None, start, end, step)
+        entries.extend(edge["series"])
+    if (len({item["at"] for item in entries}) != len(entries)
+            or any((item["at"] - origin) % step for item in entries)):
+        out = _usage_timeseries_scan(None, lo, hi, step)
+        out.pop("credits", None)
+        return out
+    return {"series": sorted(entries, key=lambda item: item["at"]),
+            "since": lo, "until": hi, "bucket_seconds": step}
+
+
+def _board_heat(now):
+    lo, hi = _local_midnight(now, 372), _local_midnight(now, -1)
+    with _series_state_lock:
+        state = _series_state.get(None)
+        if state and _days_cover(state, _local_day_key(lo)):
+            return {"series": [{"at": day["at"], "requests": day["requests"],
+                                "total_tokens": day["total_tokens"]}
+                               for day in state["days"].values() if lo <= day["at"] < hi]}
+    return _board_series(lo, math.nextafter(hi, -math.inf), 86400)
+
+
+def _board_previous(period, start, now, step):
+    if period in ("today", "week", "month", "d3", "d30"):
+        if period == "month":
+            prev_start = _local_midnight(start - 1)
+            prev_start = _local_midnight(prev_start, time.localtime(prev_start).tm_mday - 1)
+        elif period in ("today", "week"):
+            prev_start = _local_midnight(start, 7 if period == "week" else 1)
+        else:
+            prev_start = start - (now - start)
+        prev_end = min(start, prev_start + (now - start))
+        rows = _board_series(prev_start, prev_end, step)["series"]
+        fields = {"tok": "total_tokens", "req": "requests", "cred": "credit",
+                  "prompt": "prompt_tokens", "cached": "cached_tokens"}
+        result = {name: sum(row.get(field, 0) for row in rows)
+                  for name, field in fields.items()}
+        if result["tok"] or result["req"]:
+            return result
+    return None
+
+
+def _build_usage_board(key, matrix, stop, progress):
+    period, since, until = key
+    _warm_usage_board(stop, progress)
+    if stop.is_set():
+        return None, None
+    now = time.time()
+    if period in ("d3", "d30"):
+        lo, hi = now - (3 if period == "d3" else 30) * 86400, now
+    else:
+        lo, hi = range_window(period, since, until)
+    shi = now if hi is None else hi
+    slo = lo if lo is not None else _local_midnight(now, 365) if period == "all" else shi - 86400
+    span = shi - slo
+    step = 60 if span <= 6 * 3600 else 3600 if span <= 14 * 86400 else 86400
+    _usage_scan_local.board_window = True
+    try:
+        analytics = _compute_usage_analytics_uncached(since=lo, until=hi)
+    finally:
+        del _usage_scan_local.board_window
+    core = {
+        "analytics": analytics,
+        "series": _board_series(slo, shi, step),
+    }
+    if not matrix:
+        return core, None
+    return core, {"perf": perf_stats(realm="all"), "heat": _board_heat(now),
+                  "previous": _board_previous(period, slo, now, step)}
+
+
+def _preview_usage_today(key, stop):
+    if key[0] != "today":
+        return None
+    now = time.time()
+    lo = _local_midnight(now)
+    summary = _new_analytics_stat()
+    pricing_on = wb_pricing.pricing_enabled()
+    pricing = _pricing_inputs(pricing_on)
+
+    def fold(row):
+        if stop.is_set():
+            raise InterruptedError("usage preview stopped")
+        at = row.get("at") or 0
+        outcome = row_outcome(row)
+        if lo <= at <= now and outcome != "client_aborted":
+            cost = _row_cost(row, pricing, pricing_on)
+            _feed_analytics(summary, _analytics_row_values(row), outcome != "completed",
+                            cost["cny"] if cost["known"] else 0)
+
+    _, error = _scan_usage_from(
+        0, fold, bounds=(lo, now),
+        skip_raw=lambda raw: _line_outside_window_bytes(raw, lo, now))
+    if error is not None:
+        raise error
+    return {"summary": {"window": _finalize_analytics_stat(summary)},
+            "usd_cny": wb_pricing.usd_cny(), "updated_at": now}
+
+
+def _start_usage_board():
+    board = UsageBoard(lambda: wb_usage_io.log_key(USAGE_LOG), _maintain_usage_archive,
+                       _build_usage_board, lambda exc: log(
+                           "usage dashboard: %s" % exc, level="WARN", tag="usage"),
+                       preview=_preview_usage_today)
+    board.start()
+    return board
 
 
 # ---------------------------------------------------------------------------
@@ -10840,8 +11646,8 @@ _USAGE_CACHE_SERIES_NUMBERS = tuple(_new_series_bucket(0).keys())
 
 
 def _usage_cache_number(value):
-    """折叠累加的数字。bool 是 int 的子类，必须挡掉。"""
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """折叠累加的数字。bool 是 int 的子类，必须挡掉；NaN/Inf 也不合法。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _usage_cache_int(value):
@@ -11102,7 +11908,7 @@ def _usage_cache_buckets_ok(buckets):
         if not isinstance(bucket.get("account"), str):
             return False
         for field in ("requests", "prompt_tokens", "completion_tokens",
-                      "reasoning_tokens", "cached_tokens", "total_tokens"):
+                      "reasoning_tokens", "cached_tokens", "total_tokens", "credit"):
             if not _usage_cache_number(bucket.get(field)):
                 return False
         if not _usage_cache_counts_ok(bucket.get("models")):
@@ -11546,7 +12352,7 @@ def _usage_cache_adopt_analytics(realm, state, log_key, pricing, realm_inputs):
 def _usage_cache_adopt_series(r, state, log_key, realm_inputs):
     """时间序列状态的采用；这一份只有 realm 指纹（折叠不算价）。"""
     entry = _usage_cache_take("series", r)
-    if entry is None:
+    if entry is None or entry.get("history_days", 0) != state.get("history_days", 0):
         return False
     position = _usage_cache_position_ok(entry, log_key)
     if position is None:
@@ -11789,6 +12595,7 @@ def _usage_cache_series_entry(realm, state):
             "key": list(state["key"] or (0, 0, 0)), "tail": tail.hex(),
             "realm_inputs": realm_key,
             "days": _usage_cache_days_copy(state.get("days"), _copy_series_day),
+            "history_days": state.get("history_days", 0),
             "days_floor": state.get("days_floor"),
             "max_at": state.get("max_at") or 0,
             "credits": [dict(item) for item in (state.get("credits") or [])],
@@ -12141,6 +12948,7 @@ def runtime_settings_view():
         "identity": wb_settings.identity_config(ACCOUNTS_DIR),
         "identity_version_defaults": wb_identity.default_versions(),
         "codearts": wb_codearts.masked_config(ACCOUNTS_DIR),
+        "lingxi": wb_lingxi.masked_config(ACCOUNTS_DIR),
         "daily_activity": wb_settings.daily_activity_enabled(ACCOUNTS_DIR),
         "daily_chat_web": wb_settings.daily_chat_web(ACCOUNTS_DIR),
         "daily_chat_web_timeout":
@@ -12166,6 +12974,8 @@ def runtime_settings_view():
         "daily_chat_models_max": wb_settings.DAILY_CHAT_MODELS_MAX,
         "daily_chat_prefer_flash":
             wb_settings.daily_chat_prefer_flash(ACCOUNTS_DIR),
+        "cn_rewards_random_enabled":
+            wb_settings.cn_rewards_random_enabled(ACCOUNTS_DIR),
         "daily_chat_budget": wb_settings.daily_chat_budget(
             ACCOUNTS_DIR, default=wb_accounts.WEB_BUDGET_DEFAULT),
         "daily_chat_budget_default": wb_accounts.WEB_BUDGET_DEFAULT,
@@ -12198,6 +13008,10 @@ def runtime_settings_view():
         "account_inflight": account_inflight_snapshot(),
         "affinity_stable_key_enabled":
             wb_settings.affinity_stable_key_enabled(ACCOUNTS_DIR),
+        "core_pool_size": wb_settings.core_pool_size(ACCOUNTS_DIR),
+        "core_max_sessions": wb_settings.core_max_sessions(ACCOUNTS_DIR),
+        "core_session_ttl_minutes": wb_settings.core_session_ttl_minutes(ACCOUNTS_DIR),
+        "core_pool": _core_pool_view(),
         # 媒体能力（生图 / 生视频）限额。路由始终开启，面板只画这四项。
         "media": wb_settings.media_config(ACCOUNTS_DIR),
         "media_limits": dict(wb_settings.MEDIA_LIMITS),
@@ -12475,28 +13289,59 @@ def msgstat_affinity_key(key_id, chat):
     return key
 
 
-def prebind_prefix_second_turn(chat):
+def _codearts_prefix_key(messages):
+    """CodeArts 稳定前缀键：复用前缀哈希但绕开 WB_AFFINITY_PAGE_SIZE=0 与 >400 页切分。"""
+    if not AFFINITY_BY_PREFIX:
+        return None
+    msgs = messages or []
+    if not msgs:
+        return None
+    head = 3 if (affinity_stable_key_enabled() and len(msgs) > 2) else 2
+    try:
+        return affinity_prefix_key(msgs, head)
+    except Exception:
+        return None
+
+
+def prebind_prefix_second_turn(chat, pool=None):
     """Turn 2 hashes msgs[:3] while turn 1 bound msgs[:2]; carry the account over.
 
     Without this the second turn is always a new affinity key, so it lands on a
     cold account and re-pays the whole prefix. Only the first continuation is
     touched: later turns already agree with turn 2.
     """
-    if POOL is None or not affinity_stable_key_enabled():
+    target_pool = POOL if pool is None else pool
+    if target_pool is None or not affinity_stable_key_enabled():
         return
     msgs = chat.get("messages") if isinstance(chat, dict) else None
-    if not msgs or len(msgs) != 4:
+    if not msgs:
         return
-    old, new = affinity_prefix_key(msgs, 2), affinity_prefix_key(msgs, 3)
+    if len(msgs) == 4:
+        old, new = affinity_prefix_key(msgs, 2), affinity_prefix_key(msgs, 3)
+    elif len(msgs) == 3 and isinstance(msgs[0], dict) and msgs[0].get("role") != "system":
+        # 无 system 首条消息的对话：第 1 轮为 [user1] (len=1)，第 2 轮为 [user1, assistant1, user2] (len=3)
+        old, new = affinity_prefix_key(msgs, 1), affinity_prefix_key(msgs, 3)
+    else:
+        return
     if not old or not new or old == new:
         return
     try:
-        uid = POOL.affinity.get(old)
+        if target_pool.affinity.get(new):
+            return
+        uid = target_pool.affinity.get(old)
     except Exception:
         uid = None
     if uid:
         try:
-            POOL.affinity.bind(new, uid)
+            pool_replace = getattr(target_pool, "replace_session_key", None)
+            if callable(pool_replace):
+                pool_replace(old, new, uid)
+            else:
+                replace = getattr(target_pool.affinity, "replace_key", None)
+                if callable(replace):
+                    replace(old, new, uid)
+                else:
+                    target_pool.affinity.bind(new, uid)
         except Exception:
             pass
 
@@ -12551,8 +13396,9 @@ _PHONE_IN_TEXT = re.compile(
 # 键名本身承载标识符：这些值里的数字串不是手机号，一律原样返回。
 # 值级正则（_mask_phone）只看 nickname，不受影响。
 _IDENTITY_KEYS = frozenset((
-    "uid", "account", "accountId", "id", "file", "path", "machineId",
+    "uid", "user_id", "account", "accountId", "id", "file", "path", "machineId",
     "sessionId", "key", "token", "accessToken", "refreshToken",
+    "wps_sid", "copilot_server_branch", "proxySlot",
 ))
 
 
@@ -13170,9 +14016,9 @@ def fetch_models(realm=None):
                 file_mtime = None
         with _lock:
             _models_cache[r] = {"at": time.time(), "data": entries}
-            _free_models_cache.update({"at": 0.0, "data": None})
             _catalog_meta[r] = {"source": source, "fetched_at": time.time(),
                                 "file_mtime": file_mtime}
+        _invalidate_free_models_cache()
         return entries
 def alias_model_entries(data, aliases):
     """Append operator aliases to a /v1/models list, pointing at their target.
@@ -13404,6 +14250,8 @@ def remote_config_headers(account, realm, ua=None):
         "Authorization": "Bearer " + account.access_token,
         "X-User-Id": account.uid,
     }
+    if ua is None or "WorkBuddy/" in str(ua):
+        headers.update(wb_identity.client_identity_headers(realm))
     # 静态 API Key 必须额外带 X-API-Key：只发 Authorization 时上游下发 54 条
     # 而不是 56 条，且 HTTP 仍是 200、没有任何提示（实测）。少的四条正是
     # glm-5.2-aicc / glm-5.3-flashx / kimi-k3-2 / minimax-m3-pay。
@@ -13661,9 +14509,9 @@ def refresh_catalog(realm):
         note_bundled_reasoning(realm, live, entries)
         with _lock:
             _models_cache[realm] = {"at": time.time(), "data": entries}
-            _free_models_cache.update({"at": 0.0, "data": None})
             _catalog_meta[realm] = {"source": "remote", "fetched_at": time.time(),
                                     "file_mtime": None}
+        _invalidate_free_models_cache()
     log("catalog refresh: %s updated from the product-config endpoint (%d models)"
         % (realm, len(entries)))
     note_remote_catalog(realm)
@@ -13992,6 +14840,12 @@ SANITIZE_CLAUDE_CODE_INTRO_RE = re.compile(
     r"(?: tool)? for Claude(?: Code)?\.?")
 SANITIZE_CLAUDE_CODE_INTRO_REPLACEMENT = "You are a helpful AI assistant."
 SANITIZE_CLAUDE_CODE_LOWER = "you are claude code,"
+# Trae（TraeCode）自述首句：上游按「interactive agent in TraeCode」判非官方渠道
+# 拦截（400 / 11128），仅剥离 "in TraeCode"，其余行为指令原样保留。
+SANITIZE_TRAECODE_RE = re.compile(
+    r"(?i)You are an interactive agent in\s+TraeCode\b")
+SANITIZE_TRAECODE_REPLACEMENT = "You are an interactive agent"
+SANITIZE_TRAECODE_LOWER = "interactive agent in traecode"
 # 真实形态是一整行，尾部还有 `cch=` 这类不以前缀 `cc_` 开头的参数；按行删除，
 # 避免只删到第一个分号后把 `x-anthropic-billing-header:` 留在出站文本里。
 SANITIZE_HDR_LINE_RE = re.compile(
@@ -14126,6 +14980,10 @@ def has_fingerprint(text, identity=True, billing=True):
     # 小写字面量补齐大小写混排的 system 文本，命中后才走 sanitize_text 的正则。
     if SANITIZE_CLAUDE_CODE_LOWER in low:
         return True
+    # TraeCode 自述句：廉价字面量探测（兼容任意空白分隔），命中才走正则。
+    if ("interactive agent in" in low and "traecode" in low
+            and SANITIZE_TRAECODE_RE.search(text) is not None):
+        return True
     # 品牌词缩减：`harness` 是廉价前置筛，真命中交给正则。
     if (SANITIZE_BRAND_LOWER in low
             and SANITIZE_BRAND_RE.search(text) is not None):
@@ -14153,6 +15011,14 @@ SANITIZE_LOOSE_BILLING = os.environ.get(
 #: 一条计费头至少带两个 `cc_*=` / `cch=` 键值；正常 system 首行不会有。
 BILLING_KV_TOKENS_RE = re.compile(
     r"(?:^|[;\s])(?:cc_[a-z0-9_]+|cch)=[^\s;]*", re.IGNORECASE)
+
+
+#: 宽松模式下首行超过 400 字符且以计费头前缀开头（如上游代理将计费头与子代理提示词
+#: 拼到同一行）时，只剥离前缀和紧随的 `cc_*`/`cch` 键值对，保留同一行的正文。
+SANITIZE_BILLING_PREFIX_RE = re.compile(
+    r"(?i)^[ \t]*x-anthropic-billing-(?:header|hdr)[ \t]*:[ \t]*"
+    r"(?:(?:cc_[a-z0-9_]+|cch)=[^\s;]*(?:[ \t]*;[ \t]*|[ \t]+|$))*"
+)
 
 
 def _looks_like_billing_line(line):
@@ -14210,8 +15076,16 @@ def sanitize_billing_metadata_prefix(text):
         # 严格路径认不出（客户端改了字段名、多塞了未知键）：只要首行看起来就是
         # 计费头，仍然整段丢掉。这类行每请求都不同，留在 system 首部等于每轮把
         # 整段前缀打掉；宁可误删一行元数据，也不要静默贡献 0% 命中。
-        if not SANITIZE_LOOSE_BILLING or not _looks_like_billing_line(first):
+        if not SANITIZE_LOOSE_BILLING:
             return text
+        if not _looks_like_billing_line(first):
+            prefix_match = SANITIZE_BILLING_PREFIX_RE.match(first)
+            if prefix_match is None:
+                return text
+            rest = first[prefix_match.end():].lstrip(" \t")
+            if rest:
+                eol = lines[0][len(first):]
+                return (rest + eol + "".join(lines[1:])).strip()
         end = 1
         while end < len(lines):
             candidate = lines[end].rstrip("\r\n")
@@ -14259,6 +15133,8 @@ def sanitize_text(text, identity=True, billing=True):
             SANITIZE_CLAUDE_CODE_INTRO_REPLACEMENT, text)
         # Codex 自述首段先整句换掉：它本身就是 SANITIZE_FEATURES 里的指纹。
         text = SANITIZE_CODEX_INTRO_RE.sub(SANITIZE_CODEX_INTRO_REPLACEMENT, text)
+        # Trae（TraeCode）自述句：只删 "in TraeCode" 这段渠道指纹。
+        text = SANITIZE_TRAECODE_RE.sub(SANITIZE_TRAECODE_REPLACEMENT, text)
         text = SANITIZE_IDENTITY_RE.sub(SANITIZE_IDENTITY_REPLACEMENT, text)
         # GUI 描述段单独一条规则：锚定整句，只调整句尾语序。
         text = SANITIZE_DSH_GUI_RE.sub(SANITIZE_DSH_GUI_REPLACEMENT, text)
@@ -14449,6 +15325,28 @@ def _merge_reasoning_content(dst, src):
         dst["reasoning_content"] = rc
 
 
+def _merge_assistant_content(prev_content, next_content):
+    """Combine two assistant contents; None means "nothing to carry over".
+
+    The upstream accepts either a string or a parts list, so folding a
+    text-carrying assistant into a tool_calls assistant has to rebuild the same
+    shape: empty values disappear, and a str + list mix becomes a parts list.
+    """
+    if _empty_content(next_content):
+        return None
+    if _empty_content(prev_content):
+        return next_content
+    if isinstance(prev_content, str) and isinstance(next_content, str):
+        return prev_content + "\n" + next_content
+    if isinstance(prev_content, list) and isinstance(next_content, list):
+        return list(prev_content) + list(next_content)
+    if isinstance(prev_content, str) and isinstance(next_content, list):
+        return [{"type": "text", "text": prev_content}] + list(next_content)
+    if isinstance(prev_content, list) and isinstance(next_content, str):
+        return list(prev_content) + [{"type": "text", "text": next_content}]
+    return None
+
+
 def merge_adjacent_tool_calls(messages):
     """Merge back-to-back assistant tool_calls messages into one.
 
@@ -14459,15 +15357,15 @@ def merge_adjacent_tool_calls(messages):
     history and switching accounts cannot help. Merging the declarations
     restores the shape the upstream accepts.
 
-    Conditions are strict, so no semantics are invented:
+    Conditions for merging adjacent assistant messages:
       - the messages must be adjacent;
-      - the trailing message must have empty content (None/""/[]);
-      - the leading message must already be an assistant with tool_calls.
-
-    A second form folds a plain assistant's string content into a preceding
-    tool_calls assistant that has no content of its own (the same split batch
-    replayed in the other order). reasoning_content is preserved either way,
-    because DeepSeek multi-turn thinking requires it back.
+      - the leading message must already be an assistant with tool_calls;
+      - Form 1 merges a trailing tool_calls assistant and preserves/joins any
+        trailing content via ``_merge_assistant_content`` (never dropping text);
+      - Form 2 folds a plain assistant's string content into a preceding
+        tool_calls assistant that has no content of its own.
+    reasoning_content is preserved either way, because DeepSeek multi-turn
+    thinking requires it back. Original dicts are shallow-copied before edits.
     """
     if not isinstance(messages, list) or len(messages) < 2:
         return messages, False
@@ -14479,14 +15377,26 @@ def merge_adjacent_tool_calls(messages):
             continue
         if m.get("role") == "assistant" and out:
             prev = out[-1] if isinstance(out[-1], dict) else None
-            if prev is not None and prev.get("role") == "assistant":
+            if (prev is not None and prev.get("role") == "assistant"
+                    and not prev.get("_wb_replay_boundary")
+                    and not m.get("_wb_replay_boundary")):
                 tcs = m.get("tool_calls")
                 prev_calls = prev.get("tool_calls")
-                # Form 1: this message declares tool calls and has no content.
+                # Form 1: this message declares tool calls. Content is allowed:
+                # a Codex replay can split one parallel batch into a reasoning
+                # part and a commentary part, and the unmerged shape makes the
+                # first batch's results follow the second declaration, which the
+                # upstream rejects with 400 / code 11148. The text is carried
+                # into the merged message instead of being dropped.
                 if (isinstance(tcs, list) and tcs
-                        and _empty_content(m.get("content"))
                         and isinstance(prev_calls, list) and prev_calls):
+                    prev = dict(prev)
+                    out[-1] = prev
+                    merged_content = _merge_assistant_content(
+                        prev.get("content"), m.get("content"))
                     prev["tool_calls"] = prev_calls + tcs
+                    if merged_content is not None:
+                        prev["content"] = merged_content
                     _merge_reasoning_content(prev, m)
                     changed = True
                     continue
@@ -14496,6 +15406,8 @@ def merge_adjacent_tool_calls(messages):
                         and isinstance(m.get("content"), str) and m["content"]
                         and isinstance(prev_calls, list) and prev_calls
                         and _empty_content(prev.get("content"))):
+                    prev = dict(prev)
+                    out[-1] = prev
                     prev["content"] = m["content"]
                     _merge_reasoning_content(prev, m)
                     changed = True
@@ -14503,6 +15415,77 @@ def merge_adjacent_tool_calls(messages):
         out.append(m)
     if not changed:
         return messages, False
+    return out, True
+
+
+def strip_replay_boundaries(messages):
+    """Drop internal replay boundary markers before forwarding messages upstream."""
+    return [{k: v for k, v in message.items() if k != "_wb_replay_boundary"}
+            if isinstance(message, dict) and "_wb_replay_boundary" in message else message
+            for message in messages]
+
+
+def reorder_early_tool_results(messages):
+    """Move tool results that precede their call behind the assistant batch.
+
+    Clients that replay a Responses history can hand the gateway a
+    ``role:"tool"`` result before the assistant message that declared the
+    matching ``tool_call``. The upstream pairs each call with the results that
+    follow it, so the history reads as "call without result, result without
+    call" and the whole request is rejected with 400 / code 11148 even though
+    every id is present.
+
+    Call ids are unique inside one request, so moving the result behind its
+    declaration is lossless: no text changes, only order. Orphan results and
+    calls are left for cleanup_orphan_tool_calls().
+    """
+    if not isinstance(messages, list) or len(messages) < 2:
+        return messages, False
+    call_pos = {}
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        calls = msg.get("tool_calls")
+        if not isinstance(calls, list):
+            continue
+        for call in calls:
+            if isinstance(call, dict):
+                call_id = call.get("id")
+                if isinstance(call_id, str) and call_id:
+                    call_pos.setdefault(call_id, idx)
+    early = []
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        call_id = msg.get("tool_call_id")
+        if not isinstance(call_id, str) or not call_id:
+            continue
+        declared = call_pos.get(call_id)
+        if declared is not None and declared > idx:
+            early.append((idx, msg))
+    if not early:
+        return messages, False
+    moving = set(idx for idx, _ in early)
+    out = [msg for idx, msg in enumerate(messages) if idx not in moving]
+    for _, msg in early:
+        call_id = msg.get("tool_call_id")
+        for at, cand in enumerate(out):
+            if not isinstance(cand, dict) or cand.get("role") != "assistant":
+                continue
+            calls = cand.get("tool_calls")
+            if not isinstance(calls, list):
+                continue
+            if not any(isinstance(c, dict) and c.get("id") == call_id for c in calls):
+                continue
+            end = at + 1
+            while (end < len(out) and isinstance(out[end], dict)
+                   and out[end].get("role") == "tool"):
+                end += 1
+            out.insert(end, msg)
+            break
+        else:
+            # The declaration vanished while rebuilding; leave history untouched.
+            return messages, False
     return out, True
 
 
@@ -14550,9 +15533,13 @@ def repack_tool_result_blocks(messages):
             role = mm.get("role")
             if role == "tool":
                 tid = mm.get("tool_call_id")
-                if not (isinstance(tid, str) and tid in want):
-                    break
-                results.append(mm)
+                if isinstance(tid, str) and tid in want:
+                    results.append(mm)
+                else:
+                    # Keep scanning past an orphan result: it will be removed
+                    # by cleanup_orphan_tool_calls, and it must not hide a
+                    # valid result that follows it.
+                    between.append(mm)
                 i += 1
                 continue
             # Any assistant message ends this batch. A message that is not a
@@ -14626,12 +15613,17 @@ def cleanup_orphan_tool_calls(messages):
         else:
             m.pop("tool_calls", None)
     out = []
+    seen_results = set()
     for m in messages:
         if isinstance(m, dict) and m.get("role") == "tool":
             tid = m.get("tool_call_id")
             if not (isinstance(tid, str) and tid in keep):
                 changed = True
                 continue
+            if tid in seen_results:
+                changed = True
+                continue
+            seen_results.add(tid)
         out.append(m)
     if not changed:
         return messages, False
@@ -14886,6 +15878,164 @@ _SCHEMA_NUMERIC_KEYS = (
 )
 _SCHEMA_BOOLEAN_KEYS = ("uniqueItems", "deprecated", "readOnly", "writeOnly")
 _SCHEMA_STRING_KEYS = ("description", "title", "format", "pattern")
+_SCHEMA_ESCAPED_UNDERSCORE_RE = re.compile(r"(\\+)_")
+_SCHEMA_JS_U_ESCAPE_RE = re.compile(
+    r"(\\+)u(?:\{([0-9a-fA-F]{1,6})\}|([0-9a-fA-F]{4}))"
+)
+_SCHEMA_UNESCAPED_U_RE = re.compile(r"(?:^|[^\\])(?:\\\\)*\\u")
+_SCHEMA_RE2_PROBE_RE = re.compile(r"\\(?:x\{[0-9a-fA-F]+\}|[pP]\{[^}]+\})|\[:[a-zA-Z]+:\]")
+_SCHEMA_ESCAPE_CODES = {"a": 7, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11}
+
+
+def _read_re2_class_atom(pattern, pos):
+    """Read one character-class item starting at *pos*, returning (cp_or_None, next_pos).
+
+    Returns ``(-1, next_pos)`` when an RE2-invalid escape (such as ``\\1`` or
+    out-of-range ``\\x{...}``) is seen inside ``[...]``.
+    """
+    n = len(pattern)
+    if pattern[pos] == "\\":
+        if pos + 1 >= n:
+            return (-1, n)
+        nxt = pattern[pos + 1]
+        if nxt in "123456789":
+            return (-1, pos + 2)
+        if nxt == "x":
+            if pattern.startswith("\\x{", pos):
+                close = pattern.find("}", pos + 3)
+                if close == -1:
+                    return (-1, n)
+                hex_part = pattern[pos + 3:close]
+                if not hex_part or not all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                    return (-1, close + 1)
+                cp = int(hex_part, 16)
+                if cp > 0x10FFFF:
+                    return (-1, close + 1)
+                return (cp, close + 1)
+            if pos + 3 < n and all(c in "0123456789abcdefABCDEF" for c in pattern[pos + 2:pos + 4]):
+                return (int(pattern[pos + 2:pos + 4], 16), pos + 4)
+            return (-1, pos + 2)
+        if nxt in "dDwWsS":
+            return (None, pos + 2)
+        if nxt in "pP" and pos + 2 < n and pattern[pos + 2] == "{":
+            close = pattern.find("}", pos + 3)
+            if close == -1:
+                return (-1, n)
+            return (None, close + 1)
+        if nxt in _SCHEMA_ESCAPE_CODES:
+            return (_SCHEMA_ESCAPE_CODES[nxt], pos + 2)
+        return (ord(nxt), pos + 2)
+    if pattern.startswith("[:", pos):
+        close = pattern.find(":]", pos + 2)
+        if close != -1:
+            return (None, close + 2)
+    return (ord(pattern[pos]), pos + 1)
+
+
+def _validate_re2_pattern(pattern):
+    """Verify *pattern* uses RE2-compatible syntax, escapes, and class ranges."""
+    n = len(pattern)
+    i = 0
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return False
+            nxt = pattern[i + 1]
+            if nxt in "123456789":
+                return False
+            if pattern.startswith("\\x{", i):
+                close = pattern.find("}", i + 3)
+                if close == -1:
+                    return False
+                hex_part = pattern[i + 3:close]
+                if not hex_part or not all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                    return False
+                if int(hex_part, 16) > 0x10FFFF:
+                    return False
+                i = close + 1
+                continue
+            i += 2
+            continue
+        if (pattern.startswith("(?=", i) or pattern.startswith("(?!", i)
+                or pattern.startswith("(?<=", i) or pattern.startswith("(?<!", i)):
+            return False
+        if ch == "[":
+            i += 1
+            if i < n and pattern[i] == "^":
+                i += 1
+            prev_cp = None
+            first = True
+            closed = False
+            while i < n:
+                if pattern[i] == "]" and not first:
+                    closed = True
+                    i += 1
+                    break
+                if (pattern[i] == "-" and not first and prev_cp is not None
+                        and i + 1 < n and pattern[i + 1] != "]"):
+                    end_cp, i = _read_re2_class_atom(pattern, i + 1)
+                    if end_cp in (-1, None) or prev_cp == -1 or prev_cp > end_cp:
+                        return False
+                    prev_cp = None
+                    first = False
+                    continue
+                cp, i = _read_re2_class_atom(pattern, i)
+                if cp == -1:
+                    return False
+                prev_cp = cp
+                first = False
+            if not closed:
+                return False
+            continue
+        i += 1
+    probe = _SCHEMA_RE2_PROBE_RE.sub("a", pattern)
+    try:
+        re.compile(probe)
+    except re.error:
+        return False
+    return True
+
+
+def _normalize_schema_pattern(pattern):
+    """Translate JS regex escapes RE2 rejects into RE2 syntax, or return None.
+
+    - Odd ``\\_`` (invalid JS escape rejected by upstream RE2) -> ``_``,
+      preserving even ``\\\\_``.
+    - ``\\uXXXX`` / ``\\u{XXXX}`` (JS Unicode escapes) -> RE2 ``\\x{XXXX}``.
+    - Returns ``None`` if any pattern fails RE2 compatibility checks so the
+      caller can drop the ``pattern`` constraint instead of failing the whole
+      tools payload (11129).
+    """
+    if not isinstance(pattern, str):
+        return pattern
+    p = (
+        _SCHEMA_ESCAPED_UNDERSCORE_RE.sub(
+            lambda m: (m.group(1)[:-1] + "_") if len(m.group(1)) % 2 else m.group(0),
+            pattern,
+        )
+        if "\\_" in pattern
+        else pattern
+    )
+    if "\\u" in p:
+        out_of_range = [False]
+
+        def _repl(match):
+            slashes = match.group(1)
+            if len(slashes) % 2 == 0:
+                return match.group(0)
+            hex_code = match.group(2) or match.group(3)
+            if int(hex_code, 16) > 0x10FFFF:
+                out_of_range[0] = True
+                return match.group(0)
+            return slashes[:-1] + "\\x{" + hex_code + "}"
+
+        p = _SCHEMA_JS_U_ESCAPE_RE.sub(_repl, p)
+        if out_of_range[0] or _SCHEMA_UNESCAPED_U_RE.search(p):
+            return None
+    if not _validate_re2_pattern(p):
+        return None
+    return p
 
 
 def _coerce_schema_number(value):
@@ -14913,7 +16063,7 @@ def _coerce_schema_bool(value):
     return None
 
 
-def _harden_schema_keywords(s):
+def _harden_schema_keywords(s, _depth=0):
     """Make every keyword's value type acceptable to the upstream validator.
 
     Steps 1-8 of `_deep_normalize_schema` repair `type`, `properties`,
@@ -14949,7 +16099,7 @@ def _harden_schema_keywords(s):
     if "additionalProperties" in s:
         extra = s["additionalProperties"]
         if isinstance(extra, dict):
-            _deep_normalize_schema(extra)
+            _deep_normalize_schema(extra, _depth + 1)
         else:
             flag = _coerce_schema_bool(extra)
             if flag is None:
@@ -14966,9 +16116,9 @@ def _harden_schema_keywords(s):
     return s
 
 
-def _deep_normalize_schema(s):
+def _deep_normalize_schema(s, _depth=0):
     """Recursively clean and normalize JSON Schema for upstream Go validator."""
-    if not isinstance(s, dict):
+    if not isinstance(s, dict) or _depth > 32:
         return s
 
     # 1. Strip metadata fields with null/None values (upstream strictly rejects null description/title)
@@ -15016,38 +16166,91 @@ def _deep_normalize_schema(s):
         else:
             s.pop("required", None)
 
-    # 5. Handle array items: unpack tuple schema into dict, recursively normalize
+    # 5. Handle array items & Draft 2020-12 prefixItems:
+    #    - non-empty list `items` -> unpack first dict item (or fall back to prefixItems/strip)
+    #    - tuple schema (`prefixItems: [...]` + `items: false`/`[]`) -> promote first dict item to `items`
+    #    - boolean (`items: false`/`true`), empty list, or null `items` -> strip so strict
+    #      upstream JSON Schema validators don't reject the request with 400.
+    prefix_items = s.pop("prefixItems", None)
     if "items" in s:
         items = s["items"]
-        if isinstance(items, list):
+        if isinstance(items, list) and items:
             first_dict = next((it for it in items if isinstance(it, dict)), None)
-            s["items"] = _deep_normalize_schema(dict(first_dict)) if first_dict is not None else {"type": "string"}
+            if first_dict is not None:
+                s["items"] = _deep_normalize_schema(dict(first_dict), _depth + 1)
+            else:
+                s["items"] = {"type": "string"}
         elif isinstance(items, dict):
-            _deep_normalize_schema(items)
-        elif items is None:
-            s.pop("items", None)
+            _deep_normalize_schema(items, _depth + 1)
+        else:
+            first_dict = (
+                next((it for it in prefix_items if isinstance(it, dict)), None)
+                if isinstance(prefix_items, list) else None
+            )
+            if first_dict is not None:
+                s["items"] = _deep_normalize_schema(dict(first_dict), _depth + 1)
+            else:
+                s.pop("items", None)
+    elif isinstance(prefix_items, list):
+        first_dict = next((it for it in prefix_items if isinstance(it, dict)), None)
+        if first_dict is not None:
+            s["items"] = _deep_normalize_schema(dict(first_dict), _depth + 1)
 
-    # 6. Recursively normalize properties
+    # 6. Recursively normalize properties (coerce boolean/non-dict property schemas)
     if "properties" in s and isinstance(s["properties"], dict):
         for prop_name, prop_val in list(s["properties"].items()):
             if isinstance(prop_val, dict):
-                _deep_normalize_schema(prop_val)
+                _deep_normalize_schema(prop_val, _depth + 1)
+            else:
+                s["properties"][prop_name] = {"type": "string"}
 
-    # 7. Recursively normalize definitions / $defs
+    # 6b. Normalize pattern & patternProperties (JS regex -> RE2 compatible; drop non-dict schemas)
+    if isinstance(s.get("pattern"), str):
+        fixed_pat = _normalize_schema_pattern(s["pattern"])
+        if fixed_pat is None:
+            s.pop("pattern", None)
+        else:
+            s["pattern"] = fixed_pat
+    if "patternProperties" in s and isinstance(s["patternProperties"], dict):
+        rebuilt_pp = {}
+        for pp_key, pp_val in list(s["patternProperties"].items()):
+            fixed_key = _normalize_schema_pattern(pp_key) if isinstance(pp_key, str) else pp_key
+            if fixed_key is None or not isinstance(pp_val, dict):
+                continue
+            _deep_normalize_schema(pp_val, _depth + 1)
+            rebuilt_pp[fixed_key] = pp_val
+        if rebuilt_pp:
+            s["patternProperties"] = rebuilt_pp
+        else:
+            s.pop("patternProperties", None)
+
+    # 7. Recursively normalize definitions / $defs (drop boolean/non-dict subschemas)
     for def_key in ("$defs", "definitions"):
         if def_key in s and isinstance(s[def_key], dict):
+            cleaned_defs = {}
             for d_name, d_val in list(s[def_key].items()):
                 if isinstance(d_val, dict):
-                    _deep_normalize_schema(d_val)
+                    _deep_normalize_schema(d_val, _depth + 1)
+                    cleaned_defs[d_name] = d_val
+            if cleaned_defs:
+                s[def_key] = cleaned_defs
+            else:
+                s.pop(def_key, None)
 
-    # 8. Recursively normalize composition keywords (anyOf, oneOf, allOf)
+    # 8. Recursively normalize composition keywords (anyOf, oneOf, allOf); drop boolean/non-dict entries
     for comb_key in ("anyOf", "oneOf", "allOf"):
         if comb_key in s and isinstance(s[comb_key], list):
+            cleaned_comb = []
             for sub in s[comb_key]:
                 if isinstance(sub, dict):
-                    _deep_normalize_schema(sub)
+                    _deep_normalize_schema(sub, _depth + 1)
+                    cleaned_comb.append(sub)
+            if cleaned_comb:
+                s[comb_key] = cleaned_comb
+            else:
+                s.pop(comb_key, None)
 
-    _harden_schema_keywords(s)
+    _harden_schema_keywords(s, _depth)
     return s
 
 
@@ -15086,7 +16289,7 @@ def _normalize_tool_parameters(fn):
         fn["description"] = str(fn["description"])
 
 
-def normalize_tools(obj):
+def normalize_tools(obj, sanitize_fingerprint=True):
     # Older clients might still send root-level `functions`
     if "functions" in obj and "tools" not in obj:
         funcs = obj.pop("functions")
@@ -15147,6 +16350,7 @@ def normalize_tools(obj):
             if name in seen:
                 dropped.append(name + " <dup>")
                 continue
+            fn["name"] = name
             seen.add(name)
             valid.append(item)
         if dropped:
@@ -15158,7 +16362,7 @@ def normalize_tools(obj):
             obj.pop("tools", None)
     else:
         obj.pop("tools", None)
-    if obj.get("tools") and not preserve_request_contract_enabled():
+    if obj.get("tools") and sanitize_fingerprint and not preserve_request_contract_enabled():
         obj["tools"] = sanitize_tools(obj["tools"])
 
 
@@ -15650,6 +16854,147 @@ class LeakedToolCallStreamFilter:
             out.append(("text", clean))
         out.append(("calls", calls))
         return out
+
+
+BROWSER_COMPLETE_PREFIX = "::browser-complete"
+BROWSER_COMPLETE_NUDGE = (
+    "你刚才只输出了 `::browser-complete{...}` 浏览器完成控制标记，"
+    "但用户任务还没有结束。不要只输出完成标记，也不要假装已经完成；"
+    "请继续执行用户要求的下一步，完成后给出最终结果。"
+    "如果你确认已经完成，不要输出任何内容，直接结束。"
+)
+
+
+def _find_balanced_brace_end(text, open_idx=0):
+    """Find closing '}' matching '{' at `open_idx`, ignoring braces in JSON strings."""
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "{":
+        return -1
+    depth = 0
+    in_string = False
+    escape = False
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if escape:
+            escape = False
+            continue
+        if in_string:
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def browser_complete_directive_only(text):
+    """True when `text` is solely a standalone ::browser-complete{...} directive."""
+    s = str(text or "").strip()
+    if not s.startswith(BROWSER_COMPLETE_PREFIX + "{"):
+        return False
+    end = _find_balanced_brace_end(s, len(BROWSER_COMPLETE_PREFIX))
+    return end >= 0 and not s[end + 1:].strip()
+
+
+def strip_leading_browser_complete(text):
+    """Strip a leading ::browser-complete{...} directive from non-stream text."""
+    s = str(text or "")
+    core = s.lstrip(" \t\r\n")
+    if not core.startswith(BROWSER_COMPLETE_PREFIX + "{"):
+        return s, ""
+    end = _find_balanced_brace_end(core, len(BROWSER_COMPLETE_PREFIX))
+    if end < 0:
+        return s, ""
+    directive = core[:end + 1]
+    return core[end + 1:].lstrip(" \t\r\n"), directive
+
+
+def _build_browser_complete_rescue_payload(payload, directive):
+    """Build a 1-shot synthetic continuation payload after standalone ::browser-complete."""
+    rescue_payload = dict(payload or {})
+    msgs = list(rescue_payload.get("messages") or [])
+    msgs.append({"role": "assistant", "content": str(directive or "").strip()})
+    msgs.append({"role": "user", "content": BROWSER_COMPLETE_NUDGE})
+    rescue_payload["messages"] = msgs
+    return rescue_payload
+
+
+class BrowserCompleteStreamFilter:
+    """Buffer only a potential leading ::browser-complete{...} control marker.
+
+    Once normal non-whitespace prose begins, passes deltas straight through
+    with zero hold. When a standalone directive arrives, suppresses the marker
+    and captures it so the caller can run a 1-shot synthetic continuation if
+    the upstream turn produced no prose or tool calls.
+    """
+
+    MAX_HOLD = 4096
+
+    def __init__(self):
+        self.hold = ""
+        self.saw_directive = False
+        self.captured_directive = ""
+        self.bypassed = False
+
+    def feed(self, delta):
+        if not delta:
+            return ""
+        if self.saw_directive or self.bypassed:
+            if str(delta).strip():
+                self.bypassed = True
+            return delta
+        s = self.hold + str(delta)
+        self.hold = ""
+        core = s.lstrip(" \t\r\n")
+        if not core:
+            if len(s) > self.MAX_HOLD:
+                self.bypassed = True
+                return s
+            self.hold = s
+            return ""
+        if BROWSER_COMPLETE_PREFIX.startswith(core):
+            if len(s) > self.MAX_HOLD:
+                self.bypassed = True
+                return s
+            self.hold = s
+            return ""
+        if not core.startswith(BROWSER_COMPLETE_PREFIX):
+            self.bypassed = True
+            return s
+        rest = core[len(BROWSER_COMPLETE_PREFIX):]
+        if not rest:
+            self.hold = s
+            return ""
+        if not rest.startswith("{"):
+            self.bypassed = True
+            return s
+        end = _find_balanced_brace_end(core, len(BROWSER_COMPLETE_PREFIX))
+        if end < 0:
+            if len(s) > self.MAX_HOLD:
+                self.bypassed = True
+                return s
+            self.hold = s
+            return ""
+        self.saw_directive = True
+        self.captured_directive = core[:end + 1]
+        tail = core[end + 1:]
+        if tail.strip():
+            self.bypassed = True
+            return tail
+        return ""
+
+    def flush(self):
+        text, self.hold = self.hold, ""
+        if not text or not text.strip():
+            return ""
+        return text
 
 
 def chat_chunk(model, delta, finish=None, chunk_id=None):
@@ -16169,12 +17514,13 @@ def build_upstream_body(payload):
     # reject every later turn of that conversation. Order matters: merge the
     # split declarations first, so repack sees one complete batch.
     repaired, _merged = merge_adjacent_tool_calls(body["messages"])
+    repaired, _early = reorder_early_tool_results(repaired)
     repaired, _repacked = repack_tool_result_blocks(repaired)
     repaired, _cleaned = cleanup_orphan_tool_calls(repaired)
     # Last shape check: an empty text part is a hard 400 (11151) whichever side
     # produced it, and it has to run after the merges above because they can
     # move a string content into a different message.
-    body["messages"] = guard_empty_text_parts(repaired)
+    body["messages"] = strip_replay_boundaries(guard_empty_text_parts(repaired))
     body["messages"] = mirror_upstream_reasoning(body["messages"], model)
     translate_max_completion_tokens(body)
     # Upstream GPT-family models enforce a minimum max_output_tokens >= 16;
@@ -16689,19 +18035,14 @@ def account_slot_release(account):
             _ACCOUNT_INFLIGHT[account.uid] = current - 1
 
 
-def bind_account_slot_to_response(response, account):
-    """把在飞名额绑到响应对象的生命周期上。
+_SESSION_INFLIGHT = {}
+_SESSION_INFLIGHT_LOCK = threading.Lock()
 
-    名额必须一直占到「上游 body 读完/关掉」为止，而不是占到「拿到响应头」——
-    流式回复拿到头之后还要读几十秒，那段时间上游仍算这个账号在跑。响应对象的
-    close() 是唯一必然发生的终点（`with upstream:`、显式 close、客户端中断都走
-    它），所以把归还挂在 close 上，并加一次性保护防重复扣减。
-    """
-    if account is None:
-        return
+
+def _wrap_response_close(response, release_fn):
+    """Attach a one-shot release callback to response.close(), releasing immediately if unusable."""
     if response is None:
-        # 没有响应对象可挂：没有终点可等，立刻归还，否则这个名额会永久泄漏。
-        account_slot_release(account)
+        release_fn()
         return
     released = [False]
 
@@ -16709,7 +18050,7 @@ def bind_account_slot_to_response(response, account):
         if released[0]:
             return
         released[0] = True
-        account_slot_release(account)
+        release_fn()
 
     try:
         original_close = response.close
@@ -16726,14 +18067,77 @@ def bind_account_slot_to_response(response, account):
     try:
         response.close = close_and_release
     except Exception:
-        # 内置类型不接受实例属性赋值：退回「读完即还」，宁可早还也不能漏还。
         release_once()
+
+
+def session_slot_acquire(session_key):
+    """Mark session_key as actively streaming/in-flight so core eviction skips it."""
+    if not session_key:
+        return None
+    with _SESSION_INFLIGHT_LOCK:
+        _SESSION_INFLIGHT[session_key] = _SESSION_INFLIGHT.get(session_key, 0) + 1
+    return session_key
+
+
+def session_slot_release(session_key):
+    """Release an active in-flight marker for session_key."""
+    if not session_key:
+        return
+    with _SESSION_INFLIGHT_LOCK:
+        current = _SESSION_INFLIGHT.get(session_key, 0)
+        if current <= 1:
+            _SESSION_INFLIGHT.pop(session_key, None)
+        else:
+            _SESSION_INFLIGHT[session_key] = current - 1
+
+
+def session_inflight_keys():
+    """Return currently active/streaming session keys."""
+    with _SESSION_INFLIGHT_LOCK:
+        return tuple(_SESSION_INFLIGHT.keys())
+
+
+def session_inflight_count(session_key):
+    """Return concurrent in-flight request count for session_key."""
+    if not session_key:
+        return 0
+    with _SESSION_INFLIGHT_LOCK:
+        return int(_SESSION_INFLIGHT.get(session_key, 0))
+
+
+def bind_session_slot_to_response(response, session_key):
+    """Keep session_key marked in-flight until upstream response.close()."""
+    if not session_key:
+        return
+    _wrap_response_close(response, lambda: session_slot_release(session_key))
+
+
+def bind_account_slot_to_response(response, account):
+    """把在飞名额绑到响应对象的生命周期上。
+
+    名额必须一直占到「上游 body 读完/关掉」为止，而不是占到「拿到响应头」——
+    流式回复拿到头之后还要读几十秒，那段时间上游仍算这个账号在跑。响应对象的
+    close() 是唯一必然发生的终点（`with upstream:`、显式 close、客户端中断都走
+    它），所以把归还挂在 close 上，并加一次性保护防重复扣减。
+    """
+    if account is None:
+        return
+    _wrap_response_close(response, lambda: account_slot_release(account))
 
 
 def account_inflight_snapshot():
     """{uid: 在飞数}，面板与测试用。"""
     with _ACCOUNT_INFLIGHT_LOCK:
         return dict(_ACCOUNT_INFLIGHT)
+
+
+def busy_account_uids():
+    """Return uids currently at or above account_max_concurrent."""
+    limit = wb_settings.account_max_concurrent(ACCOUNTS_DIR)
+    if limit <= 0:
+        return set()
+    with _ACCOUNT_INFLIGHT_LOCK:
+        return {uid for uid, count in _ACCOUNT_INFLIGHT.items() if count >= limit}
 
 
 #: 出口级退避在单次请求里最多睡这么久（见 wb_egress）：退避阶梯可以到十几秒，
@@ -16891,10 +18295,10 @@ def is_transient(exc):
 
 
 # Upstream bodies that say the model/service is unavailable, not the
-# credential. 11134 = model provider temporarily unavailable, 11102 =
-# service info not found, 11150 = reasoning effort unsupported, 11158 =
-# model not available, 11129 = invalid function parameters.
-MODEL_SCOPED_ERROR_CODES = frozenset((11102, 11129, 11134, 11150, 11158))
+# credential. 11134 = model provider temporarily unavailable, 11102/14401 =
+# service info not found / model id missing, 11150 = reasoning effort
+# unsupported, 11158 = model not available, 11129 = invalid function parameters.
+MODEL_SCOPED_ERROR_CODES = frozenset((11102, 11129, 11134, 11150, 11158, 14401))
 
 
 def upstream_error_code(detail):
@@ -16905,8 +18309,13 @@ def upstream_error_code(detail):
         return None
     if not isinstance(payload, dict):
         return None
+    raw_code = payload.get("code")
+    if (raw_code is None or raw_code == "" or isinstance(raw_code, bool)) and isinstance(payload.get("error"), dict):
+        raw_code = payload["error"].get("code")
+    if isinstance(raw_code, bool):
+        return None
     try:
-        return int(payload.get("code"))
+        return int(raw_code)
     except (TypeError, ValueError):
         return None
 
@@ -17412,13 +18821,57 @@ def credential_scope_phrase(detail):
     return None
 
 
+def _collect_rate_limit_codes(obj, depth=0):
+    """Collect structured `code` values from top-level and nested envelopes."""
+    if not isinstance(obj, dict) or depth > 4:
+        return []
+    codes = []
+    for key in ("code", "errorCode", "error_code"):
+        raw = obj.get(key)
+        if raw not in (None, "") and not isinstance(raw, (bool, dict, list)):
+            codes.append(raw)
+    for key in ("error", "data", "detail"):
+        sub = obj.get(key)
+        if isinstance(sub, dict):
+            codes.extend(_collect_rate_limit_codes(sub, depth + 1))
+    return codes
+
+
 def rate_limit_code(detail):
-    """The `code` field of a JSON 429 body, or None when it is not JSON."""
+    """The structured `code` field of a JSON 429 body (including nested envelopes)."""
     try:
         obj = json.loads(detail)
     except Exception:
         return None
-    return obj.get("code") if isinstance(obj, dict) else None
+    codes = _collect_rate_limit_codes(obj)
+    if not codes:
+        return None
+    # 外层仅套 HTTP 429 时优先返回内层业务码（如 error.data.code=14018）
+    for code in reversed(codes):
+        try:
+            if int(code) != 429:
+                return code
+        except (TypeError, ValueError):
+            return code
+    return codes[0]
+
+
+CREDIT_EXHAUSTED_CODES = (14018,)
+
+
+def rate_limit_is_credit_exhausted(detail):
+    """True when a 429 body carries an explicit out-of-credits code (14018)."""
+    try:
+        obj = json.loads(detail)
+    except Exception:
+        return False
+    for raw in _collect_rate_limit_codes(obj):
+        try:
+            if int(raw) in CREDIT_EXHAUSTED_CODES:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
 
 
 def rate_limit_is_soft_shape(detail):
@@ -17483,25 +18936,117 @@ RESTRICTED_403_COOLDOWN = wb_accounts.RESTRICTED_ACCOUNT_COOLDOWN
 # 社区复盘（Zhengyuuuui/workbuddy2api《封禁事件复盘与改进执行清单》）给出的
 # 处置口径：看到 11140 立即停手，解封前严禁换号继续打同一台设备——设备指纹会
 # 连坐。网关原来在 11140 上「冷却该号、立刻换下一个号继续同一请求」，一个请求
-# 能遍历整个池子；#422 用户实测 7 个号在一次任务里全被封。下面四个开关就是这条
+# 能遍历整个池子；#422 用户实测 7 个号在一次任务里全被封。下面八个开关就是这条
 # 红线的代码化，默认值按「宁可少服务一会儿，也别把账号送走」取：
 #   WB_RESTRICTED_403_ROTATE_MAX  一次请求最多再换几个号（默认 0 = 不换）
-#   WB_RESTRICTION_WAVE_MIN       窗口内几个号被限制就整池暂停（默认 2）
+#   WB_RESTRICTION_WAVE_MIN       窗口内几个号被限制才算连坐，作为缩放下限（默认 2）
+#   WB_RESTRICTION_WAVE_DIV       池子每多少个可用号把阈值抬 1（默认 10；<=0 退回固定下限）
 #   WB_RESTRICTION_WAVE_WINDOW    连坐判定的时间窗，秒（默认 900）
-#   WB_RESTRICTION_HOLD_SECONDS   整池暂停时长，秒（默认 1800；0 = 关闭暂停）
+#   WB_RESTRICTION_HOLD_SECONDS   整池单次暂停上限，秒（默认 1800；0 = 关闭暂停）
+#   WB_RESTRICTION_HOLD_BASE      首次触发连坐暂停基数，秒（默认 30）
+#   WB_RESTRICTION_HOLD_MAX       连续触发退避封顶，秒（默认 600；0 表示不另设上限，仅受 hold_sec 限制）
+#   WB_RESTRICTION_CALM_RESET     距上次触发超过这么久无新限制就清零退避（默认 1800）
 def _env_number(name, default, cast=float):
     try:
-        return max(0, cast(os.environ.get(name) or default))
+        raw = os.environ.get(name)
+        val = cast(raw.strip() if isinstance(raw, str) and raw.strip() else default)
+        if isinstance(val, float) and not math.isfinite(val):
+            return default
+        return max(0, val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_signed_int(name, default):
+    try:
+        raw = os.environ.get(name)
+        if raw is None or not str(raw).strip():
+            return default
+        return int(str(raw).strip())
     except (TypeError, ValueError):
         return default
 
 
 RESTRICTED_403_ROTATE_MAX = int(_env_number("WB_RESTRICTED_403_ROTATE_MAX", 0, int))
+# 单次请求遇到 HTTP 429 最多换几个号（默认 6 = 最多试 7 个号；<0 不限）。
+# 防止大池子场景下一条请求 1 秒内把剩余可用号全部扫进 60s 冷却。
+RATE_LIMIT_429_ROTATE_MAX = _env_signed_int("WB_RATE_LIMIT_429_ROTATE_MAX", 6)
+# 单次请求内核心工作池允许从冷备区晋升替换异常/低积分账号的上限（默认 2；<0 不限）。
+CORE_POOL_PROMOTE_PER_REQUEST = _env_signed_int("WB_CORE_POOL_PROMOTE_PER_REQUEST", 2)
 RESTRICTION_WAVE_MIN = max(1, int(_env_number("WB_RESTRICTION_WAVE_MIN", 2, int)))
+RESTRICTION_WAVE_DIV = _env_signed_int("WB_RESTRICTION_WAVE_DIV", 10)
 RESTRICTION_WAVE_WINDOW = _env_number("WB_RESTRICTION_WAVE_WINDOW", 900.0)
+RESTRICTION_HOLD_BASE = max(1.0, float(_env_number("WB_RESTRICTION_HOLD_BASE", 30.0)))
+RESTRICTION_HOLD_MAX = float(_env_number("WB_RESTRICTION_HOLD_MAX", 600.0))
+RESTRICTION_CALM_RESET = float(_env_number("WB_RESTRICTION_CALM_RESET", 1800.0))
+NO_SELECT_LOG_INTERVAL = 60.0
 _RESTRICTION_LOCK = threading.Lock()
-_RESTRICTION_EVENTS = {}   # realm -> {uid: epoch}（窗口内被限制的账号）
-_RESTRICTION_HOLD = {}     # realm -> 暂停到哪个 epoch
+_RESTRICTION_EVENTS = {}        # realm -> {uid: epoch}（窗口内被限制的账号）
+_RESTRICTION_HOLD = {}          # realm -> 暂停到哪个 epoch
+_RESTRICTION_STREAK = {}        # realm -> 连续触发次数（决定退避阶梯）
+_RESTRICTION_LAST_TRIGGER = {}  # realm -> 最近一次触发暂停 epoch（判平静清零）
+_NO_SELECT_LOG_AT = {}          # realm -> 最近一次选号失败 WARN 日志 epoch
+
+
+def restriction_threshold(healthy):
+    """本域可用号数 -> 触发连坐扫荡所需的不同账号数（下限 RESTRICTION_WAVE_MIN）。"""
+    if RESTRICTION_WAVE_DIV <= 0 or healthy <= 0:
+        return RESTRICTION_WAVE_MIN
+    scaled = int(healthy) // RESTRICTION_WAVE_DIV
+    return max(RESTRICTION_WAVE_MIN, scaled)
+
+
+def _snapshot_pool_accounts(pool):
+    """线程安全地读取 AccountPool（或测试 Stub）的账号快照。"""
+    if pool is None:
+        return []
+    lock = getattr(pool, "_lock", None)
+    if lock is not None:
+        with lock:
+            return list(getattr(pool, "accounts", ()) or ())
+    return list(getattr(pool, "accounts", ()) or ())
+
+
+def _restriction_realm_healthy(realm, pool_kind="text"):
+    """只读统计本域当前可用账号数，不触发凭据刷新网络请求。
+
+    按 pool_kind 选择文本/媒体视图，遵守号池隔离边界；异常时记录告警并
+    回退 0（触发下限 RESTRICTION_WAVE_MIN），绝不降级成未隔离视图或同步刷新。
+    """
+    texts, medias = _ensure_pools()
+    view = medias if pool_kind == "media" else texts
+    if view is not None:
+        try:
+            return max(0, int(view.count_ready(realm, refresh=False)))
+        except Exception as exc:
+            log("WARN: restriction healthy count failed (%s/%s): %s"
+                % (pool_kind, realm, exc))
+            return 0
+    if POOL is not None:
+        try:
+            return max(0, int(POOL.count_ready(realm, refresh=False)))
+        except TypeError as exc:
+            if "unexpected keyword argument" not in str(exc):
+                log("WARN: restriction healthy count failed (%s): %s" % (realm, exc))
+                return 0
+            # Stub/旧实现不认识 refresh=False 时直接在快照上做只读判断，不回退到 refresh=True
+            count = 0
+            for acc in _snapshot_pool_accounts(POOL):
+                if (getattr(acc, "realm", "") != realm
+                        or not getattr(acc, "enabled", True)
+                        or not getattr(acc, "access_token", "")):
+                    continue
+                try:
+                    ok = acc.ready(refresh=False)
+                except TypeError:
+                    ok = acc.ready()
+                if ok:
+                    count += 1
+            return count
+        except Exception as exc:
+            log("WARN: restriction healthy count failed (%s): %s" % (realm, exc))
+            return 0
+    return 0
 
 
 def reset_restriction_state(realm=None):
@@ -17510,9 +19055,15 @@ def reset_restriction_state(realm=None):
         if realm:
             _RESTRICTION_EVENTS.pop(realm, None)
             _RESTRICTION_HOLD.pop(realm, None)
+            _RESTRICTION_STREAK.pop(realm, None)
+            _RESTRICTION_LAST_TRIGGER.pop(realm, None)
+            _NO_SELECT_LOG_AT.pop(realm, None)
         else:
             _RESTRICTION_EVENTS.clear()
             _RESTRICTION_HOLD.clear()
+            _RESTRICTION_STREAK.clear()
+            _RESTRICTION_LAST_TRIGGER.clear()
+            _NO_SELECT_LOG_AT.clear()
 
 
 def restriction_hold_remaining(realm, now=None):
@@ -17539,38 +19090,131 @@ def clamp_restriction_holds(max_seconds, now=None):
     with _RESTRICTION_LOCK:
         if max_seconds <= 0:
             _RESTRICTION_HOLD.clear()
+            _RESTRICTION_EVENTS.clear()
+            _RESTRICTION_STREAK.clear()
+            _RESTRICTION_LAST_TRIGGER.clear()
             return
         for realm, until in list(_RESTRICTION_HOLD.items()):
             if until > now + max_seconds:
                 _RESTRICTION_HOLD[realm] = now + max_seconds
 
 
-def note_account_restriction(realm, uid="", now=None):
-    """记一次账号级封禁；若触发连坐暂停则返回暂停到的 epoch（0 = 尚未触发）。
+def _next_restriction_pause(streak, hold_sec):
+    """根据连续波次计算指数退避暂停时长，受 RESTRICTION_HOLD_MAX 与 hold_sec 共同封顶。"""
+    cap = float(hold_sec)
+    if RESTRICTION_HOLD_MAX > 0:
+        cap = min(float(RESTRICTION_HOLD_MAX), cap)
+    base = float(RESTRICTION_HOLD_BASE)
+    if base <= 0.0 or cap <= 0.0:
+        return 0.0
+    pause = min(base, cap)
+    for _ in range(1, max(1, int(streak))):
+        if pause >= cap:
+            break
+        pause = min(pause * 2.0, cap)
+    return pause
 
-    同一个区域内达到 RESTRICTION_WAVE_MIN 个**不同**账号被限制，判定为该区域
-    遭到了设备 / 出口级别的风控连坐扫荡，全区域紧急暂停配置的 hold_seconds 秒；期间
-    所有发往该区域的任何请求（open_upstream）直接快速失败，直到人工确认或时间到
-    才恢复。按 uid 去重，避免同一个账号被重复探测 / 重试反复把暂停骗长。
+
+def note_account_restriction(realm, uid="", now=None, healthy=None, pool_kind="text"):
+    """记一次账号级风控封禁；若触发连坐暂停则返回暂停到的 epoch（0 = 尚未触发）。
+
+    阈值按本域当前可用号数的 1/RESTRICTION_WAVE_DIV 缩放（下限 RESTRICTION_WAVE_MIN）；
+    同一 uid 在窗内重复命中不重复计数；本轮暂停期内不再重复加码 streak（避免并发
+    在途回包瞬间打满退避）；触发后清空本轮事件窗口，平静 RESTRICTION_CALM_RESET
+    后重置计数。
     """
     now = time.time() if now is None else now
     uid = str(uid or "").strip() or "-"
     hold_sec = wb_settings.restriction_hold_seconds(ACCOUNTS_DIR)
+    if hold_sec <= 0 or RESTRICTION_HOLD_BASE <= 0:
+        return 0.0
+    if healthy is None:
+        healthy = _restriction_realm_healthy(realm, pool_kind=pool_kind)
+    else:
+        healthy = max(0, int(healthy))
+    need = restriction_threshold(healthy)
     with _RESTRICTION_LOCK:
+        active_until = _RESTRICTION_HOLD.get(realm, 0.0)
+        if active_until > now:
+            _RESTRICTION_LAST_TRIGGER[realm] = now
+            return active_until
         events = {key: at for key, at in _RESTRICTION_EVENTS.get(realm, {}).items()
                   if now - at <= RESTRICTION_WAVE_WINDOW}
         events[uid] = now
         _RESTRICTION_EVENTS[realm] = events
-        if len(events) < RESTRICTION_WAVE_MIN or hold_sec <= 0:
+        if len(events) < need:
             return 0.0
-        until = max(_RESTRICTION_HOLD.get(realm, 0.0),
-                    now + hold_sec)
+        last_trigger = _RESTRICTION_LAST_TRIGGER.get(realm, 0.0)
+        if last_trigger > 0.0 and (now - last_trigger) > RESTRICTION_CALM_RESET:
+            _RESTRICTION_STREAK[realm] = 0
+        streak = _RESTRICTION_STREAK.get(realm, 0) + 1
+        pause = _next_restriction_pause(streak, hold_sec)
+        if pause <= 0.0:
+            return 0.0
+        _RESTRICTION_STREAK[realm] = streak
+        _RESTRICTION_LAST_TRIGGER[realm] = now
+        until = now + pause
         _RESTRICTION_HOLD[realm] = until
-    log("upstream restriction wave on %s: %d account(s) restricted within %.0fs; "
-        "pausing dispatch for %.0fs to avoid cross-account bans (uid %s)"
-        % (realm, len(events), RESTRICTION_WAVE_WINDOW,
-           hold_sec, uid[:8]))
+        hit_count = len(events)
+        _RESTRICTION_EVENTS[realm] = {}
+    log("WARN: upstream restriction wave on %s: %d account(s) restricted within %.0fs "
+        "(threshold %d, healthy %d); pausing dispatch for %.0fs (streak=%d, uid %s)"
+        % (realm, hit_count, RESTRICTION_WAVE_WINDOW,
+           need, healthy, pause, streak, uid[:8]))
     return until
+
+
+def _log_no_selectable(realm, model=None, hold=0.0, allowed_accounts=None, now=None):
+    """chat 主链路（open_upstream）无可用号或域暂停快速失败时按域限流打 WARN。
+
+    媒体路径已有 ``medias.empty_detail`` 与显式限流提示，此处仅服务于 chat 主链路
+    可观测性，全程异常兜底，绝不因观测失败影响请求返回 429/503。
+    """
+    now = time.time() if now is None else now
+    with _RESTRICTION_LOCK:
+        last = _NO_SELECT_LOG_AT.get(realm, 0.0)
+        if last > 0.0 and 0.0 <= (now - last) < NO_SELECT_LOG_INTERVAL:
+            return
+    try:
+        texts, _ = _ensure_pools()
+        accounts = texts.accounts() if texts is not None else _snapshot_pool_accounts(POOL)
+        realm_accounts = [a for a in accounts if getattr(a, "realm", "") == realm]
+        if allowed_accounts is not None:
+            realm_accounts = [a for a in realm_accounts
+                              if getattr(a, "uid", "") in allowed_accounts]
+        inflight = account_inflight_snapshot()
+        max_conc = wb_settings.account_max_concurrent(ACCOUNTS_DIR)
+        total = len(realm_accounts)
+        ready = cooling = disabled = inflight_full = 0
+        for acc in realm_accounts:
+            is_disabled = (
+                not getattr(acc, "enabled", True)
+                or getattr(acc, "account_banned", False)
+                or not getattr(acc, "access_token", "")
+                or getattr(acc, "token_expired", False)
+            )
+            if is_disabled:
+                disabled += 1
+                continue
+            if max_conc > 0 and inflight.get(getattr(acc, "uid", ""), 0) >= max_conc:
+                inflight_full += 1
+            try:
+                is_ready = acc.ready(model=model, refresh=False)
+            except TypeError as exc:
+                if "unexpected keyword argument" not in str(exc):
+                    raise
+                is_ready = acc.ready(model=model)
+            if is_ready:
+                ready += 1
+            else:
+                cooling += 1
+        with _RESTRICTION_LOCK:
+            _NO_SELECT_LOG_AT[realm] = now
+        log("WARN: [pool] no selectable account realm=%s model=%s "
+            "pool{total=%d ready=%d cooling=%d disabled=%d in_flight_full=%d} hold=%.0fs"
+            % (realm, model or "-", total, ready, cooling, disabled, inflight_full, hold))
+    except Exception:
+        pass
 
 def restriction_hold_message(realm, remaining):
     """整池暂停期间交给客户端的说明。"""
@@ -17870,6 +19514,7 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
     # times on every request.
     apply_daily_guards()
     apply_reserve_credits()
+    apply_core_pool()
     # 剩余用量优先调度（开关默认关）：把「估计剩余接近耗尽」的 (账号, 模型)
     # 权重推给池，让它们先接单。只在开关打开时读剩余估算（载荷有短 TTL，热路径
     # 上是缓存命中）；关着时推空表，把上一次可能留下的权重清掉，下一个请求就
@@ -17906,6 +19551,8 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
     # 失败、一个上游请求都不发——继续打只会把同一台设备上的其他账号也送走。
     hold = restriction_hold_remaining(realm)
     if hold > 0:
+        _log_no_selectable(realm, model=model, hold=hold,
+                           allowed_accounts=allowed_accounts)
         raise RateLimited(None, "upstream account restriction in effect",
                           wait=int(hold) + 1,
                           message=restriction_hold_message(realm, hold),
@@ -17928,10 +19575,49 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
     # 有值（页内轮转），客户端自带会话键的请求不参与。
     affinity_page = None
     if not session_key:
+        prebind_prefix_second_turn(upstream_body)
         session_key, affinity_page = affinity_route(upstream_body.get("messages"))
         if session_key and AFFINITY_DEBUG:
             log("affinity: derived %s for %d msgs"
                 % (session_key, len(upstream_body.get("messages") or [])))
+    session_held = session_slot_acquire(session_key) if session_key else None
+    promo_limit = (
+        None if CORE_POOL_PROMOTE_PER_REQUEST < 0 else CORE_POOL_PROMOTE_PER_REQUEST
+    )
+    promo_ctx = (
+        POOL.promotion_budget(promo_limit)
+        if POOL is not None and hasattr(POOL, "promotion_budget")
+        else contextlib.nullcontext()
+    )
+    try:
+        with promo_ctx:
+            resp, account, effort = _open_upstream_dispatch(
+                payload=payload,
+                upstream_body=upstream_body,
+                realm=realm,
+                requested_model=requested_model,
+                model=model,
+                texts=texts,
+                pinned=pinned,
+                session_key=session_key,
+                affinity_page=affinity_page,
+                allow_product_switch=allow_product_switch,
+                defer_egress_success=defer_egress_success,
+                allowed_accounts=allowed_accounts,
+            )
+        if session_held is not None:
+            bind_session_slot_to_response(resp, session_held)
+            session_held = None
+        return resp, account, effort
+    finally:
+        if session_held is not None:
+            session_slot_release(session_held)
+
+
+def _open_upstream_dispatch(payload, upstream_body, realm, requested_model, model,
+                            texts, pinned, session_key, affinity_page,
+                            allow_product_switch, defer_egress_success,
+                            allowed_accounts):
     # 一轮 user send 的 request id：官方 CLI 在这一轮的所有请求（含重试/换号）
     # 复用同一个 X-Conversation-Request-ID / X-Root-Request-ID，只有 message id
     # 每请求新生成（见 wb_identity.new_turn_request_id）。生成在重试循环外，
@@ -17992,6 +19678,8 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
     degraded_retried = False
     # 一次请求里因为 11140 换过的号数：默认 0，即第一个号被限制就停手。
     restricted_rotations = 0
+    # 一次请求里因为 429 换过的号数，避免单条请求扫穿整个号池。
+    rate_limit_rotations = 0
     # 本机断网的次数：这一轮里只要出现过，最终报错就按「网络不可用」报，不按
     # 「上游不稳」报——两者的处置完全相反（去查本机网络 vs 去查账号/上游）。
     local_net_hits = 0
@@ -18041,13 +19729,22 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
         """
         nonlocal busy
         while True:
-            exclude = tried | busy
+            busy_uids = busy_account_uids()
+            exclude = tried | busy | busy_uids
             kwargs = dict(realm=realm, session_key=session_key,
                           exclude=exclude, model=model, page=affinity_page)
             if allowed_accounts is not None:
                 kwargs["allowed"] = allowed_accounts
             candidate = texts.pick_for_session(**kwargs) if texts else None
             if candidate is None:
+                if busy_uids and texts is not None:
+                    scoped = {
+                        a.uid for a in texts.accounts()
+                        if a.realm == realm and a.uid not in tried
+                        and (allowed_accounts is None or a.uid in allowed_accounts)
+                        and a.ready(model=model, refresh=False)
+                    }
+                    busy.update(busy_uids & scoped)
                 return None
             if account_slot_acquire(candidate):
                 return candidate
@@ -18084,8 +19781,9 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
         elif refresh_uid is not None:
             account = pool_account(refresh_uid)
             refresh_uid = None
-            # 令牌刷新后的原地重试同样是「固定账号」：占不到名额就等，等不到
-            # 就放弃这一次尝试，不能凭空释放一个没占过的名额。
+            if account is not None and not account.ready(model=model, refresh=False):
+                account = None
+            # 令牌刷新或网络抖动后的原地重试：若该号此刻忙或不可用，回落 pick_account() 轮转而不直接中断
             if account is not None:
                 got = account_slot_acquire(account)
                 waited = 0.0
@@ -18094,7 +19792,10 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                     waited += 0.05
                     got = account_slot_acquire(account)
                 if not got:
+                    busy.add(account.uid)
                     account = None
+            if account is None and pinned is None:
+                account = pick_account()
         else:
             account = pick_account()
         if (account is None and pinned is None
@@ -18221,86 +19922,77 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                     detail = read_http_error(exc, 600).decode("utf-8", "replace")
                 except Exception:
                     detail = ""
-                reset_at = parse_rate_limit_reset(detail)
-                if rate_limit_is_account_level(detail, reset_at):
-                    wait = account.note_soft_rate("HTTP 429 (account soft rate)")
-                    log("account %s soft-rate limited (%r), cooling %.0fs (streak %d)"
-                        % (account.uid[:8], credential_scope_phrase(detail), wait,
-                           account.soft_streak))
-                    if session_key and POOL:
-                        POOL.affinity.demote(session_key, account.uid)
-                    last_error = exc
-                    last_429 = exc
-                    last_429_detail = detail
-                    continue
-                # No reset clock, so nothing here says whether the limit is on
-                # the credential or on one model. For a recognised soft-limit
-                # shape the repetition is the evidence: the window goes on this
-                # model and grows on the short ladder (60s up to 10m) instead of
-                # the credential's 600s -> 2h one. An unrecognised body gets the
-                # same 60s on one model, with no streak at all.
-                wait = max(1.0, reset_at - time.time()) if reset_at else 60.0
-                if reset_at is None and rate_limit_is_soft_shape(detail):
-                    wait = account.note_unscoped_rate(model)
-                    log("account %s: unscoped 429, parking '%s' for %.0fs "
-                        "(unscoped streak %d)"
-                        % (account.uid[:8], model, wait, account.unscoped_streak))
-                # Model-scoped: only this model is throttled for this account,
-                # so sibling models stay serviceable on the same credential.
-                account.note_error("HTTP 429 (model throttled)", model=model, until=reset_at,
-                                   cooldown=wait, detail=detail)
-                # 除了记冷却，还要把重置时刻交给后台探针：到点主动发一个最小
-                # 请求，把新一轮窗口的计时起点钉在那一刻（窗口按首次请求起算）。
-                #
-                # 「达到限额」的唯一标志是上游返回 6004（用户口径）：别的 429
-                # 即使带重置墙钟也不构成额度判定。这个事实跟窗口一起落盘，
-                # 于是**任何模型**（含国内版按积分计费的 deepseek-v4.1-flash）
-                # 都能保住"配额用尽 + 撞线时刻"，面板不会把它误写成一次临时
-                # 限流（issue #668）。凭证档的 model_caps 仍只覆盖免费模型：
-                # 那是限额联动的范围，与"这是不是配额用尽"是两件事。
-                is_cap = rate_limit_is_cap(detail)
-                cap_at = time.time() if is_cap else 0.0
-                if is_cap:
-                    account.model_cap_marks[model] = cap_at
-                schedule_window_probe(account, model, reset_at, cap=is_cap,
-                                      cap_at=cap_at)
-                if reset_at:
-                    # A cap with a reset clock is the one observable moment the
-                    # window budget can be measured from; the usage rows alone
-                    # lose it (only the last account of a retry batch keeps its
-                    # attribution). See note_limit_event().
-                    note_limit_event(account, model, reset_at)
-                    # 「达到限额」的唯一标志是上游返回 6004（用户口径）：别的
-                    # 429 即使带重置墙钟也不构成额度判定，不记 cap、不写盘。
-                    # 记录范围（免费模型）由 note_model_cap 把守——范围外的
-                    # 模型返回 False，重启后自动放开，不参与持久化禁用。
-                    if is_cap:
-                        try:
-                            if account.note_model_cap(model, reset_at):
-                                _save_account_caps(account, model, reset_at)
-                        except Exception as exc:
-                            log("account %s: model cap not persisted: %s"
-                                % (account.uid[:8], exc))
-                if auto_switch and _try_switch_product(account, model):
-                    # 换了身分就等于换了一条配额线：要把它从「已试过」拿掉，
-                    # 并清掉刚刚记下的模型冷却，否则下一轮回圈会找不到帐号。
-                    # keep_caps：6004 的禁用（仍在恢复期内）跨身分成立，不能
-                    # 被这次清理带走——真机实测它会让 6004 之后账号立刻又可用。
-                    tried.discard(account.uid)
-                    try:
-                        account.clear_error(model=model, keep_caps=True)
-                    except Exception:
-                        pass
-                    if session_key and POOL:
-                        POOL.affinity.demote(session_key, account.uid)
-                    continue
-                log("account %s throttled on '%s' (429), retry in %ds"
-                    % (account.uid[:8], model, int(wait)))
+                reset_at = None
+                if rate_limit_is_credit_exhausted(detail):
+                    # 429 + code 14018 是明确的账号额度用尽（非临时频控），
+                    # 与 402 同口径停放到次日 04:00，防止每 60 秒重新放回池子。
+                    account.note_balance_cooled(
+                        "HTTP 429 (14018 insufficient credits)")
+                    log("account %s out of credits (429 code 14018), parked until 04:00"
+                        % account.uid[:8])
+                else:
+                    reset_at = parse_rate_limit_reset(detail)
+                    if rate_limit_is_account_level(detail, reset_at):
+                        wait = account.note_soft_rate("HTTP 429 (account soft rate)")
+                        log("account %s soft-rate limited (%r), cooling %.0fs (streak %d)"
+                            % (account.uid[:8], credential_scope_phrase(detail), wait,
+                               account.soft_streak))
+                    else:
+                        # No reset clock, so nothing here says whether the limit is on
+                        # the credential or on one model. For a recognised soft-limit
+                        # shape the repetition is the evidence: the window goes on this
+                        # model and grows on the short ladder (60s up to 10m) instead of
+                        # the credential's 600s -> 2h one. An unrecognised body gets the
+                        # same 60s on one model, with no streak at all.
+                        wait = max(1.0, reset_at - time.time()) if reset_at else 60.0
+                        if reset_at is None and rate_limit_is_soft_shape(detail):
+                            wait = account.note_unscoped_rate(model)
+                            log("account %s: unscoped 429, parking '%s' for %.0fs "
+                                "(unscoped streak %d)"
+                                % (account.uid[:8], model, wait, account.unscoped_streak))
+                        # Model-scoped: only this model is throttled for this account,
+                        # so sibling models stay serviceable on the same credential.
+                        account.note_error("HTTP 429 (model throttled)", model=model, until=reset_at,
+                                           cooldown=wait, detail=detail)
+                        is_cap = rate_limit_is_cap(detail)
+                        cap_at = time.time() if is_cap else 0.0
+                        if is_cap:
+                            account.model_cap_marks[model] = cap_at
+                        schedule_window_probe(account, model, reset_at, cap=is_cap,
+                                              cap_at=cap_at)
+                        if reset_at:
+                            note_limit_event(account, model, reset_at)
+                            if is_cap:
+                                try:
+                                    if account.note_model_cap(model, reset_at):
+                                        _save_account_caps(account, model, reset_at)
+                                except Exception as cap_exc:
+                                    log("account %s: model cap not persisted: %s"
+                                        % (account.uid[:8], cap_exc))
+                        if auto_switch and _try_switch_product(account, model):
+                            # 换了身分就等于换了一条配额线：要把它从「已试过」拿掉，
+                            # 并清掉刚刚记下的模型冷却，否则下一轮回圈会找不到帐号。
+                            # keep_caps：6004 的禁用（仍在恢复期内）跨身分成立，不能
+                            # 被这次清理带走——真机实测它会让 6004 之后账号立刻又可用。
+                            tried.discard(account.uid)
+                            try:
+                                account.clear_error(model=model, keep_caps=True)
+                            except Exception:
+                                pass
+                            if session_key and POOL:
+                                POOL.affinity.demote(session_key, account.uid)
+                            continue
+                        log("account %s throttled on '%s' (429), retry in %ds"
+                            % (account.uid[:8], model, int(wait)))
                 if session_key and POOL:
                     POOL.affinity.demote(session_key, account.uid)
                 last_error = exc
                 last_429 = exc
                 last_429_detail = detail
+                if (RATE_LIMIT_429_ROTATE_MAX >= 0
+                        and rate_limit_rotations >= RATE_LIMIT_429_ROTATE_MAX):
+                    break
+                rate_limit_rotations += 1
                 continue
             if exc.code == 403:
                 try:
@@ -18363,8 +20055,6 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                 last_error = exc
                 continue
             if exc.code == 401:
-                if session_key and POOL:
-                    POOL.affinity.demote(session_key, account.uid)
                 if account.uid not in refreshed:
                     refreshed.add(account.uid)
                     try:
@@ -18378,8 +20068,12 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                             % account.uid[:8])
                         tried.discard(account.uid)
                         refresh_uid = account.uid
+                        max_attempts += 1
                         last_error = exc
                         continue
+                # 仅当刷新失败或已刷新仍被拒 401 需要换号时才降级亲和，避免续期成功却丢缓存
+                if session_key and POOL:
+                    POOL.affinity.demote(session_key, account.uid)
                 log("account %s rejected (HTTP 401), rotating" % account.uid[:8])
                 account.note_error("HTTP 401",
                                    cooldown=60,
@@ -18467,19 +20161,22 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                 # account, and retrying only multiplies the failed handshakes.
                 last_error = exc
                 break
-            if session_key and POOL:
-                POOL.affinity.demote(session_key, account.uid)
             if looks_like_local_network(exc):
-                # 本机没网：不记账。账号没发出去一个字节，这笔不该算它的；
-                # 断网期间每次都记的话，网络一恢复池子里全是冷却中的账号。
-                # 也不能只 break——网络抖动几秒很常见，先原地重试几轮。
+                # 本机没网：不记账、不删亲和、限 3 次原地重连，既防丢缓存也防大池下睡几十轮
                 local_net_hits += 1
                 if local_net_hits == 1:
                     log("local network looks down (%s); not charging any account"
                         % exc_detail(exc))
                 last_error = exc
+                if local_net_hits >= 3:
+                    break
+                tried.discard(account.uid)
+                refresh_uid = account.uid
+                max_attempts += 1
                 time.sleep(min(0.3 * local_net_hits, 1.5))
                 continue
+            if session_key and POOL:
+                POOL.affinity.demote(session_key, account.uid)
             if is_transient(exc):
                 transient_hits += 1
                 if egress_backoff:
@@ -18556,6 +20253,8 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
             exc.account_uid = last_uid
             raise exc
         raise last_error
+    _log_no_selectable(realm, model=model, hold=0.0,
+                       allowed_accounts=allowed_accounts)
     throttled, wait = realm_model_throttled(realm, model)
     if throttled:
         # 说清在等什么、等多久：客户端看到 "usage exceeds frequency limit"
@@ -18618,6 +20317,14 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                   % (model, len(candidates), wait))
         raise RateLimited(None, detail=reason, wait=wait, message=reason,
                           reset_at=time.time() + wait)
+    if (POOL is not None and int(getattr(POOL, "_core_size", 0) or 0) > 0
+            and last_error is None
+            and any(a.ready(model=model, refresh=False) for a in candidates)):
+        cap = int(getattr(POOL, "_core_max_sessions", 10) or 10)
+        reason = ("every usable account reached active in-flight session cap "
+                  "(core_max_sessions=%d); retry shortly" % cap)
+        raise RateLimited(None, reason, wait=1, message=reason,
+                          reset_at=time.time() + 1)
     scope = ""
     if allowed_accounts:
         scope = ("; this API key may use %d account(s)" % len(allowed_accounts))
@@ -18742,11 +20449,21 @@ def pool_unavailable_detail(realm, model=None, allowed_accounts=None):
             return "；本 Key 绑定的账号都不在 %s 区" % realm
         return "；该区域没有任何账号"
     reasons = []
+    try:
+        inflight = account_inflight_snapshot()
+        max_conc = wb_settings.account_max_concurrent(ACCOUNTS_DIR)
+    except Exception:
+        inflight = {}
+        max_conc = 0
     for account in accounts:
         try:
             reason = account.unavailable_reason(model=model)
         except Exception:
             reason = ""
+        if not reason and max_conc > 0:
+            cur_conc = inflight.get(getattr(account, "uid", ""), 0)
+            if cur_conc >= max_conc:
+                reason = "并发占满(%d/%d)" % (cur_conc, max_conc)
         if reason:
             reasons.append("%s %s" % ((account.uid or "?")[:8], reason))
     if not reasons:
@@ -18941,7 +20658,7 @@ def probe_account(account, model=None, timeout=30):
     except urllib.error.HTTPError as exc:
         row["elapsed_ms"] = int((time.time() - t0) * 1000)
         try:
-            detail = read_http_error(exc, 400).decode("utf-8", "replace")
+            detail = read_http_error(exc, 600).decode("utf-8", "replace")
         except Exception:
             detail = str(exc)
         if looks_like_local_network(exc):
@@ -18966,6 +20683,14 @@ def probe_account(account, model=None, timeout=30):
             note_account_restriction(account.realm, account.uid)
             row["restricted"] = True
             row["accountBanned"] = True
+            row["fails"] = int(account.fails)
+            return row
+        if exc.code == 402 or (exc.code == 429 and rate_limit_is_credit_exhausted(detail)):
+            # 402 / 429 code=14018 属于额度用尽，按余额停放口径冷却到次日 04:00，
+            # 避免落入 note_error 或把 14018 误当成普通 60s 失败/凭证失效。
+            msg = ("HTTP 429 (14018 insufficient credits)" if exc.code == 429
+                   else "HTTP 402 (insufficient credits)")
+            account.note_balance_cooled(msg, detail=detail)
             row["fails"] = int(account.fails)
             return row
         account.note_error(wb_accounts.http_error_message(exc, detail, 80),
@@ -19137,6 +20862,17 @@ class SSEHeartbeat:
         return False
 
 
+def _extract_sse_stream_error(chunk):
+    """Return ``(code, message)`` when *chunk* carries an in-band error object."""
+    if not isinstance(chunk, dict) or not isinstance(chunk.get("error"), dict):
+        return None
+    err = chunk["error"]
+    message = str(err.get("message") or err.get("msg") or "upstream stream error")
+    raw_code = err.get("code")
+    code = "upstream_stream_error" if raw_code in (None, "") else raw_code
+    return code, message
+
+
 def aggregate_stream(raw_iter, model, resp_id):
     """Fold an SSE stream into one non-streaming chat.completion object.
 
@@ -19163,8 +20899,14 @@ def aggregate_stream(raw_iter, model, resp_id):
             chunk = json.loads(data)
         except Exception:
             continue
+        if not isinstance(chunk, dict):
+            continue
         if first_chunk_at is None:
             first_chunk_at = time.time()
+        sse_err = _extract_sse_stream_error(chunk)
+        if sse_err is not None:
+            code, message = sse_err
+            raise RuntimeError("%s (code %s)" % (message, code))
         if chunk.get("id"):
             resp_id = chunk["id"]
         u = chunk.get("usage")
@@ -19804,9 +21546,119 @@ def build_citations(text, sources):
     return anns
 
 
+def _release_upstream_credit_inflight(upstream):
+    """Idempotently release CodeArts per-account credit inflight token on an upstream."""
+    release_inflight = getattr(upstream, "_release_credit_inflight", None)
+    if callable(release_inflight):
+        try:
+            release_inflight()
+        except Exception:
+            pass
+
+
+def _account_egress_key(acct):
+    chat_base_url = getattr(acct, "chat_base_url", None)
+    if not callable(chat_base_url):
+        return None
+    base = chat_base_url()
+    if not base:
+        return None
+    return wb_upstream_pool.egress_key(
+        base + getattr(acct, "chat_path", CHAT_PATH),
+        getattr(acct, "proxy", ""))
+
+
+def _settle_intermediate_credit(upstream, round_usage):
+    """Settle credits for a completed intermediate web-tool round before closing upstream."""
+    finalize = getattr(upstream, "finish_credit_sample", None)
+    if callable(finalize):
+        probe = dict(round_usage) if isinstance(round_usage, dict) else {}
+        probe.pop("credit", None)
+        try:
+            settled = finalize(probe) or {}
+            return float(settled.get("credit") or 0.0)
+        except Exception:
+            _release_upstream_credit_inflight(upstream)
+            return 0.0
+    _release_upstream_credit_inflight(upstream)
+    return 0.0
+
+
+def _merge_settled_credit(usage, pre_credit):
+    """Attach previously settled intermediate-round credits onto a usage dict copy."""
+    if not pre_credit:
+        return usage
+    merged = dict(usage) if isinstance(usage, dict) else {}
+    try:
+        cur = float(merged.get("credit") or 0.0)
+    except (TypeError, ValueError):
+        cur = 0.0
+    merged["credit"] = round(cur + float(pre_credit), 4)
+    return merged
+
+
+def _open_codearts_chat_body(payload, session_key=None, allowed_accounts=None):
+    """Build CodeArts chat body, acquire session slot and open CodeArts upstream."""
+    cfg = wb_codearts.load_config(ACCOUNTS_DIR)
+    if not wb_codearts.configured_config(cfg):
+        # 本地配置问题，按 400 回：502 会让人以为上游坏了。
+        raise wb_codearts.CodeArtsBadRequest(
+            "CodeArts 出口未启用：请到设置页打开「启用 CodeArts 出口」。")
+    body = wb_codearts.build_chat_body(payload, session_key)
+    ca_pool = wb_codearts.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+    if not session_key:
+        prebind_prefix_second_turn(body, pool=ca_pool)
+        session_key = _codearts_prefix_key(body.get("messages"))
+        wb_codearts.refresh_chat_id(body, payload, session_key)
+    session_held = session_slot_acquire(session_key) if session_key else None
+    try:
+        stream, account, model = wb_codearts.open_chat(
+            cfg, body, session_key,
+            allowed_accounts=allowed_accounts,
+            inflight_keys=session_inflight_keys,
+            session_concurrent=(
+                (lambda sk=session_key: session_inflight_count(sk) >= 2)
+                if session_key else False
+            ))
+        if session_held is not None:
+            bind_session_slot_to_response(stream, session_held)
+            session_held = None
+        return stream, account, model, session_key
+    finally:
+        if session_held is not None:
+            session_slot_release(session_held)
+
+
+def _open_lingxi_chat_body(payload, session_key=None, allowed_accounts=None):
+    """Build Lingxi chat body, acquire session slot and open Lingxi upstream."""
+    cfg = wb_lingxi.load_config(ACCOUNTS_DIR)
+    if not wb_lingxi.configured_config(cfg):
+        raise wb_lingxi.LingxiBadRequest(
+            "灵犀出口未启用：请到设置页打开「启用灵犀出口」。")
+    body = wb_lingxi.build_chat_body(payload, session_key)
+    lx_pool = wb_lingxi.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+    if not session_key:
+        prebind_prefix_second_turn(body, pool=lx_pool)
+        session_key = _codearts_prefix_key(body.get("messages"))
+    session_held = session_slot_acquire(session_key) if session_key else None
+    try:
+        stream, account, model = wb_lingxi.open_chat(
+            cfg, body, session_key,
+            allowed_accounts=allowed_accounts,
+            inflight_keys=session_inflight_keys)
+        if session_held is not None:
+            bind_session_slot_to_response(stream, session_held)
+            session_held = None
+        return stream, account, model, session_key
+    finally:
+        if session_held is not None:
+            session_slot_release(session_held)
+
+
 def follow_up_with_tool_results(internal_calls, holder, model, session_key, t_start,
                                 drop_tools=False, allowed_accounts=None,
-                                reasoning_content=None):
+                                reasoning_content=None, open_codearts=None,
+                                open_lingxi=None):
     """执行反代自己代跑的网路工具，把结果喂回模型，回传新的上游连线。
 
     drop_tools=True 表示这是最后一轮：把网路工具从工具清单收回，模型没有东西
@@ -19860,6 +21712,24 @@ def follow_up_with_tool_results(internal_calls, holder, model, session_key, t_st
         })
     body["messages"] = convo
     body["stream"] = True
+    if holder.get("realm") == "codearts":
+        if callable(open_codearts):
+            stream, acct, billed_model, resolved_key = open_codearts(body, session_key)
+        else:
+            stream, acct, billed_model, resolved_key = _open_codearts_chat_body(
+                body, session_key, allowed_accounts=allowed_accounts)
+        if resolved_key and not holder.get("session_key"):
+            holder["session_key"] = resolved_key
+        return stream, acct, billed_model
+    if holder.get("realm") == "lingxi":
+        if callable(open_lingxi):
+            stream, acct, billed_model, resolved_key = open_lingxi(body, session_key)
+        else:
+            stream, acct, billed_model, resolved_key = _open_lingxi_chat_body(
+                body, session_key, allowed_accounts=allowed_accounts)
+        if resolved_key and not holder.get("session_key"):
+            holder["session_key"] = resolved_key
+        return stream, acct, billed_model
     kwargs = dict(session_key=session_key, target_realm=holder.get("realm"))
     if allowed_accounts is not None:
         kwargs["allowed_accounts"] = allowed_accounts
@@ -20958,13 +22828,19 @@ def stream_messages_events(raw_iter, model, holder=None):
             chunk = json.loads(data)
         except Exception:
             continue
-        if isinstance(chunk.get("error"), dict):
+        if not isinstance(chunk, dict):
+            continue
+        sse_err = _extract_sse_stream_error(chunk)
+        if sse_err is not None:
+            code, message = sse_err
             state["failed"] = True
-            err = chunk["error"]
+            holder["failed"] = True
+            holder["usage"] = state.get("usage")
+            holder["error"] = "%s (code %s)" % (message, code)
             yield anthropic_sse_frame("error", {
                 "error": {
                     "type": anthropic_error_type(502),
-                    "message": _anthropic_text(err.get("message") or "upstream error"),
+                    "message": _anthropic_text(message),
                 }
             })
             return
@@ -21046,8 +22922,6 @@ def stream_messages_events(raw_iter, model, holder=None):
         finish = choice.get("finish_reason")
         if finish:
             state["stop"] = _anthropic_stop_reason(finish)
-    if state["failed"]:
-        return
     if not state["started"]:
         start = ensure_start(None)
         if start:
@@ -21523,6 +23397,30 @@ def stream_responses_events(upstream, model, holder):
             chunk = json.loads(data)
         except Exception:
             continue
+        if not isinstance(chunk, dict):
+            continue
+        sse_err = _extract_sse_stream_error(chunk)
+        if sse_err is not None:
+            code, message = sse_err
+            if text_buffer:
+                calls_rem, clean_rem = parse_dsml_tool_calls(text_buffer)
+                if calls_rem:
+                    dsml_tool_calls.extend(calls_rem)
+                if clean_rem:
+                    text_parts.append(clean_rem)
+                    if msg_index is not None:
+                        yield ev("response.output_text.delta", {
+                            "item_id": msg_id, "output_index": msg_index,
+                            "content_index": 0, "delta": clean_rem,
+                        })
+                text_buffer = ""
+            if isinstance(holder, dict):
+                holder["failed"] = True
+                holder["error"] = "%s (code %s)" % (message, code)
+            final = resp_obj("failed")
+            final["error"] = {"code": str(code), "message": message}
+            yield ev("response.failed", {"response": final})
+            return
         u = chunk.get("usage")
         if u:
             if usage is None or (u.get("total_tokens") or 0) >= (usage.get("total_tokens") or 0):
@@ -21905,6 +23803,9 @@ class Handler(BaseHTTPRequestHandler):
         # Body-tracking state must also start clean for every request, otherwise
         # a later drain would skip a body that has not been read yet.
         self._body_consumed = False
+        self._req_id = ""
+        self._emit_req_id = False
+        _set_current_request_id("")
         try:
             self.raw_requestline = self.rfile.readline(self.max_request_line + 1)
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
@@ -21941,8 +23842,11 @@ class Handler(BaseHTTPRequestHandler):
         if not hasattr(self, mname):
             self.send_error(501, "Unsupported method (%r)" % self.command)
             return
-        getattr(self, mname)()
-        self.wfile.flush()
+        try:
+            getattr(self, mname)()
+            self.wfile.flush()
+        finally:
+            _set_current_request_id("")
     def handle(self):
         try:
             super().handle()
@@ -21953,6 +23857,15 @@ class Handler(BaseHTTPRequestHandler):
             super().finish()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
+    def end_headers(self):
+        # HTTP/1.1 反向代理（如 nginx upstream keepalive）仅依据响应头判断是否回收连接；
+        # stdlib 收到 Connection: close 后会设 close_connection=True 并关 socket，但不会自动回写该头。
+        if (getattr(self, "close_connection", False)
+                and getattr(self, "request_version", "") == "HTTP/1.1"):
+            buf = getattr(self, "_headers_buffer", ())
+            if not any(line.lower().startswith(b"connection:") for line in buf):
+                self.send_header("Connection", "close")
+        super().end_headers()
     server_version = "wb-proxy/2.1.3"
     def log_message(self, fmt, *args):
         # 静默过滤前端看板高频定时心跳的正常 200 GET 请求（/logs、/usage、/accounts 轮询等）
@@ -21979,6 +23892,8 @@ class Handler(BaseHTTPRequestHandler):
         # 头都不多发，保持与从前逐字节一致。
         for name, value in (self._json_extra_headers or ()):
             self.send_header(name, value)
+        if getattr(self, "_emit_req_id", False) and getattr(self, "_req_id", ""):
+            self.send_header("X-Request-Id", self._req_id)
         # 只有 _json_cached() 覆盖的只读接口才有校验符；其余调用点保持原样，
         # 一个头都不多发。
         etag = self._json_etag
@@ -22363,6 +24278,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         if cors_origin_allowed(self.path):
             self.send_header("Access-Control-Allow-Origin", "*")
+        if getattr(self, "_emit_req_id", False) and getattr(self, "_req_id", ""):
+            self.send_header("X-Request-Id", self._req_id)
         self.end_headers()
         self.wfile.write(body)
     def _anthropic_rate_limited(self, exc):
@@ -22386,6 +24303,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         if cors_origin_allowed(self.path):
             self.send_header("Access-Control-Allow-Origin", "*")
+        if getattr(self, "_emit_req_id", False) and getattr(self, "_req_id", ""):
+            self.send_header("X-Request-Id", self._req_id)
         self.end_headers()
         self.wfile.write(body)
 
@@ -22404,6 +24323,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         if cors_origin_allowed(self.path):
             self.send_header("Access-Control-Allow-Origin", "*")
+        if getattr(self, "_emit_req_id", False) and getattr(self, "_req_id", ""):
+            self.send_header("X-Request-Id", self._req_id)
         self.end_headers()
         self.wfile.write(body)
     def _supplied_key(self):
@@ -22478,10 +24399,8 @@ class Handler(BaseHTTPRequestHandler):
         """
         if not realm or not model:
             return ""
-        if realm == "codearts":
-            # CodeArts 的模型名和 WorkBuddy 大量重叠（GLM-5.2、
-            # deepseek-v4-pro-0813…），按模型名猜出口在这里必然误判。出口已经
-            # 由 Key/面板显式选定，直接放行。
+        if realm in ("codearts", "lingxi"):
+            # CodeArts/灵犀的模型名和 WorkBuddy 存在重叠，出口已经由 Key/面板显式选定，直接放行。
             return ""
         owner = exclusive_realm(model)
         if not owner or owner == realm:
@@ -22613,7 +24532,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path.startswith("/agents"):
             return True
-        if path.startswith("/codearts"):
+        if path.startswith("/codearts") or path.startswith("/lingxi"):
             return True
         return False
     def _strip_pinned_prefix_only(self):
@@ -22711,7 +24630,7 @@ class Handler(BaseHTTPRequestHandler):
             "/v1/models", "/models", "/v1/balance-summary",
             "/usage", "/v1/usage", "/usage/recent", "/usage/analytics",
             "/usage/by-account", "/usage/remaining", "/usage/perf",
-            "/usage/timeseries", "/activity/history",
+            "/usage/timeseries", "/usage/board", "/activity/history",
         )
         if is_media_route and not wb_pool_scope.entry_allows(
                 wb_pool_scope.SCOPE_MEDIA):
@@ -22749,6 +24668,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_codearts_overview()
         if path == "/codearts/accounts":
             return self._get_codearts_accounts()
+        if path == "/lingxi/overview":
+            return self._get_lingxi_overview()
+        if path == "/lingxi/accounts":
+            return self._get_lingxi_accounts()
+        if path == "/lingxi/accounts/export":
+            return self._get_lingxi_accounts_export(query)
         if path == "/v1/balance-summary":
             return self._get_v1_balance_summary()
         if path in ("/v1/models", "/models"):
@@ -22779,6 +24704,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_accounts_login_poll(query)
         if path == "/usage/analytics":
             return self._get_usage_analytics(query)
+        if path == "/usage/board":
+            return self._get_usage_board(query)
         if path == "/usage/by-account":
             return self._get_usage_by_account()
         if path == "/usage/remaining":
@@ -22908,6 +24835,16 @@ class Handler(BaseHTTPRequestHandler):
             # CodeArts 只是子字段：它掉线不能把整体 /health 变红。
             info["codearts"] = {"configured": False, "ok": False,
                                 "error": str(exc)[:200]}
+        try:
+            lx_cfg = wb_lingxi.load_config(ACCOUNTS_DIR)
+            lingxi = {"configured": wb_lingxi.configured_config(lx_cfg),
+                      "base_url": wb_lingxi.BASE_HOST}
+            if lingxi["configured"]:
+                lingxi.update(wb_lingxi.health(lx_cfg))
+            info["lingxi"] = lingxi
+        except Exception as exc:
+            info["lingxi"] = {"configured": False, "ok": False,
+                              "error": str(exc)[:200]}
         # 媒体能力：`/health` 是运维第一眼看的地方，早给比晚给好。媒体路由始终
         # 可用；`realm` 只是当前自动选择的结果，调用方仍可按 Key 绑定走另一个出口。
         media_cfg = wb_settings.media_config(ACCOUNTS_DIR)
@@ -22931,6 +24868,9 @@ class Handler(BaseHTTPRequestHandler):
                 "expires_at": rep.expires_at if rep else None,
             })
             info.update(key_readiness(getattr(self, "key_entry", None)))
+            view = _core_pool_view()
+            if view:
+                info["core_pool"] = view
         return self._json(200, info)
     # Accept the conventional /v1 prefix and the bare path, because clients
     # differ in whether they append "/v1" themselves.
@@ -22967,12 +24907,36 @@ class Handler(BaseHTTPRequestHandler):
         }
         return self._json(200, payload)
 
+    def _get_lingxi_models(self):
+        """灵犀出口的模型目录：实时拉 /sessions/plans，失败回退缓存/内置清单。"""
+        cfg = wb_lingxi.load_config(ACCOUNTS_DIR)
+        if not wb_lingxi.configured_config(cfg):
+            return self._error(
+                503, "灵犀出口未启用：请到设置页打开「启用灵犀出口」。",
+                "invalid_request_error")
+        try:
+            data = wb_lingxi.model_entries(cfg)
+        except wb_lingxi.LingxiError as exc:
+            return self._error(502, str(exc), "invalid_request_error")
+        if wb_settings.filter_models_by_key(ACCOUNTS_DIR) and self.key_entry:
+            data = [m for m in data
+                    if wb_settings.key_allows_model(self.key_entry, m.get("id"))]
+        payload = {
+            "object": "list",
+            "data": data,
+            "realm": "lingxi",
+            "catalog": wb_lingxi.models_meta(cfg),
+        }
+        return self._json(200, payload)
+
     def _get_v1_models(self):
         if not self._authorized():
             return
         req_realm = self._request_realm() or CURRENT_REALM
         if req_realm == "codearts":
             return self._get_codearts_models()
+        if req_realm == "lingxi":
+            return self._get_lingxi_models()
         try:
             entries = fetch_models(realm=req_realm)
         except Exception as exc:
@@ -23080,10 +25044,15 @@ class Handler(BaseHTTPRequestHandler):
         # 就是空字符串，省得前端还要区分「没这个参数」和「参数为空」。
         def _pick(name):
             return ((query.get(name) or [""])[0] or "").strip() or None
+        args = (limit, req_realm, page, _pick("account"), _pick("model"),
+                _pick("key"), _pick("outcome"), _pick("req_id"))
+        if query.get("watch") == ["1"]:
+            return self._json_panel(200, _versioned_recent_reply(
+                args, (query.get("rev") or [None])[0]))
         return self._json_panel(200, recent_usage(
             limit, realm=req_realm, page=page,
-            account=_pick("account"), model=_pick("model"),
-            key=_pick("key"), outcome=_pick("outcome")))
+            account=args[3], model=args[4], key=args[5], outcome=args[6],
+            req_id=args[7]))
 
     def _get_activity_history(self, query):
         """账号每日活动的结构化历史（issue #34）。只读，供面板的签到记录用。
@@ -23103,7 +25072,8 @@ class Handler(BaseHTTPRequestHandler):
                                         uid=first("uid"),
                                         task=first("task"),
                                         result=first("result"),
-                                        limit=first("limit") or None)
+                                        limit=first("limit") or None,
+                                        realm=first("realm") or None)
         except ValueError as exc:
             return self._error(400, str(exc), "invalid_request_error")
         return self._json_panel(200, payload)
@@ -23185,6 +25155,33 @@ class Handler(BaseHTTPRequestHandler):
             "media_ready": media_ready,
         })
 
+    def _get_lingxi_accounts_export(self, query):
+        if not self._panel_ok():
+            return self._error(401, "panel password required",
+                               "invalid_request_error")
+        cfg = wb_lingxi.load_config(ACCOUNTS_DIR)
+        include_secrets = (query.get("secrets") or ["1"])[0] not in ("0", "false", "no")
+        uids = []
+        for raw in query.get("uid") or []:
+            uids.extend(part.strip() for part in str(raw).split(",") if part.strip())
+        try:
+            doc = wb_lingxi.export_accounts(
+                cfg, uids=uids or None, include_secrets=include_secrets)
+        except wb_lingxi.LingxiError as exc:
+            return self._lingxi_admin_error(exc)
+        doc = _redact_account_names(doc)
+        if (query.get("download") or ["0"])[0] in ("1", "true", "yes"):
+            stamp = wb_time.strftime("%Y%m%d-%H%M%S")
+            label = (uids[0][:8] + "-") if len(uids) == 1 else ""
+            name = "lingxi-accounts-%s%s.json" % (label, stamp)
+            return self._download(name, doc)
+        old_extra = self._json_extra_headers
+        self._json_extra_headers = [("Cache-Control", "no-store")]
+        try:
+            return self._json(200, doc)
+        finally:
+            self._json_extra_headers = old_extra
+
     def _get_accounts_export(self, query):
         if not self._authorized():
             return
@@ -23246,6 +25243,27 @@ class Handler(BaseHTTPRequestHandler):
                                             since=req_since, until=req_until),
             lambda: usage_analytics_etag(realm=req_realm, range=req_range,
                                          since=req_since, until=req_until))
+
+    def _get_usage_board(self, query):
+        if not self._authorized():
+            return
+        if USAGE_BOARD is None:
+            return self._error(503, "Usage dashboard is starting", "server_error")
+        period, since, until = range_query(query)
+        period = period if period in ("today", "d3", "week", "month", "d30", "all", "custom") else "today"
+        if period != "custom":
+            since = until = None
+        else:
+            since, until = range_window(period, since, until)
+            if any(value is not None and (not math.isfinite(value) or value > 253402300799)
+                   for value in (since, until)):
+                return self._error(400, "Invalid usage range", "invalid_request_error")
+        closed = period == "custom" and until is not None and until <= time.time()
+        return self._json_panel(200, USAGE_BOARD.request(
+            (period, since, until), (query.get("rev") or [None])[0],
+            (query.get("matrix_rev") or [None])[0],
+            preview_revision=(query.get("preview_rev") or [None])[0],
+            closed=closed, force=query.get("refresh") == ["1"]))
 
     def _get_usage_by_account(self):
         if not self._authorized():
@@ -23509,6 +25527,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(text_content)))
         if cors_origin_allowed(self.path):
             self.send_header("Access-Control-Allow-Origin", "*")
+        if getattr(self, "_emit_req_id", False) and getattr(self, "_req_id", ""):
+            self.send_header("X-Request-Id", self._req_id)
         self.end_headers()
         self.wfile.write(text_content)
         return
@@ -23910,7 +25930,7 @@ class Handler(BaseHTTPRequestHandler):
             # 设备正是这条红线要防的事。
             account.note_restricted(detail=exc.detail or exc.message)
             _persist_restriction(account)
-            note_account_restriction(account.realm, account.uid)
+            note_account_restriction(account.realm, account.uid, pool_kind="media")
             return
         if exc.code in MEDIA_BILLABLE:
             # model=… 让冷却只作用于这个媒体模型：note_error 命中这个分支后直接
@@ -24335,6 +26355,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         if cors_origin_allowed(self.path):
             self.send_header("Access-Control-Allow-Origin", "*")
+        if getattr(self, "_emit_req_id", False) and getattr(self, "_req_id", ""):
+            self.send_header("X-Request-Id", self._req_id)
         self.end_headers()
         self.wfile.write(payload)
 
@@ -24488,11 +26510,15 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     realm = str(stored.get("realm") or "").strip().lower()
                 if realm not in wb_settings.REALMS:
-                    return self._error(400, "realm must be intl, cn, codearts or empty",
+                    return self._error(400, "realm must be intl, cn, codearts, lingxi or empty",
                                        "invalid_request_error")
                 if realm == "codearts" and not _realm_selectable("codearts"):
                     return self._error(
                         400, "codearts realm is not configured; enable it in settings first",
+                        "invalid_request_error")
+                if realm == "lingxi" and not _realm_selectable("lingxi"):
+                    return self._error(
+                        400, "lingxi realm is not configured; enable it in settings first",
                         "invalid_request_error")
                 # An older cached panel does not know this field at all, so a
                 # row that omits it keeps whatever is stored instead of
@@ -24921,6 +26947,12 @@ class Handler(BaseHTTPRequestHandler):
                     "invalid_request_error")
             reply["daily_chat_models"] = \
                 wb_settings.set_daily_chat_models(ACCOUNTS_DIR, raw)
+        if "cn_rewards_random_enabled" in payload:
+            try:
+                reply["cn_rewards_random_enabled"] = wb_settings.set_cn_rewards_random_enabled(
+                    ACCOUNTS_DIR, payload["cn_rewards_random_enabled"])
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
         if "daily_chat_prefer_flash" in payload:
             raw = payload.get("daily_chat_prefer_flash")
             if not isinstance(raw, bool):
@@ -25035,6 +27067,19 @@ class Handler(BaseHTTPRequestHandler):
                     "invalid_request_error")
             wb_settings.set_affinity_stable_key_enabled(ACCOUNTS_DIR, raw)
             reply["affinity_stable_key_enabled"] = raw
+        try:
+            core_validated = wb_settings.validate_core_settings(payload)
+        except ValueError as exc:
+            return self._error(400, str(exc), "invalid_request_error")
+        if core_validated:
+            core_setters = {
+                wb_settings.CORE_POOL_SIZE_KEY: wb_settings.set_core_pool_size,
+                wb_settings.CORE_MAX_SESSIONS_KEY: wb_settings.set_core_max_sessions,
+                wb_settings.CORE_SESSION_TTL_MINUTES_KEY: wb_settings.set_core_session_ttl_minutes,
+            }
+            for key, raw in core_validated.items():
+                reply[key] = core_setters[key](ACCOUNTS_DIR, raw)
+            apply_core_pool(refresh=True)
         if "log_db_enabled" in payload or "log_db_max_rows" in payload \
                 or "log_db_max_days" in payload or "log_db_max_bytes" in payload:
             # 日志落库（默认关闭）：开关与三条保留上限一次提交里可以任选子集，
@@ -25249,10 +27294,29 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(400, str(exc), "invalid_request_error")
             wb_codearts.invalidate_models()
             wb_codearts.invalidate_overview()
+            wb_codearts.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+            _sync_redis_ttl()
             reply["codearts"] = wb_codearts.masked_config(ACCOUNTS_DIR)
             if reconcile_codearts_realm():
                 reply["warning"] = ("CodeArts 出口已停用，默认出口已切回国际版；"
                                     "绑定 CodeArts 的 Key 需要改绑后才能继续使用。")
+        if "lingxi" in payload:
+            raw = payload.get("lingxi")
+            if not isinstance(raw, dict):
+                return self._error(400, "lingxi must be an object",
+                                   "invalid_request_error")
+            try:
+                wb_lingxi.save_config(ACCOUNTS_DIR, raw)
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+            wb_lingxi.invalidate_models()
+            wb_lingxi.invalidate_overview()
+            wb_lingxi.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+            _sync_redis_ttl()
+            reply["lingxi"] = wb_lingxi.masked_config(ACCOUNTS_DIR)
+            if reconcile_lingxi_realm():
+                reply["warning"] = ("灵犀出口已停用，默认出口已切回国际版；"
+                                    "绑定灵犀的 Key 需要改绑后才能继续使用。")
         new_key = payload.get("api_key")
         if new_key is not None:
             new_key = str(new_key).strip()
@@ -25306,6 +27370,13 @@ class Handler(BaseHTTPRequestHandler):
                         "removed slots" % dropped_ca)
             except Exception as exc:
                 log("proxy slots: CodeArts rebind failed: %s" % exc)
+            try:
+                dropped_lx = wb_lingxi.drop_missing_bindings(ACCOUNTS_DIR, saved)
+                if dropped_lx:
+                    log("proxy slots: unbound %d Lingxi account(s) from "
+                        "removed slots" % dropped_lx)
+            except Exception as exc:
+                log("proxy slots: Lingxi rebind failed: %s" % exc)
             log("proxy slots saved: %d slot(s)" % len(saved))
             return self._json(200, {"slots": proxy_slots_view()})
         if path == "/proxy/slots/test":
@@ -25625,6 +27696,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         if cors_origin_allowed(self.path):
             self.send_header("Access-Control-Allow-Origin", "*")
+        if getattr(self, "_emit_req_id", False) and getattr(self, "_req_id", ""):
+            self.send_header("X-Request-Id", self._req_id)
         self.end_headers()
         self.wfile.write(body)
         return
@@ -25940,6 +28013,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(502, str(exc), "invalid_request_error")
         return self._json(200, {
             "provider": "codearts",
+            "refreshing": bool(data.get("refreshing")),
             "accounts": data.get("accounts") or [],
             "stats": data.get("stats") or {},
             "models": data.get("models") or [],
@@ -25963,10 +28037,29 @@ class Handler(BaseHTTPRequestHandler):
         if not self._panel_ok():
             return self._error(401, "panel password required",
                                "invalid_request_error")
+        cfg = wb_codearts.load_config(ACCOUNTS_DIR)
+        if path == "/codearts/accounts/import":
+            if isinstance(payload, list):
+                entries, dry_run, overwrite = payload, False, False
+            elif isinstance(payload, dict):
+                entries = (payload.get("items")
+                           if payload.get("items") is not None
+                           else payload.get("data"))
+                if entries is None:
+                    entries = payload
+                dry_run = bool(payload.get("dryRun"))
+                overwrite = bool(payload.get("overwrite"))
+            else:
+                return self._error(400, "expected a JSON object or array",
+                                   "invalid_request_error")
+            try:
+                return self._json(200, wb_codearts.import_accounts(
+                    cfg, entries, dry_run=dry_run, overwrite=overwrite))
+            except wb_codearts.CodeArtsError as exc:
+                return self._codearts_admin_error(exc)
         if not isinstance(payload, dict):
             return self._error(400, "expected a JSON object",
                                "invalid_request_error")
-        cfg = wb_codearts.load_config(ACCOUNTS_DIR)
         if not wb_codearts.configured_config(cfg):
             return self._error(
                 503, "CodeArts 出口未启用：请到设置页填写 Base URL 和 API Key。",
@@ -26037,10 +28130,148 @@ class Handler(BaseHTTPRequestHandler):
         except wb_codearts.CodeArtsError as exc:
             return self._codearts_admin_error(exc)
 
+    def _get_lingxi_overview(self):
+        cfg = wb_lingxi.load_config(ACCOUNTS_DIR)
+        if not wb_lingxi.configured_config(cfg):
+            return self._error(
+                503, "灵犀出口未启用：请到设置页打开「启用灵犀出口」。",
+                "invalid_request_error")
+        try:
+            data = wb_lingxi.overview(cfg)
+        except wb_lingxi.LingxiError as exc:
+            return self._error(502, str(exc), "invalid_request_error")
+        out = dict(data)
+        health = wb_lingxi.health(cfg)
+        out["online"] = health["ok"]
+        out["health"] = health
+        out["base_url"] = wb_lingxi.BASE_HOST
+        return self._json(200, out)
+
+    def _get_lingxi_accounts(self):
+        cfg = wb_lingxi.load_config(ACCOUNTS_DIR)
+        if not wb_lingxi.configured_config(cfg):
+            return self._error(
+                503, "灵犀出口未启用：请到设置页打开「启用灵犀出口」。",
+                "invalid_request_error")
+        try:
+            data = wb_lingxi.overview(cfg)
+        except wb_lingxi.LingxiError as exc:
+            return self._error(502, str(exc), "invalid_request_error")
+        return self._json(200, {
+            "provider": "lingxi",
+            "refreshing": bool(data.get("refreshing")),
+            "accounts": data.get("accounts") or [],
+            "stats": data.get("stats") or {},
+            "models": data.get("models") or [],
+            "base_url": wb_lingxi.BASE_HOST,
+        })
+
+    def _lingxi_admin_error(self, exc):
+        if isinstance(exc, wb_lingxi.LingxiNotFound):
+            return self._error(404, str(exc), "invalid_request_error")
+        if isinstance(exc, wb_lingxi.LingxiBadRequest):
+            return self._error(400, str(exc), "invalid_request_error")
+        return self._error(502, str(exc), "invalid_request_error")
+
+    def _handle_lingxi(self, path, payload):
+        """`/lingxi/*` 管理代理：只接受面板会话。"""
+        if not self._panel_ok():
+            return self._error(401, "panel password required",
+                               "invalid_request_error")
+        cfg = wb_lingxi.load_config(ACCOUNTS_DIR)
+        if path == "/lingxi/accounts/import":
+            if isinstance(payload, (list, str)):
+                entries, dry_run, overwrite = payload, False, False
+            elif isinstance(payload, dict):
+                entries = (payload.get("items")
+                           if payload.get("items") is not None
+                           else payload.get("data"))
+                if entries is None:
+                    entries = payload
+                dry_run = bool(payload.get("dryRun"))
+                overwrite = bool(payload.get("overwrite"))
+            else:
+                return self._error(400, "expected a JSON object, array or cookie text",
+                                   "invalid_request_error")
+            try:
+                return self._json(200, wb_lingxi.import_accounts(
+                    cfg, entries, dry_run=dry_run, overwrite=overwrite,
+                    refresh=(not dry_run)))
+            except wb_lingxi.LingxiError as exc:
+                return self._lingxi_admin_error(exc)
+        if not isinstance(payload, dict):
+            return self._error(400, "expected a JSON object",
+                               "invalid_request_error")
+        if not wb_lingxi.configured_config(cfg):
+            return self._error(
+                503, "灵犀出口未启用：请到设置页打开「启用灵犀出口」。",
+                "invalid_request_error")
+        uid = str(payload.get("uid") or "").strip()
+        try:
+            if path == "/lingxi/test":
+                health = wb_lingxi.health(cfg, force=True)
+                if not health.get("ok"):
+                    return self._json(502, {"ok": False, "health": health})
+                data = wb_lingxi.overview(cfg, force=True)
+                return self._json(200, {
+                    "ok": True, "health": health,
+                    "stats": data.get("stats") or {},
+                    "models": len(data.get("models") or []),
+                })
+            if path == "/lingxi/keepalive":
+                result = wb_lingxi.keepalive(cfg)
+                wb_lingxi.invalidate_overview()
+                return self._json(200, result)
+            if path == "/lingxi/models/refresh":
+                return self._json(200, wb_lingxi.refresh_models(cfg))
+            if path == "/lingxi/credits/refresh":
+                return self._json(200, wb_lingxi.refresh_credits(cfg))
+            if path == "/lingxi/accounts/checkin":
+                result = wb_lingxi.checkin(cfg, uid, trigger="manual")
+                wb_lingxi.invalidate_overview()
+                return self._json(200, result)
+            if path == "/lingxi/accounts/batch":
+                result = wb_lingxi.batch_action(
+                    cfg, payload.get("action"), payload.get("uids"))
+                wb_lingxi.invalidate_overview()
+                return self._json(200, result)
+            if not uid:
+                return self._error(400, "uid required", "invalid_request_error")
+            if path == "/lingxi/accounts/proxy":
+                result = wb_lingxi.set_proxy_slot(
+                    cfg, uid, payload.get("slot_id"))
+            elif path == "/lingxi/accounts/note":
+                result = wb_lingxi.set_note(cfg, uid, payload.get("note"))
+            elif path == "/lingxi/accounts/tasks":
+                result = wb_lingxi.set_tasks_enabled(
+                    cfg, uid, payload.get("enabled", True))
+            elif path == "/lingxi/accounts/test":
+                result = wb_lingxi.test_account(cfg, uid)
+            elif path == "/lingxi/accounts/enable":
+                result = wb_lingxi.enable(cfg, uid)
+            elif path == "/lingxi/accounts/disable":
+                result = wb_lingxi.disable(cfg, uid, payload.get("reason") or "")
+            elif path == "/lingxi/accounts/delete":
+                result = wb_lingxi.remove(cfg, uid)
+            elif path == "/lingxi/accounts/clear-cooldown":
+                result = wb_lingxi.clear_cooldown(cfg, uid)
+            elif path == "/lingxi/accounts/credits/detail":
+                result = wb_lingxi.credits_detail(
+                    cfg, uid, refresh=bool(payload.get("refresh", True)))
+            else:
+                return self._error(404, "unknown lingxi endpoint",
+                                   "invalid_request_error")
+            wb_lingxi.invalidate_overview()
+            return self._json(200, result)
+        except wb_lingxi.LingxiError as exc:
+            return self._lingxi_admin_error(exc)
+
     def _handle_accounts(self, path, payload):
         """Account-management endpoints (dashboard uses these)."""
         if path.startswith("/codearts"):
             return self._handle_codearts(path, payload)
+        if path.startswith("/lingxi"):
+            return self._handle_lingxi(path, payload)
         if path == "/realm":
             # 默认出口切换不依赖账号池：池子不可用时仍然要能把出口改回来。
             return self._route_realm(payload)
@@ -26584,12 +28815,16 @@ class Handler(BaseHTTPRequestHandler):
                                     "panel session, not an API key",
                                "invalid_request_error")
         new_realm = payload.get("realm")
-        if new_realm not in ("intl", "cn", "codearts"):
-            return self._error(400, "realm must be intl, cn or codearts",
+        if new_realm not in ("intl", "cn", "codearts", "lingxi"):
+            return self._error(400, "realm must be intl, cn, codearts or lingxi",
                                "invalid_request_error")
         if new_realm == "codearts" and not _realm_selectable("codearts"):
             return self._error(
                 400, "codearts realm is not configured; enable it in settings first",
+                "invalid_request_error")
+        if new_realm == "lingxi" and not _realm_selectable("lingxi"):
+            return self._error(
+                400, "lingxi realm is not configured; enable it in settings first",
                 "invalid_request_error")
         save_persisted_realm(new_realm)
         return self._json(200, {"ok": True, "current": CURRENT_REALM, "persisted": True})
@@ -26679,12 +28914,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, "proxySlot must be a string", "invalid_request_error")
         taken = set()
         if slot_id == wb_accounts.LOGIN_SLOT_AUTO:
-            # "auto" must not hand out a slot a CodeArts account already uses.
+            # "auto" must not hand out a slot a CodeArts/Lingxi account already uses.
             try:
                 taken = {a.proxy_slot for a in wb_codearts.pool_for(ACCOUNTS_DIR).accounts
                          if a.proxy_slot}
             except Exception as exc:
                 log("login auto proxy slot: CodeArts bindings unavailable (%s)" % exc)
+            try:
+                taken.update(a.proxy_slot for a in wb_lingxi.pool_for(ACCOUNTS_DIR).accounts
+                             if a.proxy_slot)
+            except Exception as exc:
+                log("login auto proxy slot: Lingxi bindings unavailable (%s)" % exc)
         try:
             started = POOL.start_login(realm=target_realm, platform=platform,
                                        proxy_slot=slot_id, taken_slots=taken)
@@ -27275,6 +29515,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._handle_codearts_responses(
                     chat_req, session_key, model, want_stream, compaction,
                     custom_names, request_meta, ns_map, fp, t_start)
+            if req_realm == "lingxi":
+                return self._handle_lingxi_responses(
+                    chat_req, session_key, model, want_stream, compaction,
+                    custom_names, request_meta, ns_map, fp, t_start)
             upstream, account, effort = open_upstream_with_fallback(
                 chat_req, session_key=session_key, target_realm=req_realm,
                 allow_realm_fallback=not explicit_realm,
@@ -27398,6 +29642,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         if cors_origin_allowed(self.path):
             self.send_header("Access-Control-Allow-Origin", "*")
+        if getattr(self, "_emit_req_id", False) and getattr(self, "_req_id", ""):
+            self.send_header("X-Request-Id", self._req_id)
         self.end_headers()
         resp_id = _new_id("resp_")
         seq = 0
@@ -27441,6 +29687,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         if cors_origin_allowed(self.path):
             self.send_header("Access-Control-Allow-Origin", "*")
+        if getattr(self, "_emit_req_id", False) and getattr(self, "_req_id", ""):
+            self.send_header("X-Request-Id", self._req_id)
         self.end_headers()
         holder = {"usage": None, "custom_names": custom_names,
                   "request_meta": request_meta,
@@ -27452,77 +29700,115 @@ class Handler(BaseHTTPRequestHandler):
         first_ms = None
         heartbeat = SSEHeartbeat(
             lambda data: (self.wfile.write(data), self.wfile.flush()))
+        total_usage = None
+        pre_credit = 0.0
+        round_accumulated = False
         try:
             with heartbeat:
                 # 一轮跑完如果模型要的是 web_search / web_fetch，就由反代
                 # 执行、把结果喂回去再跑一轮。客户端从头到尾只看到一则连续的回应。
                 rounds = 0
-                total_usage = None
                 while True:
+                    holder["usage"] = None
+                    holder.pop("failed", None)
+                    holder.pop("error", None)
                     holder.pop("internal_calls", None)
                     holder.pop("reasoning_content", None)
                     holder.pop("suppress_completion", None)
                     holder["suppress_lifecycle"] = rounds > 0
+                    round_accumulated = False
                     for frame in stream_responses_events(upstream, model, holder):
                         if first_ms is None:
                             first_ms = int((time.time() - t_start) * 1000)
                         heartbeat.write(clean_responses_frame(frame))
                     # 每一轮的 token 都是真的花掉的，记帐要加总
                     total_usage = sum_usage(total_usage, holder.get("usage"))
+                    round_accumulated = True
+                    if holder.get("failed"):
+                        break
                     internal = holder.get("internal_calls") or []
                     if not internal:
                         break
                     rounds += 1
                     # 用完就收回工具，让模型自己收尾；这里不合成任何事件。
                     give_up = rounds > wb_webtools.MAX_WEB_ROUNDS
+                    pre_credit += _settle_intermediate_credit(
+                        upstream, holder.get("usage"))
                     try:
                         upstream.close()
                     except Exception:
                         pass
+                    followup_kwargs = dict(
+                        key_open_kwargs(getattr(self, "key_entry", None)))
+                    if realm == "codearts":
+                        followup_kwargs["open_codearts"] = self._open_codearts_chat
+                    elif realm == "lingxi":
+                        followup_kwargs["open_lingxi"] = self._open_lingxi_chat
                     upstream, account, _ = follow_up_with_tool_results(
-                        internal, holder, model, session_key, t_start, drop_tools=give_up,
+                        internal, holder, model,
+                        holder.get("session_key") or session_key,
+                        t_start, drop_tools=give_up,
                         reasoning_content=holder.get("reasoning_content"),
-                        **key_open_kwargs(getattr(self, "key_entry", None)))
+                        **followup_kwargs)
                 if total_usage:
                     holder["usage"] = total_usage
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             wall = int((time.time() - t_start) * 1000)
-            record_upstream_usage(upstream, model, holder.get("usage"), stream=True, elapsed_ms=wall,
+            used_so_far = sum_usage(
+                total_usage, None if round_accumulated else holder.get("usage"))
+            record_upstream_usage(upstream, model, used_so_far, stream=True, elapsed_ms=wall,
                          ttft_ms=first_ms,
                          gen_ms=(wall - first_ms) if first_ms is not None else None,
                          fp=fp, account=account.uid, realm=realm,
-                         outcome="client_aborted", key=self._key_id(), effort=effort)
+                         outcome="client_aborted", key=self._key_id(), effort=effort,
+                         pre_credit=pre_credit)
             return
         except Exception as exc:
             wall = int((time.time() - t_start) * 1000)
+            public_exc = _sanitize_public_upstream_error(exc)
+            used_so_far = _merge_settled_credit(
+                sum_usage(total_usage, None if round_accumulated else holder.get("usage")),
+                pre_credit)
             record_error(model, 502, "stream aborted: %s" % exc,
                          elapsed_ms=wall, account=account.uid,
-                         usage=holder.get("usage"), stream=True,
+                         usage=used_so_far, stream=True,
                          ttft_ms=first_ms,
                          gen_ms=(wall - first_ms) if first_ms is not None else None,
                          fp=fp, outcome="upstream_aborted", realm=realm,
                          key=self._key_id())
             try:
                 self.wfile.write(responses_stream_error_frame(
-                    "upstream stream aborted: %s" % exc))
+                    "upstream stream aborted: %s" % public_exc))
                 self.wfile.flush()
             except Exception:
                 pass
             return
         finally:
             # 代跑多轮时 upstream 会被换掉，外层的 with 只认得最开始那一条，
-            # 最后一条要在这里收掉。
+            # 最后一条要在这里收掉并兜底释放可能残留的积分占用计数。
+            _release_upstream_credit_inflight(upstream)
             try:
                 upstream.close()
             except Exception:
                 pass
         wall = int((time.time() - t_start) * 1000)
-        record_upstream_usage(upstream, model, holder.get("usage"), stream=True, elapsed_ms=wall,
-                     ttft_ms=first_ms,
-                     gen_ms=(wall - first_ms) if first_ms is not None else None,
-                     fp=fp, account=account.uid, realm=realm,
-                     key=self._key_id(), effort=effort,
-                     outcome=("failed" if holder.get("empty_reasoning") else "completed"))
+        if holder.get("failed"):
+            record_error(getattr(upstream, "_wb_billed_model", model), 502,
+                         holder.get("error") or "upstream stream finished with error",
+                         elapsed_ms=wall, account=account.uid,
+                         usage=_merge_settled_credit(holder.get("usage"), pre_credit),
+                         stream=True, ttft_ms=first_ms,
+                         gen_ms=(wall - first_ms) if first_ms is not None else None,
+                         fp=fp, outcome="failed", realm=realm,
+                         key=self._key_id())
+        else:
+            record_upstream_usage(upstream, model, holder.get("usage"), stream=True, elapsed_ms=wall,
+                         ttft_ms=first_ms,
+                         gen_ms=(wall - first_ms) if first_ms is not None else None,
+                         fp=fp, account=account.uid, realm=realm,
+                         key=self._key_id(), effort=effort,
+                         outcome=("failed" if holder.get("empty_reasoning") else "completed"),
+                         pre_credit=pre_credit)
         return
 
     def _responses_nonstream_response(self, upstream, model, custom_names, request_meta, fp, account, t_start, namespace_map=None, base_body=None, session_key=None, realm=None, effort=None, allow_web_tools=True):
@@ -27533,55 +29819,83 @@ class Handler(BaseHTTPRequestHandler):
         sources = []
         rounds = 0
         # 开关关闭时不拦同名呼叫：那是客户端自己的工具。
-        # CodeArts 出口没有 wb-hub 的 web_search/web_fetch 代跑，调用方传 False。
         web_tools = web_tools_active(base_body) if allow_web_tools else False
         holder = {"base_messages": (base_body or {}).get("messages"),
-                  "base_body": base_body, "realm": realm,
-                  "web_sources": sources}
-        while True:
-            try:
-                chat_obj = aggregate_stream(upstream, model, None)
-            except Exception as exc:
-                record_error(model, 502, str(exc),
-                             elapsed_ms=int((time.time() - t_start) * 1000),
-                             account=account.uid, realm=realm, key=self._key_id())
-                return self._error(502, f"upstream stream error: {exc}")
-            calls = internal_calls_from_chat(chat_obj, web_tools=web_tools)
-            if not calls:
-                break
-            rounds += 1
-            give_up = rounds > wb_webtools.MAX_WEB_ROUNDS
+                  "base_body": base_body, "session_key": session_key,
+                  "realm": realm, "web_sources": sources}
+        total_usage = None
+        pre_credit = 0.0
+        try:
+            while True:
+                try:
+                    chat_obj = aggregate_stream(upstream, model, None)
+                except Exception as exc:
+                    public_exc = _sanitize_public_upstream_error(exc)
+                    record_error(model, 502, str(exc),
+                                 elapsed_ms=int((time.time() - t_start) * 1000),
+                                 account=account.uid,
+                                 usage=_merge_settled_credit(total_usage, pre_credit),
+                                 realm=realm, key=self._key_id())
+                    return self._error(502, f"upstream stream error: {public_exc}")
+                total_usage = sum_usage(total_usage, chat_obj.get("usage"))
+                calls = internal_calls_from_chat(chat_obj, web_tools=web_tools)
+                if not calls:
+                    break
+                rounds += 1
+                give_up = rounds > wb_webtools.MAX_WEB_ROUNDS
+                pre_credit += _settle_intermediate_credit(
+                    upstream, chat_obj.get("usage"))
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
+                round_message = ((chat_obj.get("choices") or [{}])[0].get("message") or {})
+                try:
+                    followup_kwargs = dict(
+                        key_open_kwargs(getattr(self, "key_entry", None)))
+                    if realm == "codearts":
+                        followup_kwargs["open_codearts"] = self._open_codearts_chat
+                    elif realm == "lingxi":
+                        followup_kwargs["open_lingxi"] = self._open_lingxi_chat
+                    upstream, account, _ = follow_up_with_tool_results(
+                        calls, holder, model,
+                        holder.get("session_key") or session_key,
+                        t_start, drop_tools=give_up,
+                        reasoning_content=round_message.get("reasoning_content"),
+                        **followup_kwargs)
+                except Exception as exc:
+                    if realm == "codearts" and isinstance(exc, wb_codearts.CodeArtsError):
+                        return self._codearts_error(model, exc, t_start, realm)
+                    if realm == "lingxi" and isinstance(exc, wb_lingxi.LingxiError):
+                        return self._lingxi_error(model, exc, t_start, realm)
+                    record_error(model, 502, "web tool follow-up failed: %s" % exc,
+                                 elapsed_ms=int((time.time() - t_start) * 1000),
+                                 account=account.uid,
+                                 usage=_merge_settled_credit(total_usage, pre_credit),
+                                 realm=realm, key=self._key_id())
+                    return self._error(502, "web tool follow-up failed: %s" % exc)
+                sources = holder.get("web_sources") or sources
+            wall = int((time.time() - t_start) * 1000)
+            result = chat_to_response(chat_obj, model, custom_names, request_meta, namespace_map,
+                                      sources=sources)
+            if reasoning_only_response(result):
+                record_error(model, 502, "upstream returned reasoning without output text",
+                             elapsed_ms=wall, account=account.uid,
+                             usage=_merge_settled_credit(total_usage, pre_credit),
+                             stream=False, fp=fp, outcome="empty_reasoning",
+                             realm=realm, key=self._key_id())
+                return self._error(
+                    502, "upstream returned reasoning without output text; retry")
+            record_upstream_usage(upstream, model, total_usage, stream=False, elapsed_ms=wall, fp=fp,
+                         account=account.uid, realm=realm, key=self._key_id(),
+                         effort=effort, pre_credit=pre_credit)
+            return self._json(200, result)
+        finally:
+            _release_upstream_credit_inflight(upstream)
             try:
                 upstream.close()
             except Exception:
                 pass
-            round_message = ((chat_obj.get("choices") or [{}])[0].get("message") or {})
-            try:
-                upstream, account, _ = follow_up_with_tool_results(
-                    calls, holder, model, session_key, t_start, drop_tools=give_up,
-                    reasoning_content=round_message.get("reasoning_content"),
-                    **key_open_kwargs(getattr(self, "key_entry", None)))
-            except Exception as exc:
-                record_error(model, 502, "web tool follow-up failed: %s" % exc,
-                             elapsed_ms=int((time.time() - t_start) * 1000),
-                             account=account.uid, realm=realm, key=self._key_id())
-                return self._error(502, "web tool follow-up failed: %s" % exc)
-            sources = holder.get("web_sources") or sources
-        wall = int((time.time() - t_start) * 1000)
-        result = chat_to_response(chat_obj, model, custom_names, request_meta, namespace_map,
-                                  sources=sources)
-        if reasoning_only_response(result):
-            record_error(model, 502, "upstream returned reasoning without output text",
-                         elapsed_ms=wall, account=account.uid,
-                         usage=chat_obj.get("usage"), stream=False,
-                         fp=fp, outcome="empty_reasoning", realm=realm,
-                         key=self._key_id())
-            return self._error(
-                502, "upstream returned reasoning without output text; retry")
-        record_upstream_usage(upstream, model, chat_obj.get("usage"), stream=False, elapsed_ms=wall, fp=fp,
-                     account=account.uid, realm=realm, key=self._key_id(),
-                     effort=effort)
-        return self._json(200, result)
 
     def _handle_messages_count_tokens(self, payload):
         """Best-effort Anthropic count_tokens endpoint.
@@ -27611,8 +29925,9 @@ class Handler(BaseHTTPRequestHandler):
             # 否则每次都是「新会话」，被 affinity_route 轮询换号，而上游 prompt
             # cache 是按账号存的 —— 换一个号就整段重付一次。
             session_key = msgstat_affinity_key(self._key_id(), chat_req)
-            if not session_key:
-                # 真会话（流式 / 已续轮）仍走前缀亲和，顺手把第 2 轮绑定过继。
+            if not session_key and (self._request_realm() or CURRENT_REALM) not in ("codearts", "lingxi"):
+                # 真会话（流式 / 已续轮）仍走前缀亲和，顺手把第 2 轮绑定过继；
+                # CodeArts/灵犀分支留待规范化消息体生成后用各自 Pool 承接。
                 prebind_prefix_second_turn(chat_req)
         t_start = time.time()
         fp = prompt_fingerprint(chat_req.get("messages"))
@@ -27638,6 +29953,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._anthropic_error(400, key_blocked, "invalid_request_error")
             if req_realm == "codearts":
                 return self._handle_codearts_messages(
+                    chat_req, session_key, model, want_stream, fp, t_start)
+            if req_realm == "lingxi":
+                return self._handle_lingxi_messages(
                     chat_req, session_key, model, want_stream, fp, t_start)
             upstream, account, effort = open_upstream_with_fallback(
                 chat_req, session_key=session_key, target_realm=req_realm,
@@ -27727,10 +30045,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, result)
         except Exception as exc:
             wall = int((time.time() - t_start) * 1000)
+            public_exc = _sanitize_public_upstream_error(exc)
             record_error(model, 502, "messages upstream error: %s" % exc,
                          elapsed_ms=wall, account=account.uid, realm=realm,
                          key=self._key_id())
-            return self._anthropic_error(502, "upstream stream error: %s" % exc)
+            return self._anthropic_error(502, "upstream stream error: %s" % public_exc)
         finally:
             try:
                 upstream.close()
@@ -27746,6 +30065,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         if cors_origin_allowed(self.path):
             self.send_header("Access-Control-Allow-Origin", "*")
+        if getattr(self, "_emit_req_id", False) and getattr(self, "_req_id", ""):
+            self.send_header("X-Request-Id", self._req_id)
         self.end_headers()
         holder = {"usage": None}
         first_ms = None
@@ -27767,6 +30088,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         except Exception as exc:
             wall = int((time.time() - t_start) * 1000)
+            public_exc = _sanitize_public_upstream_error(exc)
             record_error(model, 502, "messages stream aborted: %s" % exc,
                          elapsed_ms=wall, account=account.uid,
                          usage=holder.get("usage"), stream=True,
@@ -27774,7 +30096,7 @@ class Handler(BaseHTTPRequestHandler):
                          realm=realm, key=self._key_id())
             try:
                 heartbeat.write(anthropic_sse_frame("error", {
-                    "error": {"type": "api_error", "message": str(exc)}}))
+                    "error": {"type": "api_error", "message": str(public_exc)}}))
             except Exception:
                 pass
             return
@@ -27784,17 +30106,34 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         wall = int((time.time() - t_start) * 1000)
-        record_upstream_usage(upstream, model, holder.get("usage"), stream=True, elapsed_ms=wall,
-                     ttft_ms=first_ms,
-                     gen_ms=(wall - first_ms) if first_ms is not None else None,
-                     fp=fp, account=account.uid, realm=realm,
-                     key=self._key_id(), effort=effort)
+        if holder.get("failed"):
+            record_error(getattr(upstream, "_wb_billed_model", model), 502,
+                         holder.get("error") or "messages stream finished with error",
+                         elapsed_ms=wall, account=account.uid,
+                         usage=holder.get("usage"), stream=True,
+                         ttft_ms=first_ms,
+                         gen_ms=(wall - first_ms) if first_ms is not None else None,
+                         fp=fp, outcome="failed", realm=realm,
+                         key=self._key_id())
+        else:
+            record_upstream_usage(upstream, model, holder.get("usage"), stream=True, elapsed_ms=wall,
+                         ttft_ms=first_ms,
+                         gen_ms=(wall - first_ms) if first_ms is not None else None,
+                         fp=fp, account=account.uid, realm=realm,
+                         key=self._key_id(), effort=effort)
         return
 
     def do_POST(self):
         if not self._apply_pinned_route():
             return
         path = self.path.split("?")[0]
+        if path in _CHAT_PATHS or path.startswith("/v1/"):
+            rid = _sanitize_request_id(
+                self.headers.get("X-Request-Id") or self.headers.get("Request-Id")
+            ) or ("req-" + uuid.uuid4().hex[:16])
+            self._req_id = rid
+            self._emit_req_id = True
+            _set_current_request_id(rid)
         # Arrival trace for the model routes only, before any body work: the
         # chat log line is written after the body is in hand, so a request whose
         # upload is slow (or that a CDN in front of us is still buffering) left
@@ -27954,6 +30293,7 @@ class Handler(BaseHTTPRequestHandler):
             or path.startswith("/scheduler")
             or path.startswith("/logs")
             or path.startswith("/codearts")
+            or path.startswith("/lingxi")
         )
         # 媒体路由（生图 / 改图 / 生视频）与 chat 并列：同一个 API Key 门，但不占
         # chat 的并发槽，也不进 chat 的模型别名与 body 改写。不在这行放行，它们
@@ -27995,7 +30335,9 @@ class Handler(BaseHTTPRequestHandler):
             # （默认 16 MB，还可能被 max_payload_mb 调小）会把一次合法请求判成 413。
             payload = self._payload_or_error_for_media()
         else:
-            payload = self._payload_or_error(allow_list=(path == "/accounts/import"))
+            payload = self._payload_or_error(
+                allow_list=(path in ("/accounts/import", "/codearts/accounts/import",
+                                     "/lingxi/accounts/import")))
         if payload is None:
             return
         if is_account_route:
@@ -28119,6 +30461,11 @@ class Handler(BaseHTTPRequestHandler):
             # CodeArts 不走 WorkBuddy 的 build_upstream_body / 账号池：请求体、
             # 超时、错误映射都由 wb_codearts 负责，回程复用下面的处理器。
             return self._handle_codearts_chat(payload, session_key, req_realm)
+        if req_realm == "lingxi":
+            blocked = self._banned_model_error(payload.get("model")) or self._key_model_error(payload.get("model"))
+            if blocked:
+                return self._error(400, blocked, "invalid_request_error")
+            return self._handle_lingxi_chat(payload, session_key, req_realm)
         forwarded = build_upstream_body(payload)
         given = client_effort_of(payload) or payload.get("reasoning") \
             or payload.get("thinking") or payload.get("enable_thinking")
@@ -28205,31 +30552,40 @@ class Handler(BaseHTTPRequestHandler):
                     prebuilt_body=forwarded, pin_account=account,
                     defer_egress_success=True,
                     **key_open_kwargs(getattr(self, "key_entry", None)))
+
+            def rescue_browser_complete(directive):
+                rescue_payload = _build_browser_complete_rescue_payload(payload, directive)
+                rescue_body = build_upstream_body(rescue_payload)
+                try:
+                    return open_upstream_with_fallback(
+                        rescue_payload, session_key=session_key, target_realm=req_realm,
+                        allow_realm_fallback=not explicit_realm,
+                        prebuilt_body=rescue_body, defer_egress_success=True,
+                        **key_open_kwargs(getattr(self, "key_entry", None)))
+                except Exception:
+                    return None
+
             if want_stream:
                 return self._chat_stream_response(
                     upstream, model, fp, account, t_start, effort=effort,
-                    reopen=reopen_stream)
+                    reopen=reopen_stream, rescue_complete=rescue_browser_complete)
             return self._chat_nonstream_response(
-                upstream, model, fp, account, t_start, effort=effort)
+                upstream, model, fp, account, t_start, effort=effort,
+                rescue_complete=rescue_browser_complete)
 
     def _open_codearts_chat(self, payload, session_key):
-        """选号并打开 CodeArts 的 SSE 上游；返回 (stream, account, model)。"""
-        cfg = wb_codearts.load_config(ACCOUNTS_DIR)
-        if not wb_codearts.configured_config(cfg):
-            # 本地配置问题，按 400 回：502 会让人以为上游坏了。
-            raise wb_codearts.CodeArtsBadRequest(
-                "CodeArts 出口未启用：请到设置页打开「启用 CodeArts 出口」。")
-        body = wb_codearts.build_chat_body(payload, session_key)
-        stream, account, model = wb_codearts.open_chat(
-            cfg, body, session_key, allowed_accounts=self._key_allowed_accounts())
-        return stream, account, model
+        """选号并打开 CodeArts 的 SSE 上游；返回 (stream, account, model, session_key)。"""
+        return _open_codearts_chat_body(
+            payload, session_key, allowed_accounts=self._key_allowed_accounts())
 
     def _codearts_error(self, model, exc, t_start, realm):
-        """把 CodeArts 异常落一条用量行，再回一个可读的 OpenAI 错误。"""
+        """把上游异常落一条用量行，再回一个脱敏后的 OpenAI 错误。"""
         elapsed = int((time.time() - t_start) * 1000)
         err_type = "invalid_request_error"
         reset_at = None
-        if isinstance(exc, wb_codearts.CodeArtsBadRequest):
+        if isinstance(exc, wb_codearts.CodeArtsPayloadTooLarge):
+            status, err_type = 520, "server_error"
+        elif isinstance(exc, wb_codearts.CodeArtsBadRequest):
             status = 400
         elif isinstance(exc, wb_codearts.CodeArtsAuthError):
             status = 502
@@ -28237,19 +30593,20 @@ class Handler(BaseHTTPRequestHandler):
             status = 409
         elif isinstance(exc, wb_codearts.CodeArtsConflict):
             status = 409
+        elif isinstance(exc, wb_codearts.CodeArtsGatewayTimeout):
+            status, err_type = 504, "server_error"
+            self._json_extra_headers = [("Retry-After", "2")]
         elif isinstance(exc, wb_codearts.CodeArtsBusy):
-            # 账号都在忙，不是「没有账号」这种配置错误：429 + reset_at 让
-            # 客户端（DSH 的 retryPolicy 会据此重试）短暂退避，而不是把整轮
-            # 运行判死。
-            status, err_type = 429, "rate_limit_error"
-            reset_at = time.time() + 2
+            # 账号都在忙时返回自定义 520：让网关对单令牌三次重试后加入 block 列表，
+            # 同时避免把全局渠道禁用，不影响其他在线正常用户。
+            status, err_type = 520, "server_error"
         elif isinstance(exc, wb_codearts.CodeArtsError) and exc.status == 429:
             status, err_type = 429, "rate_limit_error"
         else:
             status = 502
         record_error(model, status, str(exc)[:200], elapsed_ms=elapsed,
                      realm=realm, key=self._key_id())
-        return self._error(status, str(exc), err_type, reset_at=reset_at)
+        return self._error(status, _sanitize_codearts_public_error(exc), err_type, reset_at=reset_at)
 
     def _handle_codearts_chat(self, payload, session_key, realm):
         """`/v1/chat/completions` 的 CodeArts 分支。"""
@@ -28258,27 +30615,38 @@ class Handler(BaseHTTPRequestHandler):
         t_start = time.time()
         fp = prompt_fingerprint(payload.get("messages"))
         try:
-            upstream, account, billed_model = self._open_codearts_chat(
+            upstream, account, billed_model, session_key = self._open_codearts_chat(
                 payload, session_key)
         except wb_codearts.CodeArtsError as exc:
             return self._codearts_error(model, exc, t_start, realm)
-        log("codearts chat: model=%s stream=%s msgs=%d key=%s"
+        log("codearts chat: model=%s stream=%s msgs=%d session=%s key=%s"
             % (billed_model or model, want_stream,
                len(payload.get("messages") or []),
+               session_key or "-",
                key_label(self._key_id()) or "-"))
         with upstream:
+            def rescue_codearts_browser_complete(directive):
+                rescue_payload = _build_browser_complete_rescue_payload(payload, directive)
+                try:
+                    new_up, new_acct, _m, _sk = self._open_codearts_chat(rescue_payload, session_key)
+                    return new_up, new_acct, None
+                except Exception:
+                    return None
+
             if want_stream:
                 return self._chat_stream_response(
-                    upstream, model, fp, account, t_start, realm=realm)
+                    upstream, model, fp, account, t_start, realm=realm,
+                    rescue_complete=rescue_codearts_browser_complete)
             return self._chat_nonstream_response(
-                upstream, model, fp, account, t_start, realm=realm)
+                upstream, model, fp, account, t_start, realm=realm,
+                rescue_complete=rescue_codearts_browser_complete)
 
     def _handle_codearts_responses(self, chat_req, session_key, model, want_stream,
                                    compaction, custom_names, request_meta, ns_map,
                                    fp, t_start):
         """`/v1/responses` 的 CodeArts 分支。"""
         try:
-            upstream, account, effort = self._open_codearts_chat(
+            upstream, account, effort, session_key = self._open_codearts_chat(
                 chat_req, session_key)
         except wb_codearts.CodeArtsError as exc:
             return self._codearts_error(model, exc, t_start, "codearts")
@@ -28295,18 +30663,22 @@ class Handler(BaseHTTPRequestHandler):
             return self._responses_nonstream_response(
                 upstream, model, custom_names, request_meta, fp, account,
                 t_start, ns_map, base_body=chat_req, session_key=session_key,
-                realm="codearts", effort=effort, allow_web_tools=False)
+                realm="codearts", effort=effort)
 
     def _codearts_anthropic_error(self, model, exc, t_start, realm):
         reset_at = None
-        if isinstance(exc, wb_codearts.CodeArtsBadRequest):
+        if isinstance(exc, wb_codearts.CodeArtsPayloadTooLarge):
+            status, etype = 520, "api_error"
+        elif isinstance(exc, wb_codearts.CodeArtsBadRequest):
             status, etype = 400, "invalid_request_error"
         elif isinstance(exc, (wb_codearts.CodeArtsNotFound,
                               wb_codearts.CodeArtsConflict)):
             status, etype = 409, "invalid_request_error"
+        elif isinstance(exc, wb_codearts.CodeArtsGatewayTimeout):
+            status, etype = 504, "api_error"
+            self._json_extra_headers = [("Retry-After", "2")]
         elif isinstance(exc, wb_codearts.CodeArtsBusy):
-            status, etype = 429, "rate_limit_error"
-            reset_at = time.time() + 2
+            status, etype = 520, "api_error"
         elif isinstance(exc, wb_codearts.CodeArtsError) and exc.status == 429:
             status, etype = 429, "rate_limit_error"
         else:
@@ -28314,13 +30686,13 @@ class Handler(BaseHTTPRequestHandler):
         record_error(model, status, str(exc)[:200],
                      elapsed_ms=int((time.time() - t_start) * 1000),
                      realm=realm, key=self._key_id())
-        return self._anthropic_error(status, str(exc), etype, reset_at=reset_at)
+        return self._anthropic_error(status, _sanitize_codearts_public_error(exc), etype, reset_at=reset_at)
 
     def _handle_codearts_messages(self, chat_req, session_key, model, want_stream,
                                   fp, t_start):
         """Anthropic Messages 的 CodeArts 分支。"""
         try:
-            upstream, account, effort = self._open_codearts_chat(
+            upstream, account, effort, session_key = self._open_codearts_chat(
                 chat_req, session_key)
         except wb_codearts.CodeArtsError as exc:
             return self._codearts_anthropic_error(model, exc, t_start, "codearts")
@@ -28333,9 +30705,130 @@ class Handler(BaseHTTPRequestHandler):
                 upstream, model, fp, account, t_start, base_body=chat_req,
                 session_key=session_key, realm="codearts", effort=effort)
 
+    def _open_lingxi_chat(self, payload, session_key):
+        """选号并打开灵犀 SSE 上游；返回 (stream, account, model, session_key)。"""
+        return _open_lingxi_chat_body(
+            payload, session_key, allowed_accounts=self._key_allowed_accounts())
+
+    def _lingxi_error(self, model, exc, t_start, realm):
+        """把灵犀上游异常落一条用量行，再回一个脱敏后的 OpenAI 错误。"""
+        elapsed = int((time.time() - t_start) * 1000)
+        err_type = "invalid_request_error"
+        reset_at = None
+        if isinstance(exc, wb_lingxi.LingxiBadRequest):
+            status = 400
+        elif isinstance(exc, wb_lingxi.LingxiAuthError):
+            status = 502
+        elif isinstance(exc, (wb_lingxi.LingxiNotFound, wb_lingxi.LingxiConflict)):
+            status = 409
+        elif isinstance(exc, wb_lingxi.LingxiBusy):
+            status, err_type = 520, "server_error"
+        elif isinstance(exc, wb_lingxi.LingxiError) and exc.status == 429:
+            status, err_type = 429, "rate_limit_error"
+        else:
+            status = 502
+        record_error(model, status, str(exc)[:200], elapsed_ms=elapsed,
+                     realm=realm, key=self._key_id())
+        return self._error(status, _sanitize_lingxi_public_error(exc), err_type, reset_at=reset_at)
+
+    def _handle_lingxi_chat(self, payload, session_key, realm):
+        """`/v1/chat/completions` 的灵犀分支。"""
+        model = payload.get("model") or "deepseek-v4.1-flash"
+        effort = wb_lingxi._requested_effort(payload) or None
+        want_stream = bool(payload.get("stream"))
+        t_start = time.time()
+        fp = prompt_fingerprint(payload.get("messages"))
+        try:
+            upstream, account, billed_model, session_key = self._open_lingxi_chat(
+                payload, session_key)
+        except wb_lingxi.LingxiError as exc:
+            return self._lingxi_error(model, exc, t_start, realm)
+        log("lingxi chat: model=%s stream=%s msgs=%d session=%s key=%s"
+            % (billed_model or model, want_stream,
+               len(payload.get("messages") or []),
+               session_key or "-",
+               key_label(self._key_id()) or "-"))
+        with upstream:
+            def rescue_lingxi_browser_complete(directive):
+                rescue_payload = _build_browser_complete_rescue_payload(payload, directive)
+                try:
+                    new_up, new_acct, _m, _sk = self._open_lingxi_chat(rescue_payload, session_key)
+                    return new_up, new_acct, effort
+                except Exception:
+                    return None
+
+            if want_stream:
+                return self._chat_stream_response(
+                    upstream, model, fp, account, t_start, effort=effort, realm=realm,
+                    rescue_complete=rescue_lingxi_browser_complete)
+            return self._chat_nonstream_response(
+                upstream, model, fp, account, t_start, effort=effort, realm=realm,
+                rescue_complete=rescue_lingxi_browser_complete)
+
+    def _handle_lingxi_responses(self, chat_req, session_key, model, want_stream,
+                                 compaction, custom_names, request_meta, ns_map,
+                                 fp, t_start):
+        """`/v1/responses` 的灵犀分支。"""
+        effort = wb_lingxi._requested_effort(chat_req) or None
+        try:
+            upstream, account, _billed_model, session_key = self._open_lingxi_chat(
+                chat_req, session_key)
+        except wb_lingxi.LingxiError as exc:
+            return self._lingxi_error(model, exc, t_start, "lingxi")
+        with upstream:
+            if compaction:
+                return self._responses_compaction_response(
+                    upstream, model, fp, account, t_start, want_stream,
+                    session_key=session_key, realm="lingxi")
+            if want_stream:
+                return self._responses_stream_response(
+                    upstream, model, custom_names, request_meta, fp, account,
+                    t_start, ns_map, base_body=chat_req, session_key=session_key,
+                    realm="lingxi", effort=effort)
+            return self._responses_nonstream_response(
+                upstream, model, custom_names, request_meta, fp, account,
+                t_start, ns_map, base_body=chat_req, session_key=session_key,
+                realm="lingxi", effort=effort)
+
+    def _lingxi_anthropic_error(self, model, exc, t_start, realm):
+        reset_at = None
+        if isinstance(exc, wb_lingxi.LingxiBadRequest):
+            status, etype = 400, "invalid_request_error"
+        elif isinstance(exc, (wb_lingxi.LingxiNotFound,
+                              wb_lingxi.LingxiConflict)):
+            status, etype = 409, "invalid_request_error"
+        elif isinstance(exc, wb_lingxi.LingxiBusy):
+            status, etype = 520, "api_error"
+        elif isinstance(exc, wb_lingxi.LingxiError) and exc.status == 429:
+            status, etype = 429, "rate_limit_error"
+        else:
+            status, etype = 502, "api_error"
+        record_error(model, status, str(exc)[:200],
+                     elapsed_ms=int((time.time() - t_start) * 1000),
+                     realm=realm, key=self._key_id())
+        return self._anthropic_error(status, _sanitize_lingxi_public_error(exc), etype, reset_at=reset_at)
+
+    def _handle_lingxi_messages(self, chat_req, session_key, model, want_stream,
+                                fp, t_start):
+        """Anthropic Messages 的灵犀分支。"""
+        effort = wb_lingxi._requested_effort(chat_req) or None
+        try:
+            upstream, account, _billed_model, session_key = self._open_lingxi_chat(
+                chat_req, session_key)
+        except wb_lingxi.LingxiError as exc:
+            return self._lingxi_anthropic_error(model, exc, t_start, "lingxi")
+        with upstream:
+            if want_stream:
+                return self._messages_stream_response(
+                    upstream, model, fp, account, t_start, base_body=chat_req,
+                    session_key=session_key, realm="lingxi", effort=effort)
+            return self._messages_nonstream_response(
+                upstream, model, fp, account, t_start, base_body=chat_req,
+                session_key=session_key, realm="lingxi", effort=effort)
+
     def _chat_stream_response(self, upstream, model, fp, account, t_start, effort=None,
                               reopen=None, headers_sent=False, retried=False,
-                              realm=None):
+                              realm=None, rescue_complete=None):
             if not headers_sent:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -28352,11 +30845,23 @@ class Handler(BaseHTTPRequestHandler):
             echo_model = client_facing_model(self, model)
             emitted = False
             last_usage = None
+            total_usage = None
+            pre_credit = 0.0
+            round_accumulated = False
             first_ms = None
             streamed_text = []
+            browser_filter = BrowserCompleteStreamFilter()
             leak_filter = LeakedToolCallStreamFilter()
             synthesized_calls = False
+            upstream_tool_calls = False
+            visible_text_emitted = False
+            rescue_attempted = False
             pending_finish = None
+            stream_error = False
+            stream_error_detail = ""
+            cur_upstream = upstream
+            cur_account = account
+            cur_effort = effort
             # 写出缓冲：一个读取块里的事件合成一次 write。
             # wfile 是 wbufsize=0 的**无缓冲**文件（StreamRequestHandler 默认），
             # 每个 chunk 直接落成一次 sendall —— 一次 syscall 加一次 GIL 交还。
@@ -28371,11 +30876,7 @@ class Handler(BaseHTTPRequestHandler):
             # behind (issue #522). retried means this request already had a
             # failed read; a successful retry does not erase that signal.
             egress_on = wb_settings.egress_backoff_enabled(ACCOUNTS_DIR)
-            egress_key = None
-            if egress_on:
-                egress_key = wb_upstream_pool.egress_key(
-                    account.chat_base_url() + getattr(account, "chat_path", CHAT_PATH),
-                account.proxy)
+            egress_key = _account_egress_key(cur_account) if egress_on else None
 
             def flush_out():
                 if out_buf:
@@ -28390,10 +30891,12 @@ class Handler(BaseHTTPRequestHandler):
                 out_buf.append(f"data: {payload}\n\n".encode("utf-8"))
 
             def release(actions):
-                nonlocal synthesized_calls
+                nonlocal synthesized_calls, visible_text_emitted
                 for action in actions:
                     if action[0] == "text":
                         if action[1]:
+                            if action[1].strip():
+                                visible_text_emitted = True
                             write_chunk(chat_text_chunk(echo_model, action[1], chunk_id=stream_chunk_id))
                     else:
                         synthesized_calls = True
@@ -28405,93 +30908,186 @@ class Handler(BaseHTTPRequestHandler):
 
             try:
                 with heartbeat:
-                    for line in iter_sse_lines(upstream, before_read=before_read):
-                        data = strip_data_prefix(line.decode("utf-8", "replace"))
-                        if data == "[DONE]":
-                            if os.environ.get("WB_STOP_AT_SSE_DONE", "").strip().lower() in ("1", "true", "yes", "on"):
-                                break
-                            continue
-                        if not data or data.startswith(":"):
-                            continue
-                        maybe = None
-                        try:
-                            maybe = json.loads(data)
-                        except Exception:
+                    while True:
+                        round_accumulated = False
+                        for line in iter_sse_lines(cur_upstream, before_read=before_read):
+                            data = strip_data_prefix(line.decode("utf-8", "replace"))
+                            if data == "[DONE]":
+                                if os.environ.get("WB_STOP_AT_SSE_DONE", "").strip().lower() in ("1", "true", "yes", "on"):
+                                    break
+                                continue
+                            if not data or data.startswith(":"):
+                                continue
                             maybe = None
-                        if isinstance(maybe, dict):
-                            u = maybe.get("usage")
-                            if u:
-                                if last_usage is None or (u.get("total_tokens") or 0) >= (last_usage.get("total_tokens") or 0):
-                                    last_usage = u
-                                # Usage belongs in a trailing choices-less frame (the
-                                # include_usage contract), not on a chunk that also
-                                # carries choices: strict clients and downstream
-                                # gateways reject the in-band block, and the stream
-                                # then ends without billable usage. Re-emitted once
-                                # below, after the finish frame.
-                                maybe.pop("usage", None)
-                            for ch in (maybe.get("choices") or []):
-                                delta = ch.get("delta") or {}
-                                if delta.get("reasoning_content"):
-                                    streamed_text.append(delta["reasoning_content"])
-                                piece = delta.get("content")
-                                if piece:
-                                    streamed_text.append(piece)
-                                    # Hold the text back: it may be a call the model
-                                    # printed instead of emitting, and a client that
-                                    # reads it as prose ends the turn with nothing to
-                                    # run ("it keeps stopping by itself").
-                                    delta.pop("content", None)
-                                    release(leak_filter.feed(piece))
-                                if ch.get("finish_reason"):
-                                    # Hold the terminator too: whether this turn ends
-                                    # in tool_calls is only known once the text has
-                                    # been flushed at end of stream.
-                                    pending_finish = ch["finish_reason"]
-                                    ch["finish_reason"] = None
-                        # One response must carry one id. Upstream frames keep the
-                        # upstream id while the text frames this gateway rewrites
-                        # carry its own `chatcmpl-wb-*` one, so a single reply went
-                        # out as two interleaved streams. Clients that key stream
-                        # state by id then see the reasoning half (upstream id,
-                        # never a finish_reason) and the answer half separately,
-                        # and the turn hangs on "still generating" forever even
-                        # though both halves arrived. Normalise before emitting.
-                        if isinstance(maybe, dict) and maybe.get("id"):
-                            maybe["id"] = stream_chunk_id
-                        # The upstream may echo its outbound alias (-sg). The
-                        # client asked for the logical id, and model-scoped
-                        # chunk helpers below must use that same id too.
-                        if isinstance(maybe, dict) and maybe.get("model"):
-                            maybe["model"] = client_facing_model(self, model)
-                        cleaned = clean_chunk(
-                            json.dumps(maybe, ensure_ascii=False)
-                            if isinstance(maybe, dict) else data)
-                        if not cleaned:
-                            continue
-                        write_chunk(cleaned)
-                    release(leak_filter.flush())
-                    if synthesized_calls or pending_finish is not None:
-                        write_chunk(chat_finish_chunk(
-                            model, "tool_calls" if synthesized_calls else pending_finish, chunk_id=stream_chunk_id))
-                    if last_usage is not None:
-                        write_chunk(chat_usage_chunk(
-                            model, last_usage, chunk_id=stream_chunk_id))
-                    flush_out()
-                    if not emitted:
-                        err = json.dumps({"error": {
-                            "message": "empty upstream stream",
-                            "type": "server_error"}})
-                        heartbeat.write(f"data: {err}\n\n".encode("utf-8"))
-                    heartbeat.write(b"data: [DONE]\n\n")
+                            try:
+                                maybe = json.loads(data)
+                            except Exception:
+                                maybe = None
+                            sse_err = _extract_sse_stream_error(maybe)
+                            if sse_err is not None:
+                                code, message = sse_err
+                                pending_finish = "error"
+                                stream_error = True
+                                stream_error_detail = "%s (code %s)" % (message, code)
+                                tail = browser_filter.flush()
+                                if tail:
+                                    streamed_text.append(tail)
+                                    release(leak_filter.feed(tail))
+                                release(leak_filter.flush())
+                                flush_out()
+                                heartbeat.write(chat_stream_error_frame(
+                                    message, code=code))
+                                break
+                            if isinstance(maybe, dict):
+                                u = maybe.get("usage")
+                                if u:
+                                    if last_usage is None or (u.get("total_tokens") or 0) >= (last_usage.get("total_tokens") or 0):
+                                        last_usage = u
+                                    # Usage belongs in a trailing choices-less frame (the
+                                    # include_usage contract), not on a chunk that also
+                                    # carries choices: strict clients and downstream
+                                    # gateways reject the in-band block, and the stream
+                                    # then ends without billable usage. Re-emitted once
+                                    # below, after the finish frame.
+                                    maybe.pop("usage", None)
+                                for ch in (maybe.get("choices") or []):
+                                    delta = ch.get("delta") or {}
+                                    if delta.get("tool_calls"):
+                                        upstream_tool_calls = True
+                                    if delta.get("reasoning_content"):
+                                        streamed_text.append(delta["reasoning_content"])
+                                    piece = delta.get("content")
+                                    if piece:
+                                        # Hold the text back: it may be a leading browser-complete
+                                        # marker or a tool call the model printed instead of emitting,
+                                        # and a client that reads it as prose ends the turn early.
+                                        delta.pop("content", None)
+                                        filtered_piece = browser_filter.feed(piece)
+                                        if filtered_piece:
+                                            streamed_text.append(filtered_piece)
+                                            release(leak_filter.feed(filtered_piece))
+                                    if ch.get("finish_reason"):
+                                        # Hold the terminator too: whether this turn ends
+                                        # in tool_calls is only known once the text has
+                                        # been flushed at end of stream.
+                                        pending_finish = ch["finish_reason"]
+                                        ch["finish_reason"] = None
+                            # One response must carry one id. Upstream frames keep the
+                            # upstream id while the text frames this gateway rewrites
+                            # carry its own `chatcmpl-wb-*` one, so a single reply went
+                            # out as two interleaved streams. Clients that key stream
+                            # state by id then see the reasoning half (upstream id,
+                            # never a finish_reason) and the answer half separately,
+                            # and the turn hangs on "still generating" forever even
+                            # though both halves arrived. Normalise before emitting.
+                            if isinstance(maybe, dict) and maybe.get("id"):
+                                maybe["id"] = stream_chunk_id
+                            # The upstream may echo its outbound alias (-sg). The
+                            # client asked for the logical id, and model-scoped
+                            # chunk helpers below must use that same id too.
+                            if isinstance(maybe, dict) and maybe.get("model"):
+                                maybe["model"] = echo_model
+                            cleaned = clean_chunk(
+                                json.dumps(maybe, ensure_ascii=False)
+                                if isinstance(maybe, dict) else data)
+                            if not cleaned:
+                                continue
+                            write_chunk(cleaned)
+                        if stream_error:
+                            break
+                        tail = browser_filter.flush()
+                        if tail:
+                            streamed_text.append(tail)
+                            release(leak_filter.feed(tail))
+                        release(leak_filter.flush())
+                        standalone_directive = (
+                            browser_filter.saw_directive
+                            and not visible_text_emitted
+                            and not synthesized_calls
+                            and not upstream_tool_calls
+                        )
+                        if standalone_directive and not rescue_attempted and rescue_complete is not None:
+                            rescue_attempted = True
+                            if last_usage is None or (last_usage.get("total_tokens") or 0) == 0:
+                                full_s = "".join(streamed_text)
+                                if full_s:
+                                    comp = estimate_tokens(full_s)
+                                    last_usage = {
+                                        "prompt_tokens": max(1, comp // 2),
+                                        "completion_tokens": comp,
+                                        "total_tokens": max(1, comp // 2) + comp,
+                                        "completion_tokens_details": {"reasoning_tokens": 0},
+                                        "prompt_tokens_details": {"cached_tokens": 0},
+                                    }
+                            pre_credit += _settle_intermediate_credit(cur_upstream, last_usage)
+                            total_usage = sum_usage(total_usage, last_usage)
+                            round_accumulated = True
+                            try:
+                                cur_upstream.close()
+                            except Exception:
+                                pass
+                            new_upstream = None
+                            new_account = None
+                            new_effort = None
+                            try:
+                                rescued = rescue_complete(browser_filter.captured_directive)
+                                if rescued:
+                                    new_upstream, new_account, new_effort = rescued
+                            except Exception as exc:
+                                log("browser-complete rescue failed: %s" % exc, level="WARN")
+                                new_upstream = None
+                            if new_upstream is not None:
+                                log("browser-complete standalone directive rescued; continuing turn (model=%s)" % echo_model)
+                                cur_upstream = new_upstream
+                                if new_account is not None:
+                                    cur_account = new_account
+                                    if egress_on:
+                                        egress_key = _account_egress_key(cur_account)
+                                if new_effort is not None:
+                                    cur_effort = new_effort
+                                last_usage = None
+                                streamed_text = []
+                                browser_filter = BrowserCompleteStreamFilter()
+                                leak_filter = LeakedToolCallStreamFilter()
+                                synthesized_calls = False
+                                upstream_tool_calls = False
+                                visible_text_emitted = False
+                                pending_finish = None
+                                continue
+                        if standalone_directive:
+                            pending_finish = "error"
+                            stream_error = True
+                            stream_error_detail = "browser-complete directive suppressed without assistant output"
+                            flush_out()
+                            heartbeat.write(chat_stream_error_frame(
+                                stream_error_detail, code="empty_response"))
+                            break
+                        if synthesized_calls or pending_finish is not None:
+                            write_chunk(chat_finish_chunk(
+                                echo_model, "tool_calls" if synthesized_calls else pending_finish, chunk_id=stream_chunk_id))
+                        preview_usage = sum_usage(total_usage, None if round_accumulated else last_usage)
+                        if preview_usage is not None:
+                            write_chunk(chat_usage_chunk(
+                                echo_model, preview_usage, chunk_id=stream_chunk_id))
+                        flush_out()
+                        if not emitted:
+                            err = json.dumps({"error": {
+                                "message": "empty upstream stream",
+                                "type": "server_error"}})
+                            heartbeat.write(f"data: {err}\n\n".encode("utf-8"))
+                        heartbeat.write(b"data: [DONE]\n\n")
+                        break
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 # Client hung up; still account for what upstream produced.
                 wall = int((time.time() - t_start) * 1000)
-                record_upstream_usage(upstream, model, last_usage, stream=True,
+                used_so_far = sum_usage(
+                    total_usage, None if round_accumulated else last_usage)
+                record_upstream_usage(cur_upstream, model, used_so_far, stream=True,
                              elapsed_ms=wall, ttft_ms=first_ms,
                              gen_ms=(wall - first_ms) if first_ms is not None else None,
-                             fp=fp, account=account.uid, realm=realm,
-                             outcome="client_aborted", key=self._key_id(), effort=effort)
+                             fp=fp, account=cur_account.uid, realm=realm,
+                             outcome="client_aborted", key=self._key_id(), effort=cur_effort,
+                             pre_credit=pre_credit)
                 return
             except Exception as exc:
                 # Upstream quit mid-stream (timeout, incomplete read, ...).
@@ -28501,12 +31097,12 @@ class Handler(BaseHTTPRequestHandler):
                     # The egress did not finish the read; record it here instead
                     # of at header time so the streak can actually grow.
                     wb_egress.note_transient(egress_key)
-                if not emitted and reopen is not None:
+                if not emitted and not rescue_attempted and reopen is not None:
                     # Nothing reached the client yet, so a transparent retry on
                     # the same account/egress looks like a TCP reconnect. One
                     # retry only; the recursive call reuses the sent headers.
                     try:
-                        upstream.close()
+                        cur_upstream.close()
                     except Exception:
                         pass
                     new_upstream = None
@@ -28519,36 +31115,50 @@ class Handler(BaseHTTPRequestHandler):
                             return self._chat_stream_response(
                                 new_upstream, model, fp, new_account, t_start,
                                 effort=new_effort, reopen=None,
-                                headers_sent=True, retried=True, realm=realm)
+                                headers_sent=True, retried=True, realm=realm,
+                                rescue_complete=rescue_complete)
                         finally:
                             try:
                                 new_upstream.close()
                             except Exception:
                                 pass
                 wall = int((time.time() - t_start) * 1000)
+                used_so_far = _merge_settled_credit(
+                    sum_usage(total_usage, None if round_accumulated else last_usage),
+                    pre_credit)
                 record_error(model, 502, "stream aborted: %s" % exc,
-                             elapsed_ms=wall, account=account.uid,
-                             usage=last_usage, stream=True, ttft_ms=first_ms,
+                             elapsed_ms=wall, account=cur_account.uid,
+                             usage=used_so_far, stream=True, ttft_ms=first_ms,
                              gen_ms=(wall - first_ms) if first_ms is not None else None,
                              fp=fp, outcome="upstream_aborted", realm=realm,
                              key=self._key_id())
                 try:
+                    tail = browser_filter.flush()
+                    if tail:
+                        release(leak_filter.feed(tail))
                     release(leak_filter.flush())
                     if out_buf:
                         self.wfile.write(b"".join(out_buf))
                         self.wfile.flush()
                         del out_buf[:]
                     self.wfile.write(chat_stream_error_frame(
-                        "upstream stream aborted: %s" % exc))
+                        "upstream stream aborted: %s" % _sanitize_public_upstream_error(exc)))
                     self.wfile.flush()
                 except Exception:
                     pass
                 return
-            if egress_on and egress_key and emitted and not retried:
+            finally:
+                _release_upstream_credit_inflight(cur_upstream)
+                if cur_upstream is not upstream:
+                    try:
+                        cur_upstream.close()
+                    except Exception:
+                        pass
+            if egress_on and egress_key and emitted and not retried and not stream_error:
                 # A full read (not a retried one) ends the streak.
                 wb_egress.note_success(egress_key)
             wall = int((time.time() - t_start) * 1000)
-            if last_usage is None or (last_usage.get("total_tokens") or 0) == 0:
+            if not round_accumulated and (last_usage is None or (last_usage.get("total_tokens") or 0) == 0):
                 full_s = "".join(streamed_text)
                 if full_s:
                     comp = estimate_tokens(full_s)
@@ -28559,40 +31169,92 @@ class Handler(BaseHTTPRequestHandler):
                         "completion_tokens_details": {"reasoning_tokens": 0},
                         "prompt_tokens_details": {"cached_tokens": 0},
                     }
+            final_usage = sum_usage(total_usage, None if round_accumulated else last_usage)
             outcome = "failed" if pending_finish == "error" else "completed"
             if outcome == "failed":
-                record_error(getattr(upstream, "_wb_billed_model", model), 502, "upstream stream finished with error",
-                             elapsed_ms=wall, account=account.uid,
-                             usage=last_usage, stream=True, ttft_ms=first_ms,
+                record_error(getattr(cur_upstream, "_wb_billed_model", model), 502,
+                             stream_error_detail or "upstream stream finished with error",
+                             elapsed_ms=wall, account=cur_account.uid,
+                             usage=_merge_settled_credit(final_usage, pre_credit),
+                             stream=True, ttft_ms=first_ms,
                              gen_ms=(wall - first_ms) if first_ms is not None else None,
                              fp=fp, outcome="failed", realm=realm, key=self._key_id())
             else:
-                record_upstream_usage(upstream, model, last_usage, stream=True,
+                record_upstream_usage(cur_upstream, model, final_usage, stream=True,
                              elapsed_ms=wall, ttft_ms=first_ms,
                              gen_ms=(wall - first_ms) if first_ms is not None else None,
-                             fp=fp, account=account.uid, realm=realm,
-                             key=self._key_id(), effort=effort)
+                             fp=fp, account=cur_account.uid, realm=realm,
+                             key=self._key_id(), effort=cur_effort,
+                             pre_credit=pre_credit)
             return
 
     def _chat_nonstream_response(self, upstream, model, fp, account, t_start, effort=None,
-                                 realm=None):
+                                 realm=None, rescue_complete=None):
         egress_on = wb_settings.egress_backoff_enabled(ACCOUNTS_DIR)
-        egress_key = None
-        if egress_on:
-            egress_key = wb_upstream_pool.egress_key(
-                account.chat_base_url() + getattr(account, "chat_path", CHAT_PATH),
-                account.proxy)
+        cur_upstream = upstream
+        cur_account = account
+        cur_effort = effort
+        egress_key = _account_egress_key(cur_account) if egress_on else None
+        pre_credit = 0.0
+        prior_usage = None
         try:
-            result = aggregate_stream(upstream, model, None)
+            result = aggregate_stream(cur_upstream, model, None)
+            msg = ((result.get("choices") or [{}])[0].get("message") or {}) if isinstance(result, dict) else {}
+            raw_content = msg.get("content") or ""
+            if (isinstance(msg, dict)
+                    and not msg.get("tool_calls")
+                    and browser_complete_directive_only(raw_content)):
+                directive = raw_content.strip()
+                if rescue_complete is None:
+                    raise RuntimeError("browser-complete directive suppressed without assistant output")
+                pre_credit += _settle_intermediate_credit(cur_upstream, result.get("usage"))
+                prior_usage = result.get("usage")
+                try:
+                    cur_upstream.close()
+                except Exception:
+                    pass
+                rescued = None
+                try:
+                    rescued = rescue_complete(directive)
+                except Exception as exc:
+                    log("browser-complete nonstream rescue failed: %s" % exc, level="WARN")
+                if not rescued or rescued[0] is None:
+                    raise RuntimeError("browser-complete directive suppressed without assistant output")
+                cur_upstream, new_acct, new_eff = rescued
+                if new_acct is not None:
+                    cur_account = new_acct
+                    if egress_on:
+                        egress_key = _account_egress_key(cur_account)
+                if new_eff is not None:
+                    cur_effort = new_eff
+                log("browser-complete standalone directive rescued (nonstream, model=%s)" % model)
+                result = aggregate_stream(cur_upstream, model, None)
+                combined = sum_usage(prior_usage, result.get("usage") if isinstance(result, dict) else None)
+                if isinstance(result, dict):
+                    if combined is not None:
+                        result["usage"] = combined
+                    m2 = (result.get("choices") or [{}])[0].get("message")
+                    if isinstance(m2, dict) and isinstance(m2.get("content"), str):
+                        stripped, _ = strip_leading_browser_complete(m2["content"])
+                        m2["content"] = stripped
+                    if isinstance(m2, dict) and not m2.get("tool_calls") and not str(m2.get("content") or "").strip():
+                        raise RuntimeError("browser-complete directive suppressed without assistant output")
+            elif isinstance(msg, dict) and isinstance(raw_content, str):
+                stripped, found = strip_leading_browser_complete(raw_content)
+                if found:
+                    msg["content"] = stripped
         except Exception as exc:
             if egress_on and egress_key:
                 wb_egress.note_transient(egress_key)
             record_error(model, 502, str(exc), elapsed_ms=int((time.time() - t_start) * 1000),
-                         account=account.uid, realm=realm, key=self._key_id())
-            return self._error(502, f"upstream stream error: {exc}")
+                         account=cur_account.uid,
+                         usage=_merge_settled_credit(prior_usage, pre_credit),
+                         realm=realm, key=self._key_id())
+            return self._error(502, f"upstream stream error: {_sanitize_public_upstream_error(exc)}")
         finally:
+            _release_upstream_credit_inflight(cur_upstream)
             try:
-                upstream.close()
+                cur_upstream.close()
             except Exception:
                 pass
         if egress_on and egress_key:
@@ -28604,11 +31266,12 @@ class Handler(BaseHTTPRequestHandler):
         first_at = result.get("first_chunk_at")
         # Measured from request arrival so streaming and non-streaming are comparable.
         first_ms = int((first_at - t_start) * 1000) if first_at else None
-        record_upstream_usage(upstream, model, result.get("usage"), stream=False,
+        record_upstream_usage(cur_upstream, model, result.get("usage"), stream=False,
                      elapsed_ms=wall, ttft_ms=first_ms,
                      gen_ms=(wall - first_ms) if first_ms is not None else None,
-                     fp=fp, account=account.uid, realm=realm,
-                     key=self._key_id(), effort=effort)
+                     fp=fp, account=cur_account.uid, realm=realm,
+                     key=self._key_id(), effort=cur_effort,
+                     pre_credit=pre_credit)
         return self._json(200, result)
 
 def running_version():
@@ -28864,6 +31527,38 @@ def _bootstrap_runtime(args):
     POOL.apply_proxy_slots()
     _bind_pools()
     apply_reserve_credits()
+    apply_core_pool(refresh=True)
+    global REDIS_SYNC
+    redis_url = (os.environ.get("WB_REDIS_URL") or "").strip()
+    if redis_url:
+        import wb_redis_state
+        wb_ttl = int(wb_settings.core_session_ttl_minutes(ACCOUNTS_DIR) or 30)
+        ca_cfg = wb_codearts.load_config(ACCOUNTS_DIR)
+        ca_ttl = int(ca_cfg.get("core_session_ttl_minutes") or 30)
+        lx_cfg = wb_lingxi.load_config(ACCOUNTS_DIR)
+        lx_ttl = int(lx_cfg.get("core_session_ttl_minutes") or 30)
+        sync_ttl = max(300, max(wb_ttl, ca_ttl, lx_ttl) * 120)
+        REDIS_SYNC = wb_redis_state.RedisStateSync(
+            redis_url, _redis_state_key(), POOL, ttl_seconds=sync_ttl, log=log,
+            extra_pools={
+                "codearts": lambda: wb_codearts.pool_for(ACCOUNTS_DIR, trigger_auto=False),
+                "lingxi": lambda: wb_lingxi.pool_for(ACCOUNTS_DIR, trigger_auto=False),
+            })
+        restored = REDIS_SYNC.restore()
+        ca_restored = (restored.get("extra_pools") or {}).get("codearts") or {}
+        lx_restored = (restored.get("extra_pools") or {}).get("lingxi") or {}
+        log("redis state: key=%s restored_bindings=%d restored_slots=%d codearts_bindings=%d codearts_slots=%d lingxi_bindings=%d lingxi_slots=%d"
+            % (_redis_state_key(),
+               restored.get("restored_bindings", 0),
+               restored.get("restored_slots", 0),
+               ca_restored.get("restored_bindings", 0),
+               ca_restored.get("restored_slots", 0),
+               lx_restored.get("restored_bindings", 0),
+               lx_restored.get("restored_slots", 0)))
+        REDIS_SYNC.start()
+        atexit.register(REDIS_SYNC.stop)
+    else:
+        REDIS_SYNC = None
     # WB_MAX_CONCURRENT_CHAT=auto: size the chat ceiling from the pool that was
     # just loaded. Runs before the listener exists, so no request can hold a
     # slot yet and the semaphore swap is safe.
@@ -29032,6 +31727,7 @@ class GatewayServer(ThreadingHTTPServer):
     request_queue_size = 128
 
 def _serve_forever(args):
+    global USAGE_BOARD
     try:
         server = GatewayServer((args.host, args.port), Handler)
     except OSError as exc:
@@ -29064,10 +31760,14 @@ def _serve_forever(args):
     # stores a raw pointer, so a collected callback would crash on close.
     _ctrl_handler = install_console_close_handler()
     try:
+        USAGE_BOARD = _start_usage_board()
         server.serve_forever()
     except KeyboardInterrupt:
         log("bye")
     finally:
+        if USAGE_BOARD is not None:
+            USAGE_BOARD.close()
+            USAGE_BOARD = None
         try:
             server.server_close()
         except Exception:

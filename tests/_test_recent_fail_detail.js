@@ -25,10 +25,10 @@ const ROWS = [
   {iso: '2026-11-12T17:48:24', model: 'step-5-preview', stream: false,
    outcome: 'failed', status: 429, message: 'HTTP 429 rate limit exceeded for account 166****8472',
    elapsed_ms: 621, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0,
-   account: 'uid-aaaa1111', key: 'k-1', key_name: 'ops-key'},
+   account: 'uid-aaaa1111', key: 'k-1', key_name: 'ops-key', request_id: 'req-cf-fail-429'},
   {iso: '2026-11-12T17:48:25', model: 'hy3', stream: false, outcome: 'completed',
    elapsed_ms: 900, prompt_tokens: 4, completion_tokens: 2, total_tokens: 6,
-   account: 'uid-bbbb2222', key: 'k-2', key_name: 'laptop'},
+   account: 'uid-bbbb2222', key: 'k-2', key_name: 'laptop', request_id: 'req-cf-ok-200'},
   {iso: '2026-11-12T17:48:26', model: 'deepseek-v4.1-flash', stream: true,
    outcome: 'client_aborted', elapsed_ms: 30, prompt_tokens: 0, completion_tokens: 0,
    total_tokens: 0, account: 'uid-aaaa1111', key: 'k-1', key_name: 'ops-key'},
@@ -130,6 +130,10 @@ const api = new Function(script + `
   check('弹窗元信息带模型', /step-5-preview/.test(meta), meta.slice(0, 120));
   check('弹窗元信息带账号', /uid-aaaa/.test(meta), meta.slice(0, 200));
   check('弹窗元信息带 API Key 显示名', /ops-key/.test(meta), meta.slice(0, 200));
+  check('弹窗元信息带 Request ID', /req-cf-fail-429/.test(meta), meta.slice(0, 250));
+  check('列表行展示可复制的 Request ID 按钮',
+        failed && /data-req-id="req-cf-fail-429"/.test(failed['Request ID'] || ''),
+        failed && failed['Request ID']);
 
   api.closeRecentFailDetail();
   check('关闭后 .show 被摘掉', !mask.classList.contains('show'), mask.className);
@@ -169,11 +173,18 @@ const api = new Function(script + `
         REQUESTS.join(' | '));
 
   REQUESTS.length = 0;
+  api.setRecentFilter('req_id', 'req-cf-ok-200');
+  await api.waitRefreshIdle();
+  check('Request ID 过滤走服务端（req_id=req-cf-ok-200）',
+        REQUESTS.some(u => u.includes('req_id=req-cf-ok-200')),
+        REQUESTS.join(' | '));
+
+  REQUESTS.length = 0;
   api.clearRecentFilters();
   await api.waitRefreshIdle();
   check('清除筛选后取数 URL 不再带过滤参数',
         REQUESTS.some(u => u.includes('/usage/recent')
-          && !/account=|model=|key=|outcome=/.test(u)), REQUESTS.join(' | '));
+          && !/account=|model=|key=|outcome=|req_id=/.test(u)), REQUESTS.join(' | '));
 
   console.log('recent failure-detail / filter assertions passed (' + checks + ' checks)');
 })().catch(e => {
