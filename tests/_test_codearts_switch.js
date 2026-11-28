@@ -64,7 +64,8 @@ try {
                                 base_url: 'http://codearts:7866'};
     window.REALM_OPTIONS = ['intl', 'cn', 'codearts'];
     return {updateUI: updateUI, setViewRealm: setViewRealm,
-            switchViewRealm: switchViewRealm, realmLabel: realmLabel};
+            switchViewRealm: switchViewRealm, switchAccountsSubTab: switchAccountsSubTab,
+            realmLabel: realmLabel};
   `)();
 } catch (e) {
   console.log = realLog;
@@ -98,6 +99,43 @@ assert.equal(byId('codeartsAccountsSection').style.display, 'none',
   'WorkBuddy 视图应隐藏 CodeArts 账号区');
 assert.equal(byId('workbuddyAccountsSection').style.display, '',
   'WorkBuddy 视图应显示 WorkBuddy 账号区');
+assert.equal(byId('workbuddyDisabledSection').style.display, 'none',
+  'WorkBuddy 默认「账号列表」子页应互斥隐藏「当前禁用」');
+assert.equal(byId('workbuddyActivitySection').style.display, 'none',
+  'WorkBuddy 默认「账号列表」子页应互斥隐藏「签到与活跃记录」');
+
+api.switchAccountsSubTab('disabled');
+assert.equal(byId('workbuddyAccountsSection').style.display, 'none',
+  '切到「当前禁用」子页时应隐藏账号列表');
+assert.equal(byId('workbuddyDisabledSection').style.display, '',
+  '切到「当前禁用」子页时应显示当前禁用');
+
+api.switchAccountsSubTab('requests');
+assert.equal(byId('accountsRecentHost').style.display, '',
+  '切到「使用记录」子页时应显示 #accountsRecentHost');
+assert.equal(byId('workbuddyDisabledSection').style.display, 'none',
+  '切到「使用记录」子页时应隐藏「当前禁用」');
+
+api.switchAccountsSubTab('accounts');
+api.setViewRealm('codearts');
+api.updateUI();
+api.switchAccountsSubTab('requests');
+assert.equal(byId('codeartsAccountsSection').style.display, 'none',
+  'CodeArts 切到「使用记录」子页时应隐藏 CodeArts 账号区');
+assert.equal(byId('accountsRecentHost').style.display, '',
+  'CodeArts 切到「使用记录」子页时应显示使用记录');
+api.switchAccountsSubTab('accounts');
+
+const overviewSlice = html.slice(html.indexOf('<div id="pageOverview"'), html.indexOf('<div id="pageGateway"'));
+const accountsSlice = html.slice(html.indexOf('<div id="pageAccounts"'), html.indexOf('<div id="pageTasks"'));
+assert.ok(overviewSlice.includes('id="codeartsSummary"'),
+  'CodeArts 统计卡应在总览首页 #pageOverview 内');
+assert.ok(!accountsSlice.includes('id="codeartsSummary"'),
+  'CodeArts 统计卡不应落在账号页底部');
+assert.ok(!overviewSlice.includes('id="recentRequestsSection"'),
+  '总览首页底部不应再静态包含 #recentRequestsSection');
+assert.ok(accountsSlice.includes('id="recentRequestsSection"'),
+  '账号页应承载 #recentRequestsSection');
 
 window.REALM_OPTIONS = ['intl', 'cn'];
 window.VIEW_REALM = 'intl';

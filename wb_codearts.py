@@ -17,19 +17,32 @@
 依赖：Python 3.9+ 标准库；密码学原语在 `wb_codearts_crypto.py`。
 """
 
+import atexit
+from collections import OrderedDict, deque
+import contextlib
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
+import hashlib
+import http.client
 import io
 import json
+import math
 import os
 import secrets
 import socket
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
+import wb_accounts
 import wb_settings
 import wb_time
+import wb_upstream_pool
 import wb_codearts_crypto as crypto
 
 # ---------------------------------------------------------------------------
@@ -50,6 +63,10 @@ BENEFIT_HOST = os.environ.get("WB_CODEARTS_BENEFIT_HOST") or \
 CLIENT_ID = "codearts-agent"
 PLUGIN_NAME = "snap_AIIDE"
 PLUGIN_VERSION = "5.2.0"
+CODEARTS_USER_AGENT = (
+    str(os.environ.get("WB_CODEARTS_USER_AGENT") or "").strip()
+    or "codearts/1.0.0-1147257973136832"
+)
 REDIRECT_PATH = "/oauth/callback"
 
 EP_CHAT = "/api/v2/chat/completions"
@@ -94,6 +111,16 @@ CATALOG_MIN_INTERVAL = 60.0
 ERR_THRESHOLD = 3
 ERR_COOLDOWN = 600.0
 SOFT_COOLDOWN = 60.0
+MODEL_ERROR_COOLDOWN = 600.0
+EXPIRING_WINDOW_DAYS_DEFAULT = 7
+LEARNED_BENEFIT_MAX = 64
+#: 聊天接口 401/403（如华为云网关短暂 decrypt token fail）软冷却时长；
+#: 只有 refresh_token 真作废才永久停用。
+AUTH_RETRY_COOLDOWN = 60.0
+#: 同一账号强刷最小间隔，防网关全网抖动时短时间反复消耗 refresh_token。
+FORCE_REFRESH_MIN_AGE = 60.0
+#: 单请求跨号换号上限，防止短暂全网 401 在几秒内扫光所有健康账号。
+MAX_OPEN_ATTEMPTS = 5
 #: 积分耗尽不是瞬时错误：账号需要等用户补积分或活动到账，60 秒后重试
 #: 只会把同一个 400 再打一遍。给它一个更长的可恢复冷却，仍会自然解冻。
 CREDIT_COOLDOWN = 600.0
@@ -111,6 +138,15 @@ REFRESH_SKEW = 1800.0
 OAUTH_TTL = 600.0
 #: 错误体读取上限。
 ERROR_BODY_MAX = 256 * 1024
+#: CodeArts 独立核心池默认值（与 WorkBuddy 的 10×10 隔离）。
+CORE_POOL_SIZE_DEFAULT = 10
+CORE_MAX_SESSIONS_DEFAULT = 3
+CORE_SESSION_TTL_DEFAULT = 30
+#: 积分快照持久化节流阈值（避免每次请求都在热路径全量写 state.json）。
+CREDITS_CACHE_MIN_INTERVAL = 300.0
+CREDITS_CACHE_MIN_DELTA = 10.0
+#: 积分内存高水位的最长复用窗口（秒）；超期后重新从上游校准一次基线。
+CREDIT_BASELINE_TTL = 300.0
 
 DEFAULTS = {
     "enabled": False,
@@ -120,8 +156,51 @@ DEFAULTS = {
     "max_concurrent": 1,
     "busy_wait_seconds": BUSY_WAIT_SECONDS,
     "benefit_auto_claim": True,
-    "credits_auto_claim": False,
+    "credits_auto_claim": True,
+    "upstream_max_body_mb": 10,
+    "core_pool_size": CORE_POOL_SIZE_DEFAULT,
+    "core_max_sessions": CORE_MAX_SESSIONS_DEFAULT,
+    "core_session_ttl_minutes": CORE_SESSION_TTL_DEFAULT,
+    "reserve_credits": 0.0,
 }
+
+_LEARNED_BENEFIT_LOCK = threading.Lock()
+_LEARNED_BENEFIT_MODELS = OrderedDict()
+
+
+def _learned_benefit_has(model):
+    key = str(model or "").strip().lower()
+    if not key:
+        return False
+    with _LEARNED_BENEFIT_LOCK:
+        if key in _LEARNED_BENEFIT_MODELS:
+            _LEARNED_BENEFIT_MODELS.move_to_end(key)
+            return True
+        return False
+
+
+def _mark_benefit_learned(model):
+    key = str(model or "").strip().lower()
+    if not key:
+        return
+    with _LEARNED_BENEFIT_LOCK:
+        _LEARNED_BENEFIT_MODELS[key] = True
+        _LEARNED_BENEFIT_MODELS.move_to_end(key)
+        while len(_LEARNED_BENEFIT_MODELS) > LEARNED_BENEFIT_MAX:
+            _LEARNED_BENEFIT_MODELS.popitem(last=False)
+
+
+def _unmark_benefit_learned(model):
+    key = str(model or "").strip().lower()
+    if not key:
+        return
+    with _LEARNED_BENEFIT_LOCK:
+        _LEARNED_BENEFIT_MODELS.pop(key, None)
+
+
+def _reset_benefit_learned():
+    with _LEARNED_BENEFIT_LOCK:
+        _LEARNED_BENEFIT_MODELS.clear()
 
 #: Verified with the upstream validation error: reasoning_effort must be one of
 #: none/low/medium/high/xhigh/max. `minimal` is accepted but not in that list;
@@ -194,10 +273,17 @@ class CodeArtsBusy(CodeArtsUnavailable):
 
 
 class CodeArtsAuthError(CodeArtsError):
-    pass
+    def __init__(self, message, status=None, code=None, permanent=False):
+        super(CodeArtsAuthError, self).__init__(message, status=status, code=code)
+        self.permanent = bool(permanent)
 
 
 class CodeArtsBadRequest(CodeArtsError):
+    pass
+
+
+class CodeArtsPayloadTooLarge(CodeArtsBadRequest):
+    """出站请求体超过上游硬上限时提前拦截，回 520 不冷却账号。"""
     pass
 
 
@@ -211,6 +297,17 @@ class CodeArtsConflict(CodeArtsError):
 
 class CodeArtsUpstreamError(CodeArtsError):
     """上游 HTTP 200 但 SSE 内嵌业务错误（排队/TPM/模型未注册等）。"""
+    pass
+
+
+class CodeArtsModelError(CodeArtsUpstreamError):
+    """单账号单模型级权限/注册错误（TM.000010051 / 002002009），只隔离该模型。"""
+    pass
+
+
+class CodeArtsGatewayTimeout(CodeArtsUnavailable):
+    """网关瞬态超时（504 APIG.0203），不冷却账号。"""
+    pass
 
 
 # ---------------------------------------------------------------------------
@@ -218,26 +315,29 @@ class CodeArtsUpstreamError(CodeArtsError):
 # ---------------------------------------------------------------------------
 
 def _positive_float(value, default, low, high):
+    if isinstance(value, bool):
+        return float(default)
     try:
         out = float(value)
     except (TypeError, ValueError):
+        return float(default)
+    if math.isnan(out) or math.isinf(out):
         return float(default)
     return min(max(out, float(low)), float(high))
 
 
 def _positive_int(value, default, low, high):
+    if isinstance(value, bool):
+        return int(default)
     try:
         out = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return int(default)
     return min(max(out, int(low)), int(high))
 
 
-def load_config(accounts_dir):
-    """读取并收敛 CodeArts 配置；非法值回落默认，不阻塞网关启动。"""
-    raw = wb_settings.load(accounts_dir).get("codearts")
-    if not isinstance(raw, dict):
-        raw = {}
+def _clamp_config_fields(raw):
+    """收敛 CodeArts 配置字典，确保 load/save 使用完全一致的边界。"""
     return {
         "enabled": raw.get("enabled") is True,
         "timeout_seconds": _positive_float(
@@ -254,9 +354,30 @@ def load_config(accounts_dir):
             raw.get("busy_wait_seconds"), DEFAULTS["busy_wait_seconds"],
             0.0, 120.0),
         "benefit_auto_claim": raw.get("benefit_auto_claim", True) is not False,
-        "credits_auto_claim": raw.get("credits_auto_claim", False) is True,
-        "accounts_dir": accounts_dir,
+        "credits_auto_claim": raw.get("credits_auto_claim", DEFAULTS["credits_auto_claim"]) is not False,
+        "upstream_max_body_mb": _positive_int(
+            raw.get("upstream_max_body_mb"), DEFAULTS["upstream_max_body_mb"], 1, 64),
+        "core_pool_size": _positive_int(
+            raw.get("core_pool_size"), DEFAULTS["core_pool_size"], 0, 50),
+        "core_max_sessions": _positive_int(
+            raw.get("core_max_sessions"), DEFAULTS["core_max_sessions"], 0, 100),
+        "core_session_ttl_minutes": _positive_int(
+            raw.get("core_session_ttl_minutes"),
+            DEFAULTS["core_session_ttl_minutes"], 1, 1440),
+        "reserve_credits": _positive_float(
+            raw.get("reserve_credits"), DEFAULTS["reserve_credits"],
+            0.0, 1000000.0),
     }
+
+
+def load_config(accounts_dir):
+    """读取并收敛 CodeArts 配置；非法值回落默认，不阻塞网关启动。"""
+    raw = wb_settings.load(accounts_dir).get("codearts")
+    if not isinstance(raw, dict):
+        raw = {}
+    out = _clamp_config_fields(raw)
+    out["accounts_dir"] = accounts_dir
+    return out
 
 
 def save_config(accounts_dir, patch):
@@ -281,28 +402,15 @@ def save_config(accounts_dir, patch):
         for key in DEFAULTS:
             if key in patch:
                 merged[key] = patch[key]
-        merged["enabled"] = merged.get("enabled") is True
-        merged["timeout_seconds"] = _positive_float(
-            merged.get("timeout_seconds"), DEFAULTS["timeout_seconds"], 1.0, 600.0)
-        merged["stream_timeout_seconds"] = _positive_float(
-            merged.get("stream_timeout_seconds"),
-            DEFAULTS["stream_timeout_seconds"], 1.0, 3600.0)
-        merged["models_ttl_seconds"] = _positive_float(
-            merged.get("models_ttl_seconds"), DEFAULTS["models_ttl_seconds"],
-            60.0, 86400.0)
-        merged["max_concurrent"] = _positive_int(
-            merged.get("max_concurrent"), DEFAULTS["max_concurrent"], 1, 20)
-        merged["busy_wait_seconds"] = _positive_float(
-            merged.get("busy_wait_seconds"), DEFAULTS["busy_wait_seconds"],
-            0.0, 120.0)
-        merged["benefit_auto_claim"] = merged.get("benefit_auto_claim", True) is not False
-        merged["credits_auto_claim"] = merged.get("credits_auto_claim", False) is True
+        cleaned = _clamp_config_fields(merged)
         # 重新读 settings：`load_config` 只返回收敛后的 codearts 段，写回去要
         # 保留其它段（api_keys / realm / 媒体配置…），所以必须拿整份再合并。
         data = wb_settings.load(accounts_dir)
-        data["codearts"] = {k: merged[k] for k in DEFAULTS}
+        data["codearts"] = {k: cleaned[k] for k in DEFAULTS}
         wb_settings.save(accounts_dir, data)
-        return load_config(accounts_dir)
+        result = load_config(accounts_dir)
+    _sync_live_pool_config(accounts_dir, result)
+    return result
 
 
 def configured(accounts_dir):
@@ -333,11 +441,20 @@ def _auth_filename(uid):
 
 
 def _atomic_write(path, payload):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    folder = os.path.dirname(path) or "."
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(
+        prefix=os.path.basename(path) + ".", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def load_auths(accounts_dir):
@@ -359,11 +476,49 @@ def load_auths(accounts_dir):
             continue
         if not isinstance(data, dict):
             continue
-        if not data.get("cloud_dragon_token") or not data.get("user_id"):
+        if not data.get("user_id") or not (data.get("cloud_dragon_token") or data.get("refresh_token")):
             continue
         data["_path"] = path
         out.append(data)
     return out
+
+
+def load_auth_file(accounts_dir, uid):
+    """按 uid 从磁盘读取最新一条凭证文件，用于跨进程续期防重刷。"""
+    if not accounts_dir or not uid:
+        return None
+    path = os.path.join(accounts_path(accounts_dir), _auth_filename(uid))
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not data.get("user_id"):
+        return None
+    data["_path"] = path
+    return data
+
+
+@contextlib.contextmanager
+def _account_file_lock(accounts_dir, uid):
+    """同账号跨进程独占文件锁，防止蓝绿重叠/多进程同时消耗一次性 refresh_token。"""
+    if fcntl is None or not accounts_dir or not uid:
+        yield
+        return
+    folder = accounts_path(accounts_dir)
+    os.makedirs(folder, exist_ok=True)
+    safe = str(uid or "").replace(os.sep, "_").replace("/", "_") or "unknown"
+    lock_path = os.path.join(folder, ".refresh-%s.lock" % safe)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        os.close(fd)
 
 
 def save_auth(accounts_dir, auth):
@@ -437,20 +592,29 @@ class CodeArtsAccount(object):
         self.cool_until = 0.0
         self.err_count = 0
         self.last_error = ""
+        self.model_cooldowns = {}
         self.active_concurrent = 0
         self.max_concurrent = pool.config.get("max_concurrent", 1)
         self.last_used = 0.0
         self.models = []
         self.model_benefit = {}
         self.models_fetched_at = 0.0
+        self._models_refreshing = False
+        self._models_generation = 0
+        self._models_last_attempt_at = 0.0
         self.checkin = None
         self.note = ""
         self.tasks_enabled = True
         self.info = None
         self.info_fetched_at = 0.0
+        # 轻量积分快照缓存（独立于 info，避免冷启动伪造完整账户语义）
+        self.credits_cache = None
+        self._credits_persisted_remain = None
+        self._credits_persisted_at = 0.0
         self._lock = threading.RLock()
         self._refresh_lock = threading.Lock()
         self._models_lock = threading.Lock()
+        self._models_fetch_lock = threading.Lock()
         self._info_lock = threading.Lock()
         # Credit accounting samples the account's cumulative "used" counter
         # before and after a request. Serialize only those two short lookups,
@@ -460,14 +624,65 @@ class CodeArtsAccount(object):
         # `_credit_explicit_pending` keeps a credit value returned directly by
         # an upstream response from being counted again in the next delta.
         self._credit_sample_lock = threading.RLock()
+        self._credit_state_lock = threading.Lock()
         self._credit_settled_used = None
+        self._credit_settled_at = 0.0
         self._credit_explicit_pending = 0.0
+        self._credit_inflight = 0
+        self._credit_rollback_peak = None
+        self._credit_rollback_at = 0.0
+        self._credit_rollback_end_date = ""
+        self._credit_last_end_date = ""
 
     def chat_base_url(self):
         return SNAP_HOST
 
-    def model_disabled(self, mid):
-        return False
+    def model_disabled(self, mid, now=None):
+        """Return True if ``mid`` is currently in per-account model cooldown."""
+        raw = str(mid or "").strip().lower()
+        if not raw:
+            return False
+        canon = _canonical_model_key(raw)
+        if not canon:
+            return False
+        now = time.time() if now is None else now
+        with self._lock:
+            until = float(self.model_cooldowns.get(canon) or 0.0)
+            if until <= now:
+                self.model_cooldowns.pop(canon, None)
+                return False
+            return True
+
+    def note_model_error(self, mid, cooldown=MODEL_ERROR_COOLDOWN):
+        """Put a single model in cooldown on this account without cooling the whole account."""
+        raw = str(mid or "").strip().lower()
+        if not raw:
+            return
+        canon = _canonical_model_key(raw)
+        if not canon:
+            return
+        until = time.time() + max(1.0, float(cooldown or MODEL_ERROR_COOLDOWN))
+        with self._lock:
+            self.model_cooldowns[canon] = until
+
+    def clear_model_cooldown(self, mid=None):
+        """Clear one model's cooldown, or all model cooldowns when ``mid`` is None."""
+        with self._lock:
+            if mid is None:
+                if not self.model_cooldowns:
+                    return False
+                self.model_cooldowns.clear()
+                return True
+            raw = str(mid or "").strip().lower()
+            canon = _canonical_model_key(raw) if raw else ""
+            if canon and canon in self.model_cooldowns:
+                self.model_cooldowns.pop(canon, None)
+                return True
+            return False
+
+    def _snapshot_model_cooldowns(self):
+        with self._lock:
+            return dict(self.model_cooldowns)
 
     def is_cli_identity(self):
         return False
@@ -489,16 +704,34 @@ class CodeArtsAccount(object):
             return 0
         return max(0, exp - time.time())
 
+    def _missing_sts(self):
+        return not (
+            self.auth.get("cloud_dragon_token")
+            and self.auth.get("access_key_id")
+            and self.auth.get("secret_access_key")
+        )
+
     def expired(self):
+        if self._missing_sts():
+            return True
         exp = self.expires_at()
         return bool(exp and exp <= time.time())
 
     def expiring_soon(self, skew=REFRESH_SKEW):
+        if self._missing_sts():
+            return True
         exp = self.expires_at()
         return bool(exp and exp - time.time() <= skew)
 
     def update_auth(self, token):
         creds = token.get("credentials") or {}
+        next_rt = token.get("refresh_token") or self.auth.get("refresh_token") or ""
+        next_cid = (
+            token.get("client_id")
+            or client_id_from_refresh_token(next_rt)
+            or self.auth.get("client_id")
+            or CLIENT_ID
+        )
         self.auth.update({
             "user_id": token.get("user_id") or self.uid,
             "user_name": token.get("user_name") or self.nickname,
@@ -507,7 +740,8 @@ class CodeArtsAccount(object):
             "access_key_id": creds.get("access_key_id") or "",
             "secret_access_key": creds.get("secret_access_key") or "",
             "expiration": creds.get("expiration") or "",
-            "refresh_token": token.get("refresh_token") or self.auth.get("refresh_token") or "",
+            "refresh_token": next_rt,
+            "client_id": next_cid,
             "updated_at": int(time.time()),
         })
         self.auth = save_auth(self.pool.accounts_dir, self.auth)
@@ -516,12 +750,90 @@ class CodeArtsAccount(object):
             self.disabled_reason = ""
             self.last_error = ""
 
+    def known_remain(self):
+        """Return known remaining package credits, falling back to cached snapshot."""
+        info_total = ((self.info or {}).get("credits") or {}).get("total")
+        if isinstance(info_total, dict) and info_total.get("remain") is not None:
+            try:
+                return float(info_total["remain"])
+            except (TypeError, ValueError):
+                pass
+        cached = self.credits_cache
+        if isinstance(cached, dict) and cached.get("remain") is not None:
+            try:
+                return float(cached["remain"])
+            except (TypeError, ValueError):
+                pass
+        return None
+
+    def known_expiring(self):
+        """Return known credits expiring soon from account info or snapshot cache."""
+        info_total = ((self.info or {}).get("credits") or {}).get("total")
+        if isinstance(info_total, dict) and info_total.get("expiring") is not None:
+            try:
+                return float(info_total["expiring"])
+            except (TypeError, ValueError):
+                pass
+        cached = self.credits_cache
+        if isinstance(cached, dict) and cached.get("expiring") is not None:
+            try:
+                return float(cached["expiring"])
+            except (TypeError, ValueError):
+                pass
+        return None
+
+    def package_end_ts(self):
+        """Return package end timestamp (UTC+8 end-of-day for bare YYYY-MM-DD)."""
+        raw = (
+            (self.info or {}).get("end_date")
+            or (self.credits_cache.get("end_date") if isinstance(self.credits_cache, dict) else "")
+            or ""
+        )
+        text = str(raw).strip()
+        if not text:
+            return None
+        # Bare YYYY-MM-DD must be checked BEFORE _parse_expiration(), because Python 3.11+
+        # datetime.fromisoformat("YYYY-MM-DD") returns midnight 00:00:00 instead of 23:59:59+08:00.
+        try:
+            import datetime
+            tz_bj = datetime.timezone(datetime.timedelta(hours=8))
+            if len(text) == 10 and text[4] == "-" and text[7] == "-":
+                day = datetime.date.fromisoformat(text)
+                return datetime.datetime(
+                    day.year, day.month, day.day, 23, 59, 59, tzinfo=tz_bj).timestamp()
+            dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=tz_bj)
+            return dt.timestamp()
+        except Exception:
+            ts = _parse_expiration(text)
+            return ts if ts else None
+
     # ---- 状态快照 ----
     def view(self):
         now = time.time()
-        cooling = (not self.disabled) and now < self.cool_until
-        reason = self.disabled_reason or self.last_error
-        info = self.info or {}
+        with self._lock:
+            disabled = bool(self.disabled)
+            disabled_reason = self.disabled_reason
+            cool_until = float(self.cool_until or 0.0)
+            err_count = int(self.err_count or 0)
+            last_error = self.last_error
+            active_concurrent = int(self.active_concurrent or 0)
+            max_concurrent = int(self.max_concurrent or 0)
+            proxy_slot = self.proxy_slot
+            proxy = self.proxy
+            note = self.note
+            tasks_enabled = bool(self.tasks_enabled)
+            checkin = self.checkin
+            info = self.info or {}
+            cached = dict(self.credits_cache) if isinstance(self.credits_cache, dict) else {}
+            model_snap = dict(self.model_cooldowns)
+            has_rt = bool(str(self.auth.get("refresh_token") or "").strip())
+            token_exp_ts = _parse_expiration(self.auth.get("expiration"))
+            token_rem_secs = self.token_remaining()
+            token_is_expired = self.expired()
+        cooling = (not disabled) and now < cool_until
+        reason = disabled_reason or last_error
         credit_total = ((info.get("credits") or {}).get("total") or {})
         credits = None
         if credit_total:
@@ -534,6 +846,47 @@ class CodeArtsAccount(object):
                 "package": info.get("package_name") or "",
                 "end_date": info.get("end_date") or "",
             }
+        elif cached and cached.get("remain") is not None:
+            credits = {
+                "remain": float(cached.get("remain") or 0),
+                "amount": float(cached.get("amount") or 0),
+                "used": float(cached.get("used") or 0),
+                "expiring": float(cached.get("expiring") or 0),
+                "unit": "credit",
+                "package": str(cached.get("package") or ""),
+                "end_date": str(cached.get("end_date") or ""),
+            }
+        cooldown_for = int(max(1, cool_until - now)) if cooling else 0
+        cool_until_ts = cool_until if cooling else 0.0
+        last_cool_until_ts = (
+            cool_until
+            if ((not disabled) and (not cooling) and cool_until > 0
+                and cool_until <= now and err_count == 0)
+            else 0.0
+        )
+        recovered_at = (
+            wb_time.strftime("%Y-%m-%dT%H:%M:%S", wb_time.localtime(cool_until))
+            if last_cool_until_ts else ""
+        )
+        model_cooldowns = {}
+        model_cooldown_list = []
+        for k, v in sorted(model_snap.items()):
+            if v > now:
+                rem_s = int(max(1, v - now))
+                model_cooldowns[k] = rem_s
+                model_cooldown_list.append({
+                    "model": k,
+                    "remaining": rem_s,
+                    "expires_at": float(v),
+                })
+        end_ts = self.package_end_ts()
+        if isinstance(credits, dict) and end_ts is not None:
+            credits["days_left"] = round((end_ts - now) / 86400.0, 2)
+        reserve_blocked = bool(
+            (not disabled) and self.pool is not None
+            and self.pool._reserve_blocked(self, "")
+        )
+        token_expired = bool(token_is_expired and not has_rt)
         return {
             "name": self.name,
             "uid": self.uid,
@@ -541,26 +894,35 @@ class CodeArtsAccount(object):
             "user_name": self.nickname,
             "default_model": "",
             "credits": credits,
-            "package": info.get("package_name") or "",
-            "checkin": self.checkin,
-            "disabled": self.disabled,
+            "package": info.get("package_name") or str(cached.get("package") or ""),
+            "checkin": checkin,
+            "disabled": disabled,
             "cooling": cooling,
-            "until": (wb_time.strftime("%Y-%m-%dT%H:%M:%S", wb_time.localtime(self.cool_until))
+            "cooldown_for": cooldown_for,
+            "cool_until_ts": cool_until_ts,
+            "last_cool_until_ts": last_cool_until_ts,
+            "recovered_at": recovered_at,
+            "until": (wb_time.strftime("%Y-%m-%dT%H:%M:%S", wb_time.localtime(cool_until))
                       if cooling else ""),
-            "err_count": self.err_count,
+            "err_count": err_count,
+            "err_threshold": ERR_THRESHOLD,
+            "reserve_blocked": reserve_blocked,
+            "token_expired": token_expired,
             "reason": reason,
-            "last_error": self.last_error,
-            "active_concurrent": self.active_concurrent,
-            "max_concurrent": self.max_concurrent,
-            "token_remaining": _fmt_duration(self.token_remaining()),
+            "last_error": last_error,
+            "active_concurrent": active_concurrent,
+            "max_concurrent": max_concurrent,
+            "token_remaining": _fmt_duration(token_rem_secs),
             "expires_at": (wb_time.strftime("%Y-%m-%dT%H:%M:%S",
-                                            wb_time.localtime(self.expires_at()))
-                           if self.expires_at() else ""),
+                                            wb_time.localtime(token_exp_ts))
+                           if token_exp_ts else ""),
             "models": len(self.models),
-            "proxy_slot": self.proxy_slot,
-            "proxy": self.proxy,
-            "note": self.note,
-            "tasks_enabled": bool(self.tasks_enabled),
+            "model_cooldowns": model_cooldowns,
+            "model_cooldown_list": model_cooldown_list,
+            "proxy_slot": proxy_slot,
+            "proxy": proxy,
+            "note": note,
+            "tasks_enabled": tasks_enabled,
         }
 
     def healthy(self, now=None):
@@ -597,7 +959,10 @@ class CodeArtsAccount(object):
         return any(str(m.get("id") or "").lower() == mid for m in self.models)
 
     def is_benefit(self, model):
-        return bool(self.model_benefit.get(str(model or "").lower()))
+        key = str(model or "").strip().lower()
+        if not key:
+            return False
+        return bool(self.model_benefit.get(key)) or _learned_benefit_has(key)
 
 
 # ---------------------------------------------------------------------------
@@ -615,7 +980,28 @@ class CodeArtsPool(object):
         # 并发名额归还时唤醒等待中的请求。用独立的 Condition（不挂在
         # `_lock` 上）避免 `release()` 在持有账号锁时再去抢池锁。
         self._release_cond = threading.Condition()
+        self.affinity = wb_accounts.SessionAffinity(
+            ttl=CORE_SESSION_TTL_DEFAULT * 60, max_entries=5000, history=3)
+        self._core_size = int(self.config.get("core_pool_size", CORE_POOL_SIZE_DEFAULT) or 0)
+        self._core_max_sessions = int(
+            self.config.get("core_max_sessions", CORE_MAX_SESSIONS_DEFAULT) or 0)
+        self._core_ttl_seconds = max(
+            60, int(self.config.get("core_session_ttl_minutes", CORE_SESSION_TTL_DEFAULT) or 30) * 60)
+        self._reserve_credits = float(self.config.get("reserve_credits", 0.0) or 0.0)
+        self._core_slots = {}
+        self._core_draining = {}
+        self._exclusive_owners = {}
+        self._core_cursor = 0
+        self._core_budget = threading.local()
+        self._core_promotions = 0
+        self._core_evictions = 0
+        self._core_drops = deque(maxlen=20)
+        self._core_dirty = False
+        self._core_dirty_seq = 0
+        self._credits_dirty = False
+        self._state_write_lock = threading.Lock()
         self.load()
+        self.apply_core_pool(config=self.config)
 
     # ---- 持久化 ----
     def load(self):
@@ -643,6 +1029,15 @@ class CodeArtsPool(object):
             acct.tasks_enabled = bool(entry.get("tasks_enabled", True))
             if isinstance(entry.get("checkin"), dict):
                 acct.checkin = entry["checkin"]
+            if isinstance(entry.get("credits_cache"), dict):
+                acct.credits_cache = dict(entry["credits_cache"])
+                try:
+                    rem = acct.credits_cache.get("remain")
+                    acct._credits_persisted_remain = None if rem is None else float(rem)
+                except (TypeError, ValueError):
+                    acct._credits_persisted_remain = None
+                acct._credits_persisted_at = float(
+                    acct.credits_cache.get("fetched_at") or 0.0)
             accounts.append(acct)
         with self._lock:
             self.accounts = accounts
@@ -664,26 +1059,66 @@ class CodeArtsPool(object):
         return out
 
     def save_state(self):
-        items = []
+        with self._state_write_lock:
+            now = time.time()
+            with self._lock:
+                accounts = list(self.accounts)
+            items = []
+            persisted = []
+            for acct in accounts:
+                with acct._lock:
+                    row = {
+                        "name": acct.uid,
+                        "err_count": acct.err_count,
+                        "cool_until": acct.cool_until,
+                        "disabled": acct.disabled,
+                        "manual_disabled": bool(acct.manual_disabled),
+                        "reason": acct.disabled_reason,
+                        "last_error": acct.last_error,
+                        "checkin": acct.checkin,
+                        "note": acct.note,
+                        "tasks_enabled": bool(acct.tasks_enabled),
+                    }
+                    cache_copy = dict(acct.credits_cache) if isinstance(acct.credits_cache, dict) else None
+                if cache_copy is not None:
+                    row["credits_cache"] = cache_copy
+                    rem = cache_copy.get("remain")
+                    try:
+                        persisted.append((acct, None if rem is None else float(rem)))
+                    except (TypeError, ValueError):
+                        pass
+                items.append(row)
+            try:
+                _atomic_write(self.state_file, items)
+            except Exception:
+                return False
+            with self._lock:
+                self._credits_dirty = False
+            for acct, rem in persisted:
+                acct._credits_persisted_remain = rem
+                acct._credits_persisted_at = now
+            return True
+
+    def maybe_persist_credits(self, acct, force=False):
+        """节流落盘账号积分缓存，避免每次对话请求全量重写 state.json。"""
+        rem = acct.known_remain()
+        if rem is None:
+            return
         with self._lock:
-            accounts = list(self.accounts)
-        for acct in accounts:
-            items.append({
-                "name": acct.uid,
-                "err_count": acct.err_count,
-                "cool_until": acct.cool_until,
-                "disabled": acct.disabled,
-                "manual_disabled": bool(acct.manual_disabled),
-                "reason": acct.disabled_reason,
-                "last_error": acct.last_error,
-                "checkin": acct.checkin,
-                "note": acct.note,
-                "tasks_enabled": bool(acct.tasks_enabled),
-            })
-        try:
-            _atomic_write(self.state_file, items)
-        except Exception:
-            pass
+            self._credits_dirty = True
+        now = time.time()
+        last_rem = acct._credits_persisted_remain
+        last_at = acct._credits_persisted_at or 0.0
+        if (force or last_rem is None
+                or abs(rem - last_rem) >= CREDITS_CACHE_MIN_DELTA
+                or (now - last_at) >= CREDITS_CACHE_MIN_INTERVAL):
+            self.save_state()
+
+    def flush_dirty_credits(self):
+        with self._lock:
+            dirty = bool(self._credits_dirty)
+        if dirty:
+            self.save_state()
 
     # ---- 查询 ----
     def get(self, uid):
@@ -694,9 +1129,29 @@ class CodeArtsPool(object):
         return None
 
     def list(self):
+        now = time.time()
         with self._lock:
             accounts = list(self.accounts)
-        return [acct.view() for acct in sorted(accounts, key=lambda a: a.uid)]
+            self._cleanup_exclusive_locked(accounts, now=now)
+            core_size = int(self._core_size or 0)
+            max_sessions = int(self._core_max_sessions or 0)
+            core_uids = {u for uids in self._core_slots.values() for u in uids}
+            draining_uids = {u for dset in self._core_draining.values() for u in dset}
+            exclusive_uids = set(self._exclusive_owners.keys())
+        ordered = sorted(accounts, key=lambda a: a.uid)
+        uids = [a.uid for a in ordered if a.uid]
+        counts = self.affinity.primary_counts(uids, now=now) if uids else {}
+        rows = []
+        for acct in ordered:
+            row = acct.view()
+            uid = acct.uid
+            row["active_sessions"] = int(counts.get(uid, 0))
+            row["max_sessions"] = max_sessions if core_size > 0 else 0
+            row["in_core"] = bool(core_size > 0 and uid in core_uids)
+            row["core_draining"] = bool(core_size > 0 and uid in draining_uids)
+            row["exclusive"] = bool(uid in exclusive_uids)
+            rows.append(row)
+        return rows
 
     def apply_proxy_slots(self, slots=None):
         """Re-resolve every account's runtime `proxy` from its bound slot.
@@ -754,7 +1209,9 @@ class CodeArtsPool(object):
                         existing.last_error = ""
                         existing.err_count = 0
                         existing.cool_until = 0
-                    existing.models_fetched_at = 0
+                    with existing._models_lock:
+                        existing.models_fetched_at = 0
+                        existing._models_generation += 1
                     self.accounts[index] = existing
                     self.save_state()
                     self.apply_proxy_slots()
@@ -770,6 +1227,7 @@ class CodeArtsPool(object):
             return False
         with self._lock:
             self.accounts = [a for a in self.accounts if a.uid != uid]
+            self._prune_core_uid_locked(uid, "removed")
         delete_auth(self.accounts_dir, uid)
         self.save_state()
         return True
@@ -778,12 +1236,14 @@ class CodeArtsPool(object):
         acct = self.get(uid)
         if acct is None:
             return False
-        acct.disabled = False
-        acct.disabled_reason = ""
-        acct.manual_disabled = False
-        acct.last_error = ""
-        acct.err_count = 0
-        acct.cool_until = 0
+        with acct._lock:
+            acct.disabled = False
+            acct.disabled_reason = ""
+            acct.manual_disabled = False
+            acct.last_error = ""
+            acct.err_count = 0
+            acct.cool_until = 0
+        acct.clear_model_cooldown()
         self.save_state()
         return True
 
@@ -791,10 +1251,13 @@ class CodeArtsPool(object):
         acct = self.get(uid)
         if acct is None:
             return False
-        acct.disabled = True
-        acct.disabled_reason = reason
-        acct.manual_disabled = True
-        acct.last_error = reason
+        with acct._lock:
+            acct.disabled = True
+            acct.disabled_reason = reason
+            acct.manual_disabled = True
+            acct.last_error = reason
+        with self._lock:
+            self._prune_core_uid_locked(uid, "disabled")
         self.save_state()
         return True
 
@@ -802,8 +1265,11 @@ class CodeArtsPool(object):
         acct = self.get(uid)
         if acct is None:
             return False
-        acct.cool_until = 0
-        acct.err_count = 0
+        with acct._lock:
+            acct.cool_until = 0
+            acct.err_count = 0
+            acct.last_error = ""
+        acct.clear_model_cooldown()
         self.save_state()
         return True
 
@@ -823,41 +1289,886 @@ class CodeArtsPool(object):
         self.save_state()
         return True
 
-    # ---- 调度 ----
-    def pick(self, model="", session_key=None, exclude=None, allowed_accounts=None):
-        """按「能服务该模型 + 健康 + 并发未满」选一个账号。"""
-        exclude = set(exclude or ())
+    # ---- 核心池管理与调度 ----
+    def apply_core_pool(self, size=None, max_sessions=None,
+                        ttl_minutes=None, reserve_credits=None, config=None):
+        """同步 CodeArts 独立核心池参数及滑动租约 TTL。"""
+        cfg = config if isinstance(config, dict) else self.config
+        if size is None:
+            size = cfg.get("core_pool_size", CORE_POOL_SIZE_DEFAULT)
+        if max_sessions is None:
+            max_sessions = cfg.get("core_max_sessions", CORE_MAX_SESSIONS_DEFAULT)
+        if ttl_minutes is None:
+            ttl_minutes = cfg.get("core_session_ttl_minutes", CORE_SESSION_TTL_DEFAULT)
+        if reserve_credits is None:
+            reserve_credits = cfg.get("reserve_credits", 0.0)
+        size = max(0, int(size or 0))
+        max_sessions = max(0, int(max_sessions or 0))
+        ttl_seconds = max(60, int(ttl_minutes or 30) * 60)
+        reserve = max(0.0, float(reserve_credits or 0.0))
+        expected_ttl = 7200 if size <= 0 else ttl_seconds
+        with self._lock:
+            unchanged = (
+                self._core_size == size
+                and self._core_max_sessions == max_sessions
+                and self._core_ttl_seconds == ttl_seconds
+                and self._reserve_credits == reserve
+                and self.affinity.ttl == expected_ttl
+                and (size > 0 or not self._core_slots)
+            )
+            if not unchanged:
+                self._core_size = size
+                self._core_max_sessions = max_sessions
+                self._core_ttl_seconds = ttl_seconds
+                self._reserve_credits = reserve
+                if size <= 0:
+                    if self._core_slots:
+                        self._mark_dirty_locked()
+                    self._core_slots = {}
+                    self._core_draining = {}
+                    self.affinity.set_ttl(7200)
+                else:
+                    self.affinity.set_ttl(ttl_seconds)
+        return {
+            "core_pool_size": size,
+            "core_max_sessions": max_sessions,
+            "core_session_ttl_minutes": ttl_seconds // 60,
+            "reserve_credits": reserve,
+        }
+
+    @contextlib.contextmanager
+    def promotion_budget(self, limit=2):
+        """Limit standby-account promotions within one request retry loop."""
+        prev = getattr(self._core_budget, "remaining", None)
+        self._core_budget.remaining = [max(0, int(limit))] if limit is not None else None
+        try:
+            yield
+        finally:
+            self._core_budget.remaining = prev
+
+    def _append_core_event_locked(self, kind, detail=""):
+        self._core_drops.append({
+            "at": int(time.time()),
+            "kind": str(kind or ""),
+            "detail": str(detail or "")[:120],
+        })
+
+    def _mark_dirty_locked(self):
+        self._core_dirty = True
+        self._core_dirty_seq += 1
+
+    def _prune_core_uid_locked(self, uid, reason=""):
+        changed = False
+        for key, uids in list(self._core_slots.items()):
+            if uid in uids:
+                new_uids = [u for u in uids if u != uid]
+                if new_uids:
+                    self._core_slots[key] = new_uids
+                else:
+                    self._core_slots.pop(key, None)
+                changed = True
+                if reason:
+                    self._append_core_event_locked(reason, uid[:8])
+        for dset in self._core_draining.values():
+            dset.discard(uid)
+        if uid in self._exclusive_owners:
+            self._exclusive_owners.pop(uid, None)
+            changed = True
+        if changed:
+            self._mark_dirty_locked()
+
+    def _cleanup_exclusive_locked(self, accounts=None, now=None):
+        if not self._exclusive_owners:
+            return
+        now = time.time() if now is None else now
+        acct_list = self.accounts if accounts is None else accounts
+        valid_uids = {a.uid for a in acct_list if a.uid and not a.disabled}
+        removed = False
+        for uid, owner_key in list(self._exclusive_owners.items()):
+            if uid not in valid_uids or not owner_key or self.affinity.peek(owner_key, now=now) != uid:
+                self._exclusive_owners.pop(uid, None)
+                removed = True
+        if removed:
+            self._mark_dirty_locked()
+
+    def _exclusive_owner_locked(self, uid, now=None):
+        owner_key = self._exclusive_owners.get(uid)
+        if not owner_key:
+            return None
+        if self.affinity.peek(owner_key, now=now) != uid:
+            self._exclusive_owners.pop(uid, None)
+            self._mark_dirty_locked()
+            return None
+        return owner_key
+
+    def _is_exclusive_blocked_locked(self, uid, session_key, now=None):
+        owner = self._exclusive_owner_locked(uid, now=now)
+        return bool(owner and owner != session_key)
+
+    def _can_allocate_exclusive_locked(self, global_healthy_count, session_key=None,
+                                       scoped_healthy_uids=None):
+        already_owns_any = bool(
+            session_key and any(o == session_key for o in self._exclusive_owners.values())
+        )
+        global_max = int(global_healthy_count or 0) // 2
+        if global_max <= 0:
+            return False
+        effective_global = len(self._exclusive_owners) - (1 if already_owns_any else 0)
+        if effective_global >= global_max:
+            return False
+        if scoped_healthy_uids is not None:
+            scoped_set = set(scoped_healthy_uids)
+            scoped_max = len(scoped_set) // 2
+            if scoped_max <= 0:
+                return False
+            scoped_excl = sum(
+                1 for u, o in self._exclusive_owners.items()
+                if u in scoped_set and o != session_key
+            )
+            if scoped_excl >= scoped_max:
+                return False
+        return True
+
+    def _mark_exclusive_locked(self, uid, session_key):
+        if not uid or not session_key:
+            return
+        for other_uid, other_owner in list(self._exclusive_owners.items()):
+            if other_owner == session_key and other_uid != uid:
+                self._exclusive_owners.pop(other_uid, None)
+        self._exclusive_owners[uid] = session_key
+        # 专属号不占用共享核心基座名额，立刻从 _core_slots / _core_draining 剥离，
+        # 让共享核心基座可立即补齐槽位；老会话续约 Step 0 查 eligible_by_uid，不影响缓存命中。
+        for slot_k, uids in list(self._core_slots.items()):
+            if uid in uids:
+                new_uids = [u for u in uids if u != uid]
+                if new_uids:
+                    self._core_slots[slot_k] = new_uids
+                else:
+                    self._core_slots.pop(slot_k, None)
+        for dset in self._core_draining.values():
+            dset.discard(uid)
+        self._mark_dirty_locked()
+
+    def _try_exclusive_for_concurrent_locked(self, session_key, current_acct, eligible,
+                                             healthy_count, try_acquire, now,
+                                             core_uids=None, scoped_healthy_uids=None):
+        """并发会话专属隔离：单会话独占时原地升专属，多会话共享时迁入 0 会话空闲号。"""
+        if not session_key or current_acct is None:
+            return None
+        if wb_accounts.is_ephemeral_affinity_key(session_key):
+            return None
+        cur_owner = self._exclusive_owner_locked(current_acct.uid, now=now)
+        if cur_owner == session_key:
+            return None
+        cur_sessions = self.affinity.primary_counts([current_acct.uid], now=now).get(current_acct.uid, 0)
+        if cur_sessions <= 1:
+            if cur_owner is None and self._can_allocate_exclusive_locked(
+                    healthy_count, session_key=session_key,
+                    scoped_healthy_uids=scoped_healthy_uids):
+                self._mark_exclusive_locked(current_acct.uid, session_key)
+                self._append_core_event_locked("exclusive_inplace", current_acct.uid[:8])
+            return None
+        if not self._can_allocate_exclusive_locked(
+                healthy_count, session_key=session_key,
+                scoped_healthy_uids=scoped_healthy_uids):
+            return None
+        other_uids = [a.uid for a in eligible if a.uid and a.uid != current_acct.uid]
+        if not other_uids:
+            return None
+        counts = self.affinity.primary_counts(other_uids, now=now)
+        zero_candidates = [
+            a for a in eligible
+            if a.uid != current_acct.uid
+            and counts.get(a.uid, 0) == 0
+            and a.active_concurrent == 0
+            and self._exclusive_owner_locked(a.uid, now=now) is None
+        ]
+        if not zero_candidates:
+            return None
+        core_set = set(core_uids or ())
+        zero_candidates.sort(
+            key=lambda a: (1 if a.uid in core_set else 0, self._credit_sort_key(a))
+        )
+        for cand in zero_candidates:
+            if not try_acquire(cand):
+                continue
+            self.affinity.bind(session_key, cand.uid)
+            self._mark_exclusive_locked(cand.uid, session_key)
+            self._append_core_event_locked(
+                "exclusive_migrate", "%s->%s" % (current_acct.uid[:8], cand.uid[:8]))
+            return cand
+        return None
+
+    def _reserve_blocked(self, acct, model):
+        reserve = self._reserve_credits
+        if reserve <= 0.0 or acct.is_benefit(model):
+            return False
+        rem = acct.known_remain()
+        return rem is not None and rem <= reserve
+
+    def _core_account_spec(self, acct, now=None):
+        """Build unified core priority spec for a CodeArts account."""
+        now = time.time() if now is None else float(now)
+        rem = acct.known_remain()
+        expiring = acct.known_expiring()
+        end_ts = acct.package_end_ts()
+        soon_threshold = now + EXPIRING_WINDOW_DAYS_DEFAULT * 86400.0
+        has_expiring_amount = expiring is not None and expiring > 0
+        not_expired = (end_ts is None or end_ts >= now)
+        ending_soon = end_ts is not None and now <= end_ts <= soon_threshold
+        in_expiring = bool(not_expired and (has_expiring_amount or ending_soon))
+        exp_days = (max(0.0, (end_ts - now) / 86400.0)
+                    if (end_ts is not None and end_ts >= now) else None)
+        return wb_accounts.build_core_priority_spec(
+            acct.uid,
+            remain=rem,
+            reserve=self._reserve_credits,
+            in_expiring=in_expiring,
+            expiring_days=exp_days,
+            expiring_remain=expiring,
+            is_pro=False,
+            weight=1,
+        )
+
+    @staticmethod
+    def _credit_sort_key(acct):
+        """临期积分优先（即将过期/7日内到期）→ 已知正积分降序 → 未知 None → 零/负积分垫底。"""
+        rem = acct.known_remain()
         now = time.time()
+        expiring = acct.known_expiring()
+        end_ts = acct.package_end_ts()
+        soon_threshold = now + EXPIRING_WINDOW_DAYS_DEFAULT * 86400.0
+        has_expiring_amount = expiring is not None and expiring > 0
+        not_expired = (end_ts is None or end_ts >= now)
+        ending_soon = end_ts is not None and now <= end_ts <= soon_threshold
+        exp_days = (max(0.0, (end_ts - now) / 86400.0)
+                    if (end_ts is not None and end_ts >= now) else None)
+        spec = wb_accounts.build_core_priority_spec(
+            acct.uid,
+            remain=rem,
+            reserve=0.0,
+            in_expiring=bool(not_expired and (has_expiring_amount or ending_soon)),
+            expiring_days=exp_days,
+            expiring_remain=expiring,
+        )
+        sk = spec["sort_key"]
+        return (sk[0], sk[1], sk[2], sk[3], acct.active_concurrent, acct.last_used or 0.0, acct.uid)
+
+    def _sync_core_slots_locked(self, slot_key, global_eligible, model, now):
+        """在持 `self._lock` 下原子维护节点级共享核心基座及软排空队列。"""
+        by_uid = {a.uid: a for a in global_eligible if a.uid}
+        size = int(self._core_size or 0)
+        if size <= 0:
+            return [], set()
+        raw_prev_uids = list(self._core_slots.get(slot_key, ()))
+        had_prev = bool(raw_prev_uids)
+        prev_uids = [u for u in raw_prev_uids if self._exclusive_owner_locked(u, now=now) is None]
+        prev_set = set(prev_uids)
+
+        specs = {uid: self._core_account_spec(acct, now=now) for uid, acct in by_uid.items()}
+        standby_specs = sorted(
+            (specs[uid] for uid in by_uid
+             if uid not in prev_set and self._exclusive_owner_locked(uid, now=now) is None),
+            key=lambda s: s["sort_key"],
+        )
+
+        all_uids = list(dict.fromkeys(prev_uids + [s["uid"] for s in standby_specs]))
+        counts = self.affinity.primary_counts(all_uids, now=now) if all_uids else {}
+        budget = getattr(self._core_budget, "remaining", None)
+        fill_limit = budget[0] if (had_prev and budget is not None) else None
+        max_rotations = 0 if (budget is not None and budget[0] <= 0) else 1
+        allow_rotate = wb_accounts.core_idle_rotate_enabled()
+        min_diff, min_ratio = wb_accounts.core_rotate_thresholds()
+
+        kept, draining, events, gap_filled, rotated_count = wb_accounts.reconcile_core_working_set(
+            prev_uids,
+            by_uid,
+            standby_specs,
+            spec_fn=lambda u: specs[u],
+            idle_fn=lambda u: counts.get(u, 0) == 0 and by_uid[u].active_concurrent == 0,
+            has_lease_fn=lambda u: counts.get(u, 0) > 0 or by_uid[u].active_concurrent > 0,
+            size=size,
+            fill_limit=fill_limit,
+            allow_rotate=allow_rotate,
+            min_pro_slots=0,
+            max_rotations=max_rotations,
+            min_diff=min_diff,
+            min_ratio=min_ratio,
+        )
+        if had_prev and budget is not None and (gap_filled + rotated_count) > 0:
+            budget[0] = max(0, budget[0] - gap_filled - rotated_count)
+
+        if kept:
+            self._core_slots[slot_key] = list(kept)
+        else:
+            self._core_slots.pop(slot_key, None)
+        self._core_draining[slot_key] = set(draining)
+        if kept != raw_prev_uids:
+            self._mark_dirty_locked()
+
+        for kind, detail in events:
+            if kind == "drop_unhealthy":
+                self._append_core_event_locked("drop_unhealthy", detail)
+            else:
+                if kind == "rotate_idle" or (kind == "promote_fill" and had_prev):
+                    self._core_promotions += 1
+                    self._mark_dirty_locked()
+                self._append_core_event_locked(kind, detail)
+        return kept, set(draining)
+
+    def _plan_and_commit_core(self, candidate_accts, session_key, max_sessions,
+                              inflight_keys, now, allow_evict, try_acquire,
+                              release_on_mismatch):
+        """先规划选号并校验并发名额，再提交 SessionAffinity，避免绑定到满并发号。"""
+        local = list(candidate_accts)
+        while local:
+            uid, will_evict = self.affinity.plan_core_slot(
+                session_key, [a.uid for a in local],
+                max_sessions=max_sessions, inflight_keys=inflight_keys,
+                allow_evict=allow_evict, now=now)
+            if not uid:
+                return None, None
+            if not allow_evict and will_evict:
+                return None, None
+            acct = next((a for a in local if a.uid == uid), None)
+            if acct is None:
+                return None, None
+            if not try_acquire(acct):
+                local = [a for a in local if a.uid != uid]
+                continue
+            real_uid, evicted = self.affinity.acquire_core_slot(
+                session_key, [a.uid for a in local],
+                max_sessions=max_sessions, inflight_keys=inflight_keys,
+                allow_evict=allow_evict, now=now)
+            if real_uid == acct.uid:
+                return acct, evicted
+            release_on_mismatch(acct)
+            if real_uid:
+                real_acct = next((a for a in local if a.uid == real_uid), None)
+                if real_acct is not None and try_acquire(real_acct):
+                    return real_acct, evicted
+                self.affinity.demote(session_key, real_uid)
+                local = [a for a in local if a.uid not in (uid, real_uid)]
+            else:
+                local = [a for a in local if a.uid != uid]
+        return None, None
+
+    def _has_busy_candidate(self, accounts, model, exclude, allowed_accounts, now,
+                            session_key=None):
+        return any(
+            a.uid not in exclude
+            and (allowed_accounts is None or a.uid in allowed_accounts)
+            and a.healthy(now)
+            and not a.model_disabled(model, now=now)
+            and not self._reserve_blocked(a, model)
+            and not self._is_exclusive_blocked_locked(a.uid, session_key, now=now)
+            and a.active_concurrent >= a.max_concurrent
+            for a in accounts
+        )
+
+    def _pick_core_locked(self, accounts, model="", session_key=None, exclude=None,
+                          allowed_accounts=None, inflight_keys=None, now=None,
+                          acquire_slot=False, session_concurrent=False):
+        now = time.time() if now is None else now
+        exclude = set(exclude or ())
+        self._cleanup_exclusive_locked(accounts, now=now)
+        try_acquire = (self.acquire if acquire_slot
+                       else lambda a: a.active_concurrent < a.max_concurrent)
+        release_unused = (self.release if acquire_slot else (lambda _a: None))
+
+        # 共享核心基座过滤：保留账号级健康号（权益/付费与单模型局部冷却在下方按请求模型投影隔离）
+        global_base = [
+            a for a in accounts
+            if a.healthy(now)
+            and (not self._reserve_blocked(a, "")
+                 or a.is_benefit(model)
+                 or any(a.is_benefit(m.get("id")) for m in (a.models or ())))
+        ]
+        if not global_base:
+            return None, False
+
+        slot_key = ("codearts", "", "")
+        core_uids, draining_set = self._sync_core_slots_locked(
+            slot_key, global_base, model, now)
+
+        filtered = [a for a in global_base
+                    if a.uid not in exclude
+                    and not a.model_disabled(model, now=now)
+                    and not self._reserve_blocked(a, model)
+                    and not self._is_exclusive_blocked_locked(a.uid, session_key, now=now)
+                    and (allowed_accounts is None or a.uid in allowed_accounts)]
+        filtered_capable = [a for a in filtered if a.has_model(model)]
+        eligible = filtered_capable or filtered
+        if not eligible:
+            return None, False
+        eligible_by_uid = {a.uid: a for a in eligible}
+        max_sessions = int(self._core_max_sessions or 0)
+
+        # 0. 老会话续约检查：先无副作用 peek 读取，避免 msgstat-* 迁离 draining 时误延长旧绑定 TTL。
+        if session_key:
+            existing_uid = self.affinity.peek(session_key, now=now)
+            if existing_uid and existing_uid in eligible_by_uid:
+                if existing_uid not in draining_set or not wb_accounts.is_ephemeral_affinity_key(session_key):
+                    acct = eligible_by_uid[existing_uid]
+                    if session_concurrent:
+                        scoped_healthy = (
+                            [a.uid for a in global_base if a.uid in allowed_accounts]
+                            if allowed_accounts is not None else None
+                        )
+                        migrated = self._try_exclusive_for_concurrent_locked(
+                            session_key, acct, eligible, len(global_base), try_acquire, now,
+                            core_uids=core_uids, scoped_healthy_uids=scoped_healthy)
+                        if migrated is not None:
+                            return migrated, False
+                    self.affinity.get(session_key)
+                    if not try_acquire(acct):
+                        return None, True
+                    return acct, False
+
+        scoped_core = [u for u in core_uids if u in eligible_by_uid]
+        # 1. 若 Key 白名单与全局核心基座无交集，穿透到白名单高积分 + 亲和调度
+        if allowed_accounts is not None and not scoped_core:
+            runnable = sorted(
+                (a for a in eligible if a.active_concurrent < a.max_concurrent),
+                key=self._credit_sort_key,
+            )
+            if not session_key:
+                for cand in runnable:
+                    if try_acquire(cand):
+                        return cand, False
+                return None, self._has_busy_candidate(
+                    accounts, model, exclude, allowed_accounts, now, session_key=session_key)
+            acct, evicted = self._plan_and_commit_core(
+                runnable, session_key, max_sessions, inflight_keys, now,
+                allow_evict=True, try_acquire=try_acquire,
+                release_on_mismatch=release_unused)
+            if acct is not None:
+                if evicted:
+                    ev_uid = evicted[1] if isinstance(evicted, (list, tuple)) and len(evicted) >= 2 else evicted
+                    self._core_evictions += 1
+                    self._mark_dirty_locked()
+                    self._append_core_event_locked("evict", "%s" % str(ev_uid)[:8])
+                return acct, False
+            if runnable:
+                counts = self.affinity.primary_counts([a.uid for a in runnable], now=now)
+                ordered = sorted(
+                    runnable,
+                    key=lambda a: (counts.get(a.uid, 0), a.active_concurrent, self._credit_sort_key(a)),
+                )
+                for chosen in ordered:
+                    if try_acquire(chosen):
+                        self.affinity.bind(session_key, chosen.uid)
+                        return chosen, False
+            return None, self._has_busy_candidate(
+                accounts, model, exclude, allowed_accounts, now, session_key=session_key)
+
+        core_set = set(core_uids)
+        runnable_core_accts = [
+            eligible_by_uid[u] for u in scoped_core
+            if eligible_by_uid[u].active_concurrent < eligible_by_uid[u].max_concurrent
+        ]
+        runnable_active_core = [a for a in runnable_core_accts if a.uid not in draining_set]
+        runnable_draining_core = [a for a in runnable_core_accts if a.uid in draining_set]
+        if runnable_active_core:
+            c_pos = self._core_cursor % len(runnable_active_core)
+            rotated_active = runnable_active_core[c_pos:] + runnable_active_core[:c_pos]
+        else:
+            rotated_active = []
+        if runnable_draining_core:
+            d_pos = self._core_cursor % len(runnable_draining_core)
+            rotated_draining = runnable_draining_core[d_pos:] + runnable_draining_core[:d_pos]
+        else:
+            rotated_draining = []
+        standbys = sorted(
+            (a for a in eligible
+             if a.uid not in core_set and a.active_concurrent < a.max_concurrent),
+            key=self._credit_sort_key,
+        )
+        if not session_key:
+            pool_no_key = rotated_active or rotated_draining
+            rank_idx = {a.uid: idx for idx, a in enumerate(pool_no_key)}
+            ordered_no_key = sorted(
+                pool_no_key,
+                key=lambda a: (a.active_concurrent, rank_idx.get(a.uid, 0), a.uid),
+            ) + standbys
+            for cand in ordered_no_key:
+                if try_acquire(cand):
+                    if cand.uid in rank_idx and rotated_active:
+                        self._core_cursor = (self._core_cursor + 1) % max(1, len(runnable_active_core))
+                    return cand, False
+            return None, self._has_busy_candidate(
+                accounts, model, exclude, allowed_accounts, now, session_key=session_key)
+
+        # Level 1: 在活跃核心基座（非 draining）内按游标均摊不驱逐占槽
+        if rotated_active:
+            acct, _ = self._plan_and_commit_core(
+                rotated_active, session_key, max_sessions, inflight_keys,
+                now, allow_evict=False, try_acquire=try_acquire,
+                release_on_mismatch=release_unused)
+            if acct is not None:
+                self._core_cursor = (self._core_cursor + 1) % max(1, len(runnable_active_core))
+                return acct, False
+
+        # Level 2: active_core 全满或不可用时，先复用 draining_core 内健康兼容号（守住单 IP）
+        if rotated_draining:
+            acct, _ = self._plan_and_commit_core(
+                rotated_draining, session_key, max_sessions, inflight_keys,
+                now, allow_evict=False, try_acquire=try_acquire,
+                release_on_mismatch=release_unused)
+            if acct is not None:
+                return acct, False
+
+        # 若核心基座尚有未达 max_sessions 的号只是瞬时并发满，排队等并发释放而非盲目扩容号池
+        if scoped_core:
+            core_counts = (
+                self.affinity.primary_counts(scoped_core, now=now)
+                if max_sessions > 0 else {}
+            )
+            if any(
+                eligible_by_uid[u].active_concurrent >= eligible_by_uid[u].max_concurrent
+                and (max_sessions <= 0 or core_counts.get(u, 0) < max_sessions)
+                for u in scoped_core
+            ):
+                return None, True
+
+        # Level 3: 核心基座均满或全被当前模型隔离：按高优顺序受控扩容 1 个兼容备用号
+        budget = getattr(self._core_budget, "remaining", None)
+        if budget is None or budget[0] > 0:
+            for extra in standbys:
+                planned_uid, will_evict = self.affinity.plan_core_slot(
+                    session_key, [extra.uid], max_sessions=max_sessions,
+                    inflight_keys=inflight_keys, allow_evict=False, now=now)
+                if planned_uid != extra.uid or will_evict:
+                    continue
+                if not try_acquire(extra):
+                    continue
+                chosen_uid, _ = self.affinity.acquire_core_slot(
+                    session_key, [extra.uid], max_sessions=max_sessions,
+                    inflight_keys=inflight_keys, allow_evict=False, now=now)
+                if chosen_uid != extra.uid:
+                    release_unused(extra)
+                    continue
+                rem = extra.known_remain()
+                cur = list(self._core_slots.get(slot_key, ()))
+                if extra.uid not in cur:
+                    cur.append(extra.uid)
+                    self._core_slots[slot_key] = cur
+                    self._core_promotions += 1
+                    self._mark_dirty_locked()
+                    self._append_core_event_locked(
+                        "scale_out",
+                        "%s (remain=%s)" % (extra.uid[:8], "-" if rem is None else round(rem, 2)))
+                if budget is not None:
+                    budget[0] = max(0, budget[0] - 1)
+                return extra, False
+
+        # Level 4a: 核心内驱逐最早到期的非在飞租约
+        evict_pool = rotated_active + rotated_draining
+        if evict_pool:
+            acct, evicted = self._plan_and_commit_core(
+                evict_pool, session_key, max_sessions, inflight_keys,
+                now, allow_evict=True, try_acquire=try_acquire,
+                release_on_mismatch=release_unused)
+            if acct is not None:
+                if evicted:
+                    ev_uid = evicted[1] if isinstance(evicted, (list, tuple)) and len(evicted) >= 2 else evicted
+                    self._core_evictions += 1
+                    self._mark_dirty_locked()
+                    self._append_core_event_locked("evict", "%s" % str(ev_uid)[:8])
+                if runnable_active_core:
+                    self._core_cursor = (self._core_cursor + 1) % max(1, len(runnable_active_core))
+                return acct, False
+
+        # Level 4b: 全在飞(full_inflight)兜底：只要有健康可并发号绝不返回假性不可用
+        runnable_all = rotated_active + rotated_draining + standbys
+        if runnable_all:
+            counts = self.affinity.primary_counts([a.uid for a in runnable_all], now=now)
+            ordered = sorted(
+                runnable_all,
+                key=lambda a: (counts.get(a.uid, 0), a.active_concurrent, self._credit_sort_key(a)),
+            )
+            for chosen in ordered:
+                if try_acquire(chosen):
+                    self.affinity.bind(session_key, chosen.uid)
+                    return chosen, False
+        return None, self._has_busy_candidate(
+            accounts, model, exclude, allowed_accounts, now, session_key=session_key)
+
+    def _pick_legacy_locked(self, accounts, model="", session_key=None, exclude=None,
+                            allowed_accounts=None, now=None, acquire_slot=False,
+                            session_concurrent=False):
+        now = time.time() if now is None else now
+        exclude = set(exclude or ())
+        self._cleanup_exclusive_locked(accounts, now=now)
+        try_acquire = (self.acquire if acquire_slot
+                       else lambda a: a.active_concurrent < a.max_concurrent)
+        healthy_all = [a for a in accounts if a.healthy(now)]
+        eligible_legacy = [
+            a for a in healthy_all
+            if a.uid not in exclude
+            and (allowed_accounts is None or a.uid in allowed_accounts)
+            and not a.model_disabled(model, now=now)
+            and not self._reserve_blocked(a, model)
+            and not self._is_exclusive_blocked_locked(a.uid, session_key, now=now)
+        ]
+        capable_legacy = [a for a in eligible_legacy if a.has_model(model)]
+        eligible_pool = capable_legacy or eligible_legacy
+        if session_key:
+            uid = self.affinity.peek(session_key, now=now)
+            if uid and uid not in exclude and (allowed_accounts is None or uid in allowed_accounts):
+                acct = next((a for a in eligible_pool if a.uid == uid), None)
+                if acct and acct.has_model(model):
+                    if session_concurrent:
+                        scoped_healthy = (
+                            [a.uid for a in healthy_all if a.uid in allowed_accounts]
+                            if allowed_accounts is not None else None
+                        )
+                        migrated = self._try_exclusive_for_concurrent_locked(
+                            session_key, acct, eligible_pool, len(healthy_all), try_acquire, now,
+                            core_uids=None, scoped_healthy_uids=scoped_healthy)
+                        if migrated is not None:
+                            return migrated, False
+                    self.affinity.get(session_key)
+                    if try_acquire(acct):
+                        return acct, False
+                    return None, True
+        candidates = [a for a in eligible_pool if a.active_concurrent < a.max_concurrent]
+        pool = sorted(
+            candidates,
+            key=lambda a: (a.active_concurrent, self._credit_sort_key(a)),
+        )
+        for acct in pool:
+            if try_acquire(acct):
+                return acct, False
+        return None, self._has_busy_candidate(
+            accounts, model, exclude, allowed_accounts, now, session_key=session_key)
+
+    def _pick_internal(self, model="", session_key=None, exclude=None,
+                       allowed_accounts=None, inflight_keys=None, acquire_slot=False,
+                       session_concurrent=False):
+        now = time.time()
+        is_concurrent = bool(session_concurrent() if callable(session_concurrent) else session_concurrent)
         with self._lock:
             accounts = list(self.accounts)
-        # 会话粘性：同一段对话优先回到上次的账号。
-        if session_key:
-            uid = self._affinity.get(session_key)
-            if uid and uid not in exclude and (allowed_accounts is None or uid in allowed_accounts):
-                acct = self.get(uid)
-                if acct and acct.healthy(now) and acct.has_model(model) \
-                        and acct.active_concurrent < acct.max_concurrent:
-                    return acct
-        candidates = [a for a in accounts
-                      if a.uid not in exclude and (allowed_accounts is None or a.uid in allowed_accounts) and a.healthy(now)
-                      and a.active_concurrent < a.max_concurrent]
-        capable = [a for a in candidates if a.has_model(model)]
-        pool = capable or candidates
-        if not pool:
-            return None
-        pool.sort(key=lambda a: (a.active_concurrent, a.last_used or 0))
-        return pool[0]
+            core_size = int(self._core_size or 0)
+            if core_size > 0:
+                return self._pick_core_locked(
+                    accounts, model=model, session_key=session_key,
+                    exclude=exclude, allowed_accounts=allowed_accounts,
+                    inflight_keys=inflight_keys, now=now,
+                    acquire_slot=acquire_slot,
+                    session_concurrent=is_concurrent)
+            return self._pick_legacy_locked(
+                accounts, model=model, session_key=session_key,
+                exclude=exclude, allowed_accounts=allowed_accounts,
+                now=now, acquire_slot=acquire_slot,
+                session_concurrent=is_concurrent)
 
-    _affinity = {}
+    def pick(self, model="", session_key=None, exclude=None,
+             allowed_accounts=None, inflight_keys=None, session_concurrent=False):
+        """按核心池(若启用)或最小并发轮询选一个可用账号。"""
+        acct, _has_busy = self._pick_internal(
+            model=model, session_key=session_key, exclude=exclude,
+            allowed_accounts=allowed_accounts, inflight_keys=inflight_keys,
+            acquire_slot=False, session_concurrent=session_concurrent)
+        return acct
+
+    def pick_and_acquire(self, model="", session_key=None, exclude=None,
+                         allowed_accounts=None, inflight_keys=None,
+                         session_concurrent=False):
+        """原子选号并占位，同时返回 `(acct, has_busy)` 消除并发竞态与 TOCTOU。"""
+        return self._pick_internal(
+            model=model, session_key=session_key, exclude=exclude,
+            allowed_accounts=allowed_accounts, inflight_keys=inflight_keys,
+            acquire_slot=True, session_concurrent=session_concurrent)
 
     def bind_session(self, session_key, uid):
         if not session_key or not uid:
             return
-        self._affinity[session_key] = uid
-        if len(self._affinity) > 4096:
-            # 简单上限：丢掉最早插入的一批。
-            for key in list(self._affinity)[:1024]:
-                self._affinity.pop(key, None)
+        self.affinity.bind(session_key, uid)
+
+    def replace_session_key(self, old_key, new_key, uid):
+        """原子迁移第 1 轮前缀键到第 2 轮稳定键，并同步迁移专属号归属。"""
+        if not old_key or not new_key or old_key == new_key or not uid:
+            return False
+        with self._lock:
+            replaced = self.affinity.replace_key(old_key, new_key, uid)
+            if replaced:
+                moved = False
+                for ex_uid, owner in list(self._exclusive_owners.items()):
+                    if owner == old_key:
+                        if ex_uid == uid:
+                            self._exclusive_owners[ex_uid] = new_key
+                        else:
+                            self._exclusive_owners.pop(ex_uid, None)
+                        moved = True
+                if moved:
+                    self._mark_dirty_locked()
+            return replaced
+
+    def demote_session(self, session_key, uid=None):
+        if not session_key:
+            return False
+        with self._lock:
+            for k, owner in list(self._exclusive_owners.items()):
+                if owner == session_key and (uid is None or k == uid):
+                    self._exclusive_owners.pop(k, None)
+                    self._mark_dirty_locked()
+        return self.affinity.demote(session_key, uid=uid)
+
+    def core_pool_status(self):
+        """返回 CodeArts 独立核心池只读观测视图。"""
+        now = time.time()
+        with self._lock:
+            self._cleanup_exclusive_locked(now=now)
+            size = int(self._core_size or 0)
+            max_sessions = int(self._core_max_sessions or 0)
+            ttl_min = max(1, int((self._core_ttl_seconds or 1800) // 60))
+            reserve = float(self._reserve_credits or 0.0)
+            slots_copy = {k: list(v) for k, v in self._core_slots.items() if v}
+            draining_copy = {k: set(v) for k, v in self._core_draining.items() if v}
+            exclusive_copy = dict(self._exclusive_owners)
+            by_uid = {a.uid: a for a in self.accounts if a.uid}
+            promotions = int(self._core_promotions or 0)
+            evictions = int(self._core_evictions or 0)
+            events = list(self._core_drops)
+        all_uids = list(dict.fromkeys(
+            [u for uids in slots_copy.values() for u in uids] + list(exclusive_copy.keys())
+        ))
+        counts = self.affinity.primary_counts(all_uids, now=now) if all_uids else {}
+        expiries = self.affinity.soonest_expiries(all_uids) if all_uids else {}
+        draining_all = sorted({u for dset in draining_copy.values() for u in dset if u in all_uids})
+        models = {}
+        for slot_key, uids in slots_copy.items():
+            label = slot_key[2] if len(slot_key) >= 3 and slot_key[2] else "default"
+            dset = draining_copy.get(slot_key, ())
+            models[label] = [
+                {
+                    "uid": uid,
+                    "remain": by_uid[uid].known_remain() if uid in by_uid else None,
+                    "sessions": counts.get(uid, 0),
+                    "max_sessions": max_sessions,
+                    "active_concurrent": by_uid[uid].active_concurrent if uid in by_uid else 0,
+                    "draining": uid in dset,
+                    "exclusive": uid in exclusive_copy,
+                    "soonest_ttl_sec": expiries.get(uid),
+                }
+                for uid in uids
+            ]
+        return {
+            "enabled": size > 0,
+            "core_pool_size": size,
+            "core_max_sessions": max_sessions,
+            "core_session_ttl_minutes": ttl_min,
+            "reserve_credits": reserve,
+            "promotions": promotions,
+            "evictions": evictions,
+            "draining_uids": draining_all,
+            "exclusive_accounts": len(exclusive_copy),
+            "exclusive_uids": sorted(exclusive_copy.keys()),
+            "models": models,
+            "recent_events": events,
+        }
+
+    def mark_core_state_dirty(self):
+        with self._lock:
+            self._mark_dirty_locked()
+        self.affinity.mark_dirty()
+
+    def export_core_state(self, force=False):
+        now = time.time()
+        with self._lock:
+            self._cleanup_exclusive_locked(now=now)
+            core_dirty = bool(self._core_dirty)
+            dirty_seq = self._core_dirty_seq
+            slots_list = [
+                [list(key), list(uids)]
+                for key, uids in self._core_slots.items() if uids
+            ]
+            exclusive_owners = dict(self._exclusive_owners)
+            promotions = int(self._core_promotions or 0)
+            evictions = int(self._core_evictions or 0)
+        bindings = self.affinity.export_state(force=(force or core_dirty))
+        if bindings is None and not force and not core_dirty:
+            return None
+        if bindings is None:
+            bindings = self.affinity.export_state(force=True) or {}
+        with self._lock:
+            if self._core_dirty_seq == dirty_seq:
+                self._core_dirty = False
+        return {
+            "version": 1,
+            "saved_at": round(time.time(), 2),
+            "core_promotions": promotions,
+            "core_evictions": evictions,
+            "core_slots": slots_list,
+            "exclusive_owners": exclusive_owners,
+            "bindings": bindings,
+        }
+
+    def restore_core_state(self, state):
+        if not isinstance(state, dict):
+            return {"restored_bindings": 0, "restored_slots": 0, "restored_exclusive": 0}
+        now = time.time()
+        with self._lock:
+            valid_map = {
+                a.uid: a for a in self.accounts
+                if a.uid and not a.disabled
+            }
+            valid_uids = set(valid_map.keys())
+        restored_bindings = self.affinity.import_state(
+            state.get("bindings"), valid_uids=valid_uids)
+        restored_slots = 0
+        restored_exclusive = 0
+        raw_slots = state.get("core_slots") or []
+        raw_exclusive = state.get("exclusive_owners")
+        with self._lock:
+            size = int(self._core_size or 0)
+            if size > 0 and isinstance(raw_slots, list):
+                merged = wb_accounts.merge_legacy_core_slots(
+                    raw_slots,
+                    base_key_fn=lambda _kp: ("codearts", "", ""),
+                    valid_uids=valid_uids,
+                    affinity=self.affinity,
+                    size=size,
+                    priority_key_fn=lambda u: self._core_account_spec(valid_map[u])["sort_key"],
+                )
+                for slot_key, cleaned in merged.items():
+                    if cleaned and slot_key not in self._core_slots:
+                        self._core_slots[slot_key] = cleaned
+                        restored_slots += 1
+            if isinstance(raw_exclusive, dict):
+                max_exclusive = len(valid_uids) // 2
+                existing_owners = set(self._exclusive_owners.values())
+                for uid, owner_key in raw_exclusive.items():
+                    if len(self._exclusive_owners) >= max_exclusive:
+                        break
+                    uid_s = str(uid or "").strip()
+                    key_s = str(owner_key or "").strip()
+                    if (uid_s in valid_uids
+                            and uid_s not in self._exclusive_owners
+                            and key_s
+                            and key_s not in existing_owners
+                            and self.affinity.peek(key_s, now=now) == uid_s):
+                        self._exclusive_owners[uid_s] = key_s
+                        existing_owners.add(key_s)
+                        restored_exclusive += 1
+                        for slot_k, uids in list(self._core_slots.items()):
+                            if uid_s in uids:
+                                new_uids = [u for u in uids if u != uid_s]
+                                if new_uids:
+                                    self._core_slots[slot_k] = new_uids
+                                else:
+                                    self._core_slots.pop(slot_k, None)
+            if self._core_promotions == 0 and isinstance(state.get("core_promotions"), int):
+                self._core_promotions = max(0, state["core_promotions"])
+            if self._core_evictions == 0 and isinstance(state.get("core_evictions"), int):
+                self._core_evictions = max(0, state["core_evictions"])
+        return {
+            "restored_bindings": restored_bindings,
+            "restored_slots": restored_slots,
+            "restored_exclusive": restored_exclusive,
+        }
 
     def acquire(self, acct):
         with acct._lock:
@@ -888,7 +2199,7 @@ class CodeArtsPool(object):
         with self._release_cond:
             return self._release_cond.wait(max(0.0, float(timeout)))
 
-    def busy_accounts(self, exclude=None, allowed_accounts=None):
+    def busy_accounts(self, exclude=None, allowed_accounts=None, model=""):
         """健康、允许使用、但并发名额已满的账号。
 
         用来区分「账号池是空的/全在冷却」和「账号都在忙」：只有后者值得
@@ -902,34 +2213,115 @@ class CodeArtsPool(object):
                 if acct.uid not in exclude
                 and (allowed_accounts is None or acct.uid in allowed_accounts)
                 and acct.healthy(now)
+                and not (model and acct.model_disabled(model, now=now))
+                and not (model and self._reserve_blocked(acct, model))
                 and acct.active_concurrent >= acct.max_concurrent]
 
-    def note_success(self, acct):
-        if acct.err_count or acct.cool_until or acct.last_error:
-            acct.err_count = 0
-            acct.cool_until = 0
-            acct.last_error = ""
+    def note_success(self, acct, model=None):
+        if model:
+            acct.clear_model_cooldown(model)
+        changed = False
+        with acct._lock:
+            if acct.err_count or acct.cool_until or acct.last_error:
+                acct.err_count = 0
+                acct.cool_until = 0
+                acct.last_error = ""
+                changed = True
+        if changed:
             self.save_state()
+
+    def note_model_error(self, acct, model, message="", cooldown=MODEL_ERROR_COOLDOWN):
+        """Isolate a single (account, model) failure without cooling the whole account."""
+        acct.note_model_error(model, cooldown=cooldown)
+
+    def exhaustion_summary(self, model="", exclude=None, allowed_accounts=None,
+                           now=None, session_key=None):
+        """Return structured breakdown explaining why no account could be picked."""
+        now = time.time() if now is None else now
+        exclude = set(exclude or ())
+        with self._lock:
+            accounts = list(self.accounts)
+            self._cleanup_exclusive_locked(accounts, now=now)
+            exclusive_map = dict(self._exclusive_owners)
+        counts = {
+            "total": 0, "healthy": 0, "disabled": 0, "cooling": 0,
+            "model_blocked": 0, "reserve_blocked": 0,
+            "exclusive_blocked": 0, "busy": 0, "excluded": 0,
+        }
+        for acct in accounts:
+            if allowed_accounts is not None and acct.uid not in allowed_accounts:
+                continue
+            counts["total"] += 1
+            owner = exclusive_map.get(acct.uid)
+            if acct.disabled:
+                counts["disabled"] += 1
+            elif now < acct.cool_until:
+                counts["cooling"] += 1
+            elif model and acct.model_disabled(model, now=now):
+                counts["model_blocked"] += 1
+            elif model and self._reserve_blocked(acct, model):
+                counts["reserve_blocked"] += 1
+            elif owner and owner != session_key:
+                counts["exclusive_blocked"] += 1
+            elif acct.uid in exclude:
+                counts["excluded"] += 1
+            elif acct.active_concurrent >= acct.max_concurrent:
+                counts["busy"] += 1
+            else:
+                counts["healthy"] += 1
+        return counts
 
     def note_error(self, acct, message, soft=False, terminal=False,
                    cooldown=None):
-        acct.last_error = str(message or "")[:200]
+        msg = str(message or "")[:200]
+        with acct._lock:
+            acct.last_error = msg
+            if terminal:
+                acct.disabled = True
+                acct.disabled_reason = msg
+            elif soft:
+                delay = SOFT_COOLDOWN if cooldown is None else max(0.0, float(cooldown))
+                acct.cool_until = time.time() + delay
+            else:
+                acct.err_count += 1
+                if acct.err_count >= ERR_THRESHOLD:
+                    acct.cool_until = time.time() + ERR_COOLDOWN
+                    acct.err_count = 0
         if terminal:
-            acct.disabled = True
-            acct.disabled_reason = acct.last_error
-        elif soft:
-            delay = SOFT_COOLDOWN if cooldown is None else max(0.0, float(cooldown))
-            acct.cool_until = time.time() + delay
-        else:
-            acct.err_count += 1
-            if acct.err_count >= ERR_THRESHOLD:
-                acct.cool_until = time.time() + ERR_COOLDOWN
-                acct.err_count = 0
+            with self._lock:
+                self._prune_core_uid_locked(acct.uid, "terminal_error")
         self.save_state()
 
 
 _POOLS = {}
 _POOLS_LOCK = threading.Lock()
+
+
+def _sync_live_pool_config(accounts_dir, cfg):
+    """配置写回后立刻把新参数同步到已存在的内存单例池。"""
+    key = os.path.abspath(str(accounts_dir or "."))
+    with _POOLS_LOCK:
+        pool = _POOLS.get(key)
+    if pool is None:
+        return
+    with pool._lock:
+        pool.config = dict(cfg)
+        for acct in list(pool.accounts):
+            acct.max_concurrent = cfg.get("max_concurrent", 1)
+        pool.apply_core_pool(config=cfg)
+
+
+def _flush_all_pool_states():
+    with _POOLS_LOCK:
+        pools = list(_POOLS.values())
+    for pool in pools:
+        try:
+            pool.flush_dirty_credits()
+        except Exception:
+            pass
+
+
+atexit.register(_flush_all_pool_states)
 
 
 def pool_for(accounts_dir, trigger_auto=True):
@@ -942,9 +2334,11 @@ def pool_for(accounts_dir, trigger_auto=True):
             pool = CodeArtsPool(accounts_dir, cfg)
             _POOLS[key] = pool
         else:
-            pool.config = cfg
-            for acct in pool.accounts:
-                acct.max_concurrent = cfg.get("max_concurrent", 1)
+            with pool._lock:
+                pool.config = cfg
+                for acct in list(pool.accounts):
+                    acct.max_concurrent = cfg.get("max_concurrent", 1)
+                pool.apply_core_pool(config=cfg)
     # 锁外触发：自动签到只做判断/记账，真正的领积分在后台线程里跑。
     if trigger_auto:
         _maybe_auto_checkin(pool)
@@ -954,9 +2348,16 @@ def pool_for(accounts_dir, trigger_auto=True):
 def invalidate_pool(accounts_dir=None):
     with _POOLS_LOCK:
         if accounts_dir is None:
+            pools = list(_POOLS.values())
             _POOLS.clear()
         else:
-            _POOLS.pop(os.path.abspath(str(accounts_dir)), None)
+            pool = _POOLS.pop(os.path.abspath(str(accounts_dir)), None)
+            pools = [pool] if pool is not None else []
+    for pool in pools:
+        try:
+            pool.flush_dirty_credits()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -989,6 +2390,9 @@ def _opener(proxy=""):
         return opener
 
 
+_DEFAULT_OPENER_FN = _opener
+
+
 def _error_text(raw):
     try:
         parsed = json.loads(raw.decode("utf-8", "replace"))
@@ -1005,24 +2409,124 @@ def _error_text(raw):
     return raw.decode("utf-8", "replace")[:500]
 
 
+_POOL_IDENTITY_CTX = threading.local()
+
+
+@contextlib.contextmanager
+def _with_pool_identity(uid):
+    """在当前调用线程内为 CodeArts 请求绑定稳定的账号连接池标识。"""
+    ident = str(uid or "").strip()
+    prev = getattr(_POOL_IDENTITY_CTX, "value", "")
+    if ident:
+        _POOL_IDENTITY_CTX.value = "codearts-uid:" + ident
+    try:
+        yield
+    finally:
+        _POOL_IDENTITY_CTX.value = prev
+
+
+def _dpop_jwk_identity(token):
+    try:
+        head_b64 = str(token or "").split(".", 1)[0]
+        if not head_b64:
+            return ""
+        raw = crypto.b64url_decode(head_b64)
+        header = json.loads(raw.decode("utf-8"))
+        jwk = header.get("jwk") if isinstance(header, dict) else None
+        if not isinstance(jwk, dict):
+            return ""
+        return "codearts-dpop:" + json.dumps(
+            {k: jwk.get(k) for k in ("kty", "crv", "x", "y")},
+            sort_keys=True, separators=(",", ":"))
+    except Exception:
+        return ""
+
+
+def _request_identity(headers=None, uid=""):
+    """从显式账号 / 线程上下文 / CodeArts 请求头派生稳定的连接池标识。
+
+    签名头 Authorization 每次请求都在变，若直接拿它做池键会次次 miss 并泄漏空闲槽位；
+    优先使用稳定的账号 uid（token 刷新后仍复用），其次回落 STS token / DPoP 公钥，
+    无任何账号凭据时返回空串走匿名池键，避免把多个有状态账号折叠成同一个键。
+    """
+    explicit_uid = str(uid or "").strip()
+    if explicit_uid:
+        return "codearts-uid:" + explicit_uid
+    ctx_ident = getattr(_POOL_IDENTITY_CTX, "value", "")
+    if ctx_ident:
+        return ctx_ident
+    pairs = headers.items() if hasattr(headers, "items") else (headers or ())
+    dpop_value = ""
+    for key, value in pairs:
+        lowered = str(key or "").strip().lower()
+        if lowered in ("x-security-token", "x-auth-token") and value:
+            return "codearts-tok:" + str(value)
+        if lowered == "dpop" and value and not dpop_value:
+            dpop_value = value
+    if dpop_value:
+        dpop_id = _dpop_jwk_identity(dpop_value)
+        if dpop_id:
+            return dpop_id
+    return ""
+
+
+def _open_url(req, timeout=30.0, proxy="", identity=None):
+    """优先经 wb_upstream_pool 复用 HTTP(S) 长连接；对齐 wb_accounts 的 TLS 桥 fail-closed。"""
+    proxy = str(proxy or "").strip()
+    if _opener is _DEFAULT_OPENER_FN:
+        target_is_https = str(req.full_url).lower().startswith("https://")
+        bridge_required = target_is_https and wb_upstream_pool.tls_bridge_required()
+        if bridge_required and not wb_upstream_pool.enabled():
+            raise CodeArtsUnavailable(
+                "连不上上游服务：TLS bridge requires WB_UPSTREAM_KEEPALIVE to be enabled")
+        if wb_upstream_pool.enabled():
+            ident = (identity if identity is not None
+                     else _request_identity(getattr(req, "headers", None)))
+            try:
+                return wb_upstream_pool.urlopen(
+                    req, timeout=timeout, proxy=proxy, identity=ident)
+            except wb_upstream_pool.PoolBypass:
+                if bridge_required:
+                    raise CodeArtsUnavailable(
+                        "连不上上游服务：TLS bridge cannot handle this proxy or redirect")
+    return _opener(proxy).open(req, timeout=timeout)
+
+
 def _http(method, url, headers=None, body=None, timeout=30.0, proxy=""):
     """发一个普通 HTTP 请求，返回 (status, raw_bytes)。"""
-    req = urllib.request.Request(url, data=body, headers=headers or {},
+    req_headers = dict(headers or {})
+    if not any(str(k or "").strip().lower() == "user-agent" for k in req_headers):
+        req_headers["User-Agent"] = CODEARTS_USER_AGENT
+    req = urllib.request.Request(url, data=body, headers=req_headers,
                                  method=method)
+    limit = ERROR_BODY_MAX * 4
     try:
-        with _opener(proxy).open(req, timeout=timeout) as resp:
-            return resp.status, resp.read(ERROR_BODY_MAX * 4)
+        with _open_url(req, timeout=timeout, proxy=proxy,
+                       identity=_request_identity(headers)) as resp:
+            raw = resp.read(limit)
+            if len(raw) >= limit:
+                # 仅探知是否被截断（剩余 1 字节若存在），未读完时连接池 close 会自动丢弃
+                if resp.read(1):
+                    raise CodeArtsError("上游响应体超过 %d 字节上限" % limit,
+                                        status=getattr(resp, "status", 502))
+            return resp.status, raw
     except urllib.error.HTTPError as exc:
         try:
             raw = exc.read(ERROR_BODY_MAX)
         except Exception:
             raw = b""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         return exc.code, raw
     except (urllib.error.URLError, socket.timeout, TimeoutError,
-            ConnectionError, OSError) as exc:
+            ConnectionError, OSError, http.client.HTTPException,
+            wb_upstream_pool.TlsBridgeUnavailable, ValueError, RuntimeError) as exc:
         reason = getattr(exc, "reason", None) or exc
         raise CodeArtsUnavailable(
-            "连不上华为云 CodeArts：%s - 请检查本机网络或代理。" % reason)
+            "连不上上游服务：%s - 请检查本机网络或代理。" % reason)
 
 
 def _json_http(method, url, headers=None, body=None, timeout=30.0, proxy=""):
@@ -1039,10 +2543,10 @@ def _json_http(method, url, headers=None, body=None, timeout=30.0, proxy=""):
             raise CodeArtsBadRequest(message, status=status)
         if status == 404:
             raise CodeArtsNotFound(message, status=status)
-        raise CodeArtsError("华为云返回 HTTP %s：%s" % (status, message),
+        raise CodeArtsError("上游返回 HTTP %s：%s" % (status, message),
                             status=status)
     if not isinstance(parsed, dict):
-        raise CodeArtsError("华为云返回了无法解析的响应：%s"
+        raise CodeArtsError("上游返回了无法解析的响应：%s"
                             % raw[:200].decode("utf-8", "replace"))
     return parsed
 
@@ -1102,25 +2606,37 @@ def refresh_token_for(auth, timeout=30.0, proxy=""):
     jwk = auth.get("dpop_private_key")
     if not isinstance(jwk, dict) or not jwk.get("d"):
         jwk = crypto.jwk_from_keypair(*crypto.generate_keypair())
+    refresh_tok = str(auth.get("refresh_token") or "")
+    resolved_cid = (
+        client_id_from_refresh_token(refresh_tok)
+        or str(auth.get("client_id") or "").strip()
+        or CLIENT_ID
+    )
     form = {
-        "client_id": str(auth.get("client_id") or CLIENT_ID),
+        "client_id": resolved_cid,
         "code_verifier": str(auth.get("code_verifier") or ""),
         "grant_type": "refresh_token",
-        "refresh_token": str(auth.get("refresh_token") or ""),
+        "refresh_token": refresh_tok,
     }
-    try:
-        return request_token(form, jwk, timeout, proxy)
-    except CodeArtsBadRequest as exc:
-        message = str(exc)
-        lowered = message.lower()
-        if ("invalid_grant" in lowered or "expiredrefreshtoken" in lowered
-                or "invaliddpopheader" in lowered
-                or "invalid client id" in lowered
-                or "has been used" in lowered):
-            raise CodeArtsAuthError(
-                "refresh_token 已失效或被拒，需要重新登录：%s" % message,
-                status=exc.status)
-        raise
+    with _with_pool_identity(auth.get("user_id") or ""):
+        try:
+            token = request_token(form, jwk, timeout, proxy)
+            token["client_id"] = (
+                client_id_from_refresh_token(token.get("refresh_token"))
+                or resolved_cid
+            )
+            return token
+        except CodeArtsBadRequest as exc:
+            message = str(exc)
+            lowered = message.lower()
+            if ("invalid_grant" in lowered or "expiredrefreshtoken" in lowered
+                    or "invaliddpopheader" in lowered
+                    or "invalid client id" in lowered
+                    or "has been used" in lowered):
+                raise CodeArtsAuthError(
+                    "refresh_token 已失效或被拒，需要重新登录：%s" % message,
+                    status=exc.status, permanent=True)
+            raise
 
 
 def poll_ticket(ticket_id, secret, timeout=30.0):
@@ -1149,8 +2665,9 @@ def signed_get(acct, url, headers=None, timeout=30.0, agent_type=""):
         base["Agent-Type"] = agent_type
     base.update(headers or {})
     signed = _signed_headers(acct, "GET", url, base, b"")
-    return _json_http("GET", url, signed, None, timeout,
-                      getattr(acct, "proxy", ""))
+    with _with_pool_identity(getattr(acct, "uid", "")):
+        return _json_http("GET", url, signed, None, timeout,
+                          getattr(acct, "proxy", ""))
 
 
 def signed_post(acct, url, payload, headers=None, timeout=30.0, agent_type=""):
@@ -1160,13 +2677,35 @@ def signed_post(acct, url, payload, headers=None, timeout=30.0, agent_type=""):
         base["Agent-Type"] = agent_type
     base.update(headers or {})
     signed = _signed_headers(acct, "POST", url, base, raw)
-    return _json_http("POST", url, signed, raw, timeout,
-                      getattr(acct, "proxy", ""))
+    with _with_pool_identity(getattr(acct, "uid", "")):
+        return _json_http("POST", url, signed, raw, timeout,
+                          getattr(acct, "proxy", ""))
 
 
 # ---------------------------------------------------------------------------
 # 模型目录
 # ---------------------------------------------------------------------------
+
+_STATIC_MODEL_ALIASES = {
+    "snap-chat": "GLM-5.2", "glm-5.2": "GLM-5.2",
+    "glm-5.1": "GLM-5.1", "glm-4.7": "GLM-4.7",
+    "qwen3-vl-235b": "Qwen3-VL-235B",
+    "qwen3.5-397b-a17b-vl": "Qwen3.5-397B-A17B-VL",
+    "qwen3.6-27b-vl": "Qwen3.6-27B-VL",
+}
+
+
+def _canonical_model_key(model):
+    """池级模型键规范化（合并大小写及 snap-chat -> glm-5.2 等别名）。"""
+    mid = str(model or "").strip()
+    if not mid:
+        return "default"
+    lower = mid.lower()
+    for seed in SEED_KNOWN_MODELS + SEED_BENEFIT_MODELS:
+        if seed.lower() == lower:
+            return seed.lower()
+    return _STATIC_MODEL_ALIASES.get(lower, mid).lower()
+
 
 def _canonical_model(acct, model):
     mid = str(model or "").strip()
@@ -1179,14 +2718,7 @@ def _canonical_model(acct, model):
     for seed in SEED_KNOWN_MODELS + SEED_BENEFIT_MODELS:
         if seed.lower() == lower:
             return seed
-    static = {
-        "snap-chat": "GLM-5.2", "glm-5.2": "GLM-5.2",
-        "glm-5.1": "GLM-5.1", "glm-4.7": "GLM-4.7",
-        "qwen3-vl-235b": "Qwen3-VL-235B",
-        "qwen3.5-397b-a17b-vl": "Qwen3.5-397B-A17B-VL",
-        "qwen3.6-27b-vl": "Qwen3.6-27B-VL",
-    }
-    return static.get(lower, mid)
+    return _STATIC_MODEL_ALIASES.get(lower, mid)
 
 
 #: CodeArts models known to read images even when a discovery source omits
@@ -1402,11 +2934,9 @@ def _fetch_benefit_models(acct, timeout, auto_claim=True):
     return out
 
 
-def fetch_models(acct, timeout=20.0, auto_claim=True):
-    """三路发现并写入账号目录；单路失败不影响其他路。
-
-    三路互不依赖，并行跑：最坏等待从「3 × timeout」降到「1 × timeout」。
-    """
+def _fetch_models_impl(acct, timeout=20.0, auto_claim=True,
+                       expected_generation=None):
+    """三路发现并原子写入账号目录；单路失败不影响其他路。"""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     sets = []
     errors = []
@@ -1428,35 +2958,107 @@ def fetch_models(acct, timeout=20.0, auto_claim=True):
             except Exception as exc:
                 errors.append("%s: %s" % (name, exc))
     merged = _merge_models(sets)
-    if not merged:
-        # 全失败：保留旧目录；没有旧目录就用种子。
-        if acct.models:
-            return acct.models
-        merged = _merge_models([("seed", [
-            {"id": mid, "name": mid,
-             "benefit": mid.lower() in {m.lower() for m in SEED_BENEFIT_MODELS},
-             "supports_images": _known_vision(mid)}
-            for mid in SEED_MODELS])])
-    acct.models = merged
-    acct.model_benefit = {str(m["id"]).lower(): bool(m.get("benefit"))
-                          for m in merged}
-    acct.models_fetched_at = time.time()
-    return merged
+    with acct._models_lock:
+        if (expected_generation is not None
+                and acct._models_generation != expected_generation):
+            return list(acct.models)
+        if not merged:
+            # 全失败：保留旧目录；没有旧目录就用种子。
+            if acct.models:
+                return list(acct.models)
+            merged = _merge_models([("seed", [
+                {"id": mid, "name": mid,
+                 "benefit": mid.lower() in {m.lower() for m in SEED_BENEFIT_MODELS},
+                 "supports_images": _known_vision(mid)}
+                for mid in SEED_MODELS])])
+        acct.models = merged
+        acct.model_benefit = {str(m["id"]).lower(): bool(m.get("benefit"))
+                              for m in merged}
+        acct.models_fetched_at = time.time()
+        return list(acct.models)
+
+
+def fetch_models(acct, timeout=20.0, auto_claim=True):
+    """三路发现并写入账号目录；单路失败不影响其他路。
+
+    三路互不依赖，并行跑：最坏等待从「3 × timeout」降到「1 × timeout」。
+    """
+    return _fetch_models_impl(acct, timeout=timeout, auto_claim=auto_claim)
+
+
+_DEFAULT_FETCH_MODELS_FN = fetch_models
+
+
+def _refresh_models_async(acct, timeout, auto_claim, expected_generation):
+    """SWR 后台刷新账号模型目录，失败时保留已有缓存绝不影响线上请求。"""
+    try:
+        with acct._models_lock:
+            if acct._models_generation != expected_generation:
+                return
+        try:
+            _ensure_token(acct)
+        except CodeArtsError:
+            pass
+        if fetch_models is _DEFAULT_FETCH_MODELS_FN:
+            _fetch_models_impl(acct, timeout=timeout, auto_claim=auto_claim,
+                               expected_generation=expected_generation)
+        else:
+            fetch_models(acct, timeout=timeout, auto_claim=auto_claim)
+    except Exception:  # noqa: BLE001 - 后台异步刷新不能抛未捕获异常
+        pass
+    finally:
+        with acct._models_lock:
+            acct._models_refreshing = False
 
 
 def ensure_models(acct, force=False, timeout=20.0):
     cfg = acct.pool.config
     ttl = float(cfg.get("models_ttl_seconds") or DEFAULTS["models_ttl_seconds"])
+    auto_claim = cfg.get("benefit_auto_claim", True)
+    now = time.time()
     with acct._models_lock:
-        age = time.time() - (acct.models_fetched_at or 0)
+        age = now - (acct.models_fetched_at or 0)
         if acct.models and not force and age < min(ttl, CATALOG_TTL):
-            return acct.models
+            return list(acct.models)
+        if acct.models and not force:
+            since_attempt = now - (acct._models_last_attempt_at or 0)
+            if (not acct._models_refreshing
+                    and since_attempt >= CATALOG_MIN_INTERVAL):
+                acct._models_refreshing = True
+                acct._models_last_attempt_at = now
+                gen = acct._models_generation
+                try:
+                    threading.Thread(
+                        target=_refresh_models_async,
+                        args=(acct, timeout, auto_claim, gen),
+                        name="codearts-models-swr",
+                        daemon=True,
+                    ).start()
+                except Exception:
+                    acct._models_refreshing = False
+            return list(acct.models)
+    with acct._models_fetch_lock:
+        with acct._models_lock:
+            now2 = time.time()
+            age2 = now2 - (acct.models_fetched_at or 0)
+            if not force and acct.models:
+                if age2 < min(ttl, CATALOG_TTL):
+                    return list(acct.models)
+                return list(acct.models)
+            if force:
+                acct._models_generation += 1
+            acct._models_last_attempt_at = now2
+            gen = acct._models_generation
         try:
-            return fetch_models(acct, timeout=timeout,
-                                auto_claim=cfg.get("benefit_auto_claim", True))
+            if fetch_models is _DEFAULT_FETCH_MODELS_FN:
+                return _fetch_models_impl(acct, timeout=timeout,
+                                          auto_claim=auto_claim,
+                                          expected_generation=gen)
+            return fetch_models(acct, timeout=timeout, auto_claim=auto_claim)
         except CodeArtsError:
-            if acct.models:
-                return acct.models
+            with acct._models_lock:
+                if acct.models:
+                    return list(acct.models)
             raise
 
 
@@ -1569,9 +3171,12 @@ def invalidate_models():
         pools = list(_POOLS.values())
     for pool in pools:
         for acct in pool.accounts:
-            acct.models = []
-            acct.model_benefit = {}
-            acct.models_fetched_at = 0
+            with acct._models_lock:
+                acct.models = []
+                acct.model_benefit = {}
+                acct.models_fetched_at = 0
+                acct._models_last_attempt_at = 0.0
+                acct._models_generation += 1
 
 
 def refresh_models(config):
@@ -1597,14 +3202,32 @@ def _valid_chat_id(value):
     return len(text) == 32 and all(c in "0123456789abcdefABCDEF" for c in text)
 
 
+def _extract_message_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for piece in content:
+            if isinstance(piece, str):
+                parts.append(piece)
+            elif isinstance(piece, dict):
+                txt = piece.get("text")
+                if txt is None:
+                    txt = piece.get("content")
+                if txt is not None:
+                    parts.append(str(txt))
+        return "".join(parts)
+    return ""
+
+
 def _derive_chat_id(session_key, messages):
     import hashlib
     if session_key:
         return hashlib.sha256(str(session_key).encode("utf-8")).hexdigest()[:32]
     for item in messages or ():
         if isinstance(item, dict) and item.get("role") == "user":
-            text = item.get("content")
-            if isinstance(text, str) and text:
+            text = _extract_message_text(item.get("content"))
+            if text:
                 return hashlib.sha256(("codearts:" + text).encode("utf-8")).hexdigest()[:32]
     return secrets.token_hex(16)
 
@@ -1691,7 +3314,8 @@ def build_chat_body(payload, session_key=None):
         raise CodeArtsBadRequest("request body must be a JSON object")
     from wb_proxy import (cleanup_orphan_tool_calls, merge_adjacent_tool_calls,
                           normalize_roles, normalize_tools,
-                          repack_tool_result_blocks)
+                          reorder_early_tool_results, repack_tool_result_blocks,
+                          strip_replay_boundaries)
     # 只发 Go 版 chatBodyV2 会发的字段；客户端多出来的采样/格式字段一律丢掉，
     # 避免华为网关对未知字段返回 400。
     allowed = {
@@ -1705,13 +3329,19 @@ def build_chat_body(payload, session_key=None):
     body = {str(k): v for k, v in payload.items() if str(k) in allowed}
     body["model"] = str(payload.get("model") or "GLM-5.2")
     effort_text = _requested_effort(payload)
-    allowed_efforts = REASONING_EFFORTS.get(body["model"].lower())
+    allowed_efforts = REASONING_EFFORTS.get(_canonical_model_key(body["model"]))
     if effort_text:
         if allowed_efforts and effort_text not in allowed_efforts:
-            if effort_text == "none" and "none" not in allowed_efforts:
+            if effort_text in ("off", "disabled", "false", "0"):
+                effort_text = "none" if "none" in allowed_efforts else allowed_efforts[0]
+            elif effort_text == "none" and "none" not in allowed_efforts:
                 # Always-thinking models cannot disable reasoning; use their
                 # first accepted level instead of failing the whole request.
                 effort_text = allowed_efforts[0]
+            elif effort_text == "medium" and "high" in allowed_efforts:
+                effort_text = "high"
+            elif effort_text == "minimal" and "low" in allowed_efforts:
+                effort_text = "low"
             else:
                 raise CodeArtsBadRequest(
                     "reasoning_effort must be one of %s for %s"
@@ -1729,11 +3359,12 @@ def build_chat_body(payload, session_key=None):
         flattened.append(message)
     messages = flattened
     messages, _ = merge_adjacent_tool_calls(messages)
+    messages, _ = reorder_early_tool_results(messages)
     messages, _ = repack_tool_result_blocks(messages)
     messages, _ = cleanup_orphan_tool_calls(messages)
     if not messages:
         raise CodeArtsBadRequest("messages is empty")
-    body["messages"] = messages
+    body["messages"] = strip_replay_boundaries(messages)
     # CodeArts builds its own chat body and therefore bypasses the generic
     # normalize_tools() pass. A client tool entry without a usable
     # ``function`` object (``{"type": "function"}``, a bare server tool such
@@ -1778,6 +3409,17 @@ def build_chat_body(payload, session_key=None):
     return body
 
 
+def refresh_chat_id(body, payload, session_key):
+    """在派生出 session_key 后同步刷新 body.chat_id 与 prompt_cache_key。"""
+    if not session_key or not isinstance(body, dict):
+        return
+    if _valid_chat_id((payload or {}).get("conversation_id")):
+        return
+    chat_id = _derive_chat_id(session_key, body.get("messages"))
+    body["chat_id"] = chat_id
+    body["prompt_cache_key"] = chat_id
+
+
 def _chat_headers(acct, chat_id, session_id, benefit):
     headers = {
         "Content-Type": "application/json",
@@ -1808,6 +3450,7 @@ class CodeArtsStream(object):
         self.pool = pool
         self._wb_billed_model = model
         self._pending = b""
+        self._pending_lines = deque()
         self._done = False
         self._finish_sent = False
         self._last_text = ""
@@ -1816,7 +3459,16 @@ class CodeArtsStream(object):
         self._credit_baseline = None
         self._credit_baseline_ready = False
         self._credit_finalized = False
+        self._credit_inflight_held = False
         self._last_credit_usage = None
+        self._closed = False
+        self._close_lock = threading.Lock()
+
+    def __del__(self):
+        try:
+            self._release_credit_inflight()
+        except Exception:
+            pass
 
     def __enter__(self):
         return self
@@ -1825,7 +3477,23 @@ class CodeArtsStream(object):
         self.close()
         return False
 
+    def abort_preflight(self):
+        """Close the raw response on preflight error without releasing pool slot."""
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            self.raw.close()
+        except Exception:
+            pass
+        self._release_credit_inflight()
+
     def close(self):
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
         try:
             self.raw.close()
         except Exception:
@@ -1834,6 +3502,29 @@ class CodeArtsStream(object):
             self.pool.release(self.acct)
         except Exception:
             pass
+
+    def _acquire_credit_inflight(self):
+        with self.acct._credit_state_lock:
+            if not self._credit_inflight_held:
+                self.acct._credit_inflight += 1
+                self._credit_inflight_held = True
+
+    def _release_credit_inflight(self):
+        acct = getattr(self, "acct", None)
+        if acct is None:
+            return
+        with acct._credit_state_lock:
+            if self._credit_inflight_held:
+                acct._credit_inflight = max(0, acct._credit_inflight - 1)
+                self._credit_inflight_held = False
+
+    def adopt_credit_baseline(self, source):
+        """Transfer pre-sampled baseline and inflight credit token from setup."""
+        self.seed_credit_baseline(source._credit_baseline)
+        with self.acct._credit_state_lock:
+            if source._credit_inflight_held and not self._credit_inflight_held:
+                source._credit_inflight_held = False
+                self._credit_inflight_held = True
 
     # ---- 积分结算 ----
     def seed_credit_baseline(self, used):
@@ -1846,19 +3537,56 @@ class CodeArtsStream(object):
             self._credit_baseline_ready = False
 
     def take_credit_baseline(self):
-        """Sample the account's cumulative used-credit counter before a POST."""
+        """Sample the account's cumulative used-credit counter before a POST.
+
+        Once ``_credit_settled_used`` has been established within
+        ``CREDIT_BASELINE_TTL``, reuse that in-memory high-water mark under a
+        nanosecond lock instead of blocking TTFT with a synchronous GET.
+        """
+        self._acquire_credit_inflight()
+        now = time.time()
+        with self.acct._credit_state_lock:
+            settled = self.acct._credit_settled_used
+            settled_age = now - (self.acct._credit_settled_at or 0.0)
+            if settled is not None and settled_age < CREDIT_BASELINE_TTL:
+                self.seed_credit_baseline(settled)
+                return settled
         with self.acct._credit_sample_lock:
+            now = time.time()
+            with self.acct._credit_state_lock:
+                settled = self.acct._credit_settled_used
+                settled_age = now - (self.acct._credit_settled_at or 0.0)
+                if settled is not None and settled_age < CREDIT_BASELINE_TTL:
+                    self.seed_credit_baseline(settled)
+                    return settled
             current = _sample_credit_used(self.acct)
             if current is not None:
-                settled = self.acct._credit_settled_used
-                # A package renewal can reset the counter. Only adopt the
-                # lower value when this request is alone; a stale sample while
-                # other requests are in flight must not erase their charges.
-                if (settled is None
-                        or (current < settled
-                            and self.acct.active_concurrent <= 1)):
-                    self.acct._credit_settled_used = current
-                    self.acct._credit_explicit_pending = 0.0
+                with self.acct._credit_state_lock:
+                    settled = self.acct._credit_settled_used
+                    latest_end = self.acct._credit_last_end_date or self.acct._credit_rollback_end_date or ""
+                    other_inflight = (
+                        self.acct._credit_inflight
+                        - (1 if self._credit_inflight_held else 0)
+                    ) > 0
+                    if settled is None or (current >= settled):
+                        now_ts = time.time()
+                        peak = self.acct._credit_rollback_peak
+                        prev_end = self.acct._credit_rollback_end_date or ""
+                        same_cycle = not latest_end or not prev_end or latest_end == prev_end
+                        if (peak is not None and same_cycle and current < peak
+                                and (now_ts - (self.acct._credit_rollback_at or 0.0)) <= CREDIT_ROLLBACK_GUARD_SECONDS):
+                            # Keep rollback peak intact across short dips so a quick bounce-back is not double-billed.
+                            pass
+                        else:
+                            self.acct._credit_rollback_peak = None
+                            if latest_end:
+                                self.acct._credit_rollback_end_date = latest_end
+                        self.acct._credit_settled_used = current
+                        self.acct._credit_settled_at = now_ts
+                        self.acct._credit_explicit_pending = 0.0
+                    elif not other_inflight:
+                        _record_credit_rollback(
+                            self.acct, settled, current, latest_end, time.time())
             self.seed_credit_baseline(current)
         return self._credit_baseline
 
@@ -1878,63 +3606,143 @@ class CodeArtsStream(object):
             return self._last_credit_usage
         self._credit_finalized = True
         self._last_credit_usage = usage
-        if not isinstance(usage, dict):
-            return usage
-        if not self._credit_baseline_ready or self._credit_baseline is None:
-            return usage
         try:
-            explicit_credit = float(usage.get("credit") or 0)
-        except (TypeError, ValueError):
-            explicit_credit = 0.0
-        if explicit_credit > 0:
-            # The upstream supplied the amount for this request. Keep it as
-            # the row value, but remember it until a cumulative sample proves
-            # the charge has landed. A snapshot taken before this request
-            # settles must not be mistaken for a post-charge total.
-            with self.acct._credit_sample_lock:
-                if self.acct._credit_settled_used is not None:
-                    self.acct._credit_explicit_pending += explicit_credit
-            return usage
-        try:
-            _ensure_token(self.acct)
-            with self.acct._credit_sample_lock:
-                info = fetch_account_info(self.acct, timeout=5.0)
-                total = ((info.get("credits") or {}).get("total") or {})
-                used = total.get("used")
-                if used is None:
-                    return usage
-                used = float(used)
-                settled = self.acct._credit_settled_used
-                if settled is None:
-                    settled = float(self._credit_baseline)
-                    self.acct._credit_settled_used = settled
-                if used < settled:
-                    # The counter can go backwards after a package renewal.
-                    # A later request's baseline will adopt the new range.
-                    return usage
-                unaccounted = used - settled
-                pending = self.acct._credit_explicit_pending
-                if unaccounted >= pending:
-                    delta = unaccounted - pending
-                    self.acct._credit_settled_used = used
-                    self.acct._credit_explicit_pending = 0.0
-                else:
-                    # This sample predates the explicit charge. Keep the
-                    # pending amount for the next request instead of charging
-                    # it to a request that has no upstream credit of its own.
-                    delta = unaccounted
-                    self.acct._credit_settled_used = used
-                if delta <= 0:
-                    return usage
-                usage = dict(usage)
-                usage["credit"] = round(delta, 4)
-                self._last_credit_usage = usage
+            if not isinstance(usage, dict):
                 return usage
+            if not self._credit_baseline_ready or self._credit_baseline is None:
+                return usage
+            try:
+                explicit_credit = float(usage.get("credit") or 0)
+            except (TypeError, ValueError):
+                explicit_credit = 0.0
+            if explicit_credit > 0:
+                # The upstream supplied the amount for this request. Keep it as
+                # the row value, but remember it until a cumulative sample proves
+                # the charge has landed. A snapshot taken before this request
+                # settles must not be mistaken for a post-charge total.
+                with self.acct._credit_sample_lock:
+                    with self.acct._credit_state_lock:
+                        if self.acct._credit_settled_used is not None:
+                            self.acct._credit_explicit_pending += explicit_credit
+                return usage
+            try:
+                _ensure_token(self.acct)
+                with self.acct._credit_sample_lock:
+                    info = fetch_account_info(
+                        self.acct, timeout=5.0, update_cache=False)
+                    with self.acct._credit_state_lock:
+                        settled = self.acct._credit_settled_used
+                        if settled is None:
+                            settled = float(self._credit_baseline)
+                            self.acct._credit_settled_used = settled
+                            self.acct._credit_settled_at = time.time()
+                        prev_end = self.acct._credit_rollback_end_date or ""
+                    used, end_date = _valid_credit_total_sample(
+                        self.acct, info, settled=settled, prev_end=prev_end)
+                    if used is None:
+                        return usage
+                    _apply_valid_credits_cache(self.acct, info)
+                    now_ts = time.time()
+                    with self.acct._credit_state_lock:
+                        if end_date:
+                            self.acct._credit_last_end_date = end_date
+                        settled = self.acct._credit_settled_used
+                        if settled is None:
+                            settled = float(self._credit_baseline)
+                            self.acct._credit_settled_used = settled
+                            self.acct._credit_settled_at = now_ts
+                        if used < settled:
+                            # The counter can go backwards after a package renewal.
+                            # Check independent credit inflight count (not active_concurrent,
+                            # which close() decrements before record_upstream_usage()).
+                            other_inflight = (
+                                self.acct._credit_inflight
+                                - (1 if self._credit_inflight_held else 0)
+                            ) > 0
+                            if not other_inflight:
+                                _record_credit_rollback(
+                                    self.acct, settled, used, end_date, now_ts)
+                            return usage
+                        peak = self.acct._credit_rollback_peak
+                        peak_end = getattr(self.acct, "_credit_rollback_end_date", "") or ""
+                        floor = settled
+                        if peak is not None:
+                            within_guard = (now_ts - (self.acct._credit_rollback_at or 0.0)) <= CREDIT_ROLLBACK_GUARD_SECONDS
+                            same_cycle = not end_date or not peak_end or end_date == peak_end
+                            if within_guard and same_cycle:
+                                # Keep floor at pre-rollback peak during the guard window so neither
+                                # lagged intermediate values (< peak) nor full bounce-backs (>= peak) double-bill.
+                                floor = max(settled, peak)
+                                if used >= peak:
+                                    self.acct._credit_rollback_peak = None
+                                    if end_date:
+                                        self.acct._credit_rollback_end_date = end_date
+                                else:
+                                    self.acct._credit_settled_used = max(settled, used)
+                                    self.acct._credit_settled_at = now_ts
+                                    return usage
+                            else:
+                                self.acct._credit_rollback_peak = None
+                                if end_date:
+                                    self.acct._credit_rollback_end_date = end_date
+                        elif end_date:
+                            self.acct._credit_rollback_end_date = end_date
+                        unaccounted = used - floor
+                        pending = self.acct._credit_explicit_pending
+                        if unaccounted >= pending:
+                            delta = unaccounted - pending
+                            self.acct._credit_settled_used = used
+                            self.acct._credit_settled_at = now_ts
+                            self.acct._credit_explicit_pending = 0.0
+                        else:
+                            # This sample predates the explicit charge. Keep the
+                            # pending amount for the next request instead of charging
+                            # it to a request that has no upstream credit of its own.
+                            delta = unaccounted
+                            self.acct._credit_settled_used = used
+                            self.acct._credit_settled_at = now_ts
+                    if delta <= 0:
+                        return usage
+                    usage = dict(usage)
+                    usage["credit"] = round(delta, 4)
+                    self._last_credit_usage = usage
+                    return usage
+            except Exception:
+                return usage
+        finally:
+            self._release_credit_inflight()
+
+    @staticmethod
+    def _is_role_only_frame(data):
+        """Return True if SSE JSON is only an initial assistant role prelude chunk."""
+        try:
+            payload = json.loads(data.decode("utf-8", "replace"))
         except Exception:
-            return usage
+            return False
+        if not isinstance(payload, dict):
+            return False
+        if payload.get("error_code") or payload.get("code") not in (None, "", 0, "0"):
+            return False
+        if "text" in payload or "output" in payload or "delta" in payload:
+            return False
+        if isinstance(payload.get("usage"), dict) and payload.get("usage"):
+            return False
+        choices = payload.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return False
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        if choice.get("finish_reason"):
+            return False
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            return False
+        if (delta.get("content") or delta.get("reasoning_content")
+                or delta.get("reasoning") or delta.get("tool_calls")):
+            return False
+        return True
 
     def preflight(self):
-        """读到首个 data 事件；HTTP 200 里内嵌的业务错误在这里抛出。"""
+        """缓冲纯 role 首包直至拿到实质内容或内嵌业务错误，确保前置可换号或回 4xx。"""
         while True:
             line = self.raw.readline()
             if not line:
@@ -1945,8 +3753,13 @@ class CodeArtsStream(object):
             data = stripped[5:].strip()
             if not data:
                 continue
-            self._pending = line if line.endswith(b"\n") else line + b"\n"
+            norm = line if line.endswith(b"\n") else line + b"\n"
+            self._pending_lines.append(norm)
+            if data == b"[DONE]":
+                return
             self._raise_embedded(data)
+            if self._is_role_only_frame(data) and len(self._pending_lines) < 64:
+                continue
             return
 
     def _raise_embedded(self, data):
@@ -1959,19 +3772,22 @@ class CodeArtsStream(object):
             return
         if not isinstance(payload, dict):
             return
-        code = payload.get("error_code") or payload.get("code")
+        err_obj = payload.get("error") if isinstance(payload.get("error"), dict) else None
+        code = (
+            payload.get("error_code")
+            or payload.get("code")
+            or (err_obj.get("code") or err_obj.get("error_code") if err_obj else None)
+        )
+        msg = (
+            payload.get("error_msg")
+            or (err_obj.get("message") or err_obj.get("error_msg") if err_obj else None)
+            or payload.get("message")
+            or (payload.get("error") if isinstance(payload.get("error"), str) else None)
+        )
         if code not in (None, "", 0, "0"):
-            message = str(payload.get("error_msg") or payload.get("message")
-                          or text)[:300]
-            lowered = message.lower()
-            if _is_credit_exhausted_message(message):
-                raise CodeArtsUpstreamError(
-                    message, status=429, code="CREDIT_EXHAUSTED")
-            if ("request param is invalid" in lowered
-                    or "request model is not multimodal" in lowered
-                    or "tool function cannot empty" in lowered):
-                raise CodeArtsBadRequest(message, status=400, code=str(code))
-            raise CodeArtsUpstreamError(message, code=str(code))
+            raise _classify_upstream_error(code, str(msg or text)[:300], status=None)
+        if msg and not payload.get("choices"):
+            raise _classify_upstream_error("", str(msg)[:300], status=None)
 
     def _chunk(self, delta, finish=None):
         payload = {
@@ -1999,7 +3815,9 @@ class CodeArtsStream(object):
 
     def __iter__(self):
         while not self._done:
-            if self._pending:
+            if self._pending_lines:
+                line = self._pending_lines.popleft()
+            elif self._pending:
                 line, self._pending = self._pending, b""
             else:
                 line = self.raw.readline()
@@ -2091,29 +3909,79 @@ class CodeArtsStream(object):
         yield b"data: [DONE]\n\n"
 
 
-def _ensure_token(acct):
-    if not acct.expiring_soon() and not acct.expired():
-        return
-    # refresh_token 是一次性的：同一账号并发刷新会让后一个请求拿到已消费的
-    # token。串行化，并在拿到锁后重新判断（前一个请求可能已经刷好了）。
+def _sync_account_auth_from_disk(acct):
+    """若磁盘上已有另一进程写入的新一代登录态，热同步回内存；同代旧文件不覆盖内存过期判定。"""
+    pool = getattr(acct, "pool", None)
+    accounts_dir = getattr(pool, "accounts_dir", None) if pool is not None else None
+    disk = load_auth_file(accounts_dir, acct.uid)
+    if not isinstance(disk, dict):
+        return False
+    disk_rt = str(disk.get("refresh_token") or "")
+    mem_rt = str(acct.auth.get("refresh_token") or "")
+    disk_ct = str(disk.get("cloud_dragon_token") or "")
+    mem_ct = str(acct.auth.get("cloud_dragon_token") or "")
+    disk_exp = _parse_expiration(disk.get("expiration"))
+    mem_exp = acct.expires_at()
+    disk_upd = int(disk.get("updated_at") or 0)
+    mem_upd = int(acct.auth.get("updated_at") or 0)
+    newer_generation = (
+        (disk_rt and disk_rt != mem_rt)
+        or (disk_ct and disk_ct != mem_ct and disk_exp > mem_exp)
+        or (disk_upd > mem_upd and disk_exp > mem_exp)
+    )
+    if newer_generation:
+        merged = dict(acct.auth)
+        merged.update(disk)
+        acct.auth = merged
+        return True
+    return False
+
+
+def _ensure_token(acct, force=False, min_force_age=FORCE_REFRESH_MIN_AGE):
+    """保证 STS Token 可用；返回是否实际换得/同步了新一代凭证。"""
+    if not force and not acct.expiring_soon() and not acct.expired():
+        return False
+    prior_ct = str(acct.auth.get("cloud_dragon_token") or "")
+    # refresh_token 为单次旋转一次性凭据：老一代在刷新后会立即作废。
+    # 先取进程内单账号锁，再取同账号跨进程文件锁并在锁内从磁盘重载最新 auth，
+    # 确保蓝绿 300s 重叠期内旧进程绝不会拿已消费的旧 refresh_token 重刷。
+    pool = getattr(acct, "pool", None)
+    accounts_dir = getattr(pool, "accounts_dir", None) if pool is not None else None
     with acct._refresh_lock:
-        if not acct.expiring_soon() and not acct.expired():
-            return
-        try:
-            token = refresh_token_for(acct.auth, proxy=acct.proxy)
-        except CodeArtsAuthError as exc:
-            acct.pool.note_error(acct, str(exc), terminal=True)
-            raise
-        except CodeArtsError:
-            if acct.expired():
+        if str(acct.auth.get("cloud_dragon_token") or "") != prior_ct and not acct.expired():
+            return True
+        with _account_file_lock(accounts_dir, acct.uid):
+            _sync_account_auth_from_disk(acct)
+            if str(acct.auth.get("cloud_dragon_token") or "") != prior_ct and not acct.expired():
+                return True
+            if not force and not acct.expiring_soon() and not acct.expired():
+                return False
+            if force and not acct.expired():
+                try:
+                    age = time.time() - float(acct.auth.get("updated_at") or 0)
+                except (TypeError, ValueError):
+                    age = min_force_age
+                if age < float(min_force_age or 0):
+                    return False
+            try:
+                token = refresh_token_for(acct.auth, proxy=acct.proxy)
+            except CodeArtsAuthError as exc:
+                exc.permanent = True
+                if pool is not None:
+                    pool.note_error(acct, str(exc), terminal=True)
                 raise
-            return
-        acct.update_auth(token)
+            except CodeArtsError:
+                if acct.expired() or force:
+                    raise
+                return False
+            acct.update_auth(token)
+            return True
 
 
 def _is_concurrency_message(message):
     text = str(message or "").lower()
     return ("并发会话" in text or "tm.00001041" in text
+            or "81111" in text
             or "concurrent session" in text or "maximum number of active"
             in text)
 
@@ -2126,12 +3994,80 @@ def _is_credit_exhausted_message(message):
     rotates instead of retrying the same zero-credit account forever.
     """
     text = str(message or "").lower()
-    return ("积分已耗尽" in text
+    return ("4291" in text
+            or "积分已耗尽" in text
             or "积分不足" in text
             or "credit exhausted" in text
             or "credits exhausted" in text
             or "insufficient credit" in text
             or "insufficient credits" in text)
+
+
+def _is_auth_gateway_message(code, message):
+    joined = (str(code or "") + " " + str(message or "")).lower()
+    return ("apig.0301" in joined or "decrypt token fail" in joined
+            or "apig.0602" in joined or "security token has expired" in joined)
+
+
+def _is_moderation_message(message):
+    text = str(message or "").lower()
+    return ("content_filter" in text or "moderation" in text
+            or "敏感词" in text or "安全审核" in text
+            or "内容审核" in text or "违规内容" in text)
+
+
+def _is_rate_limit_message(message):
+    text = str(message or "").lower()
+    return ("too many requests" in text
+            or "rate limit" in text
+            or "tokens per minute" in text
+            or "requests per minute" in text
+            or "tpm limit" in text
+            or "rpm limit" in text
+            or "quota exceeded" in text)
+
+
+def _classify_upstream_error(code, message, status=None):
+    """Map CodeArts HTTP / embedded SSE error codes into typed pool exceptions.
+
+    Order matters: credit exhaustion (`4291`) must precede generic `429`/TPM
+    checks, and model-scoped permissions (`002002009`, `4004.200`, `TM.000010051`)
+    must precede generic invalid-param/4xx errors so healthy sibling models on
+    the same account are never cooled.
+    """
+    code_str = str(code or "").strip()
+    joined = (code_str + " " + str(message or "")).lower()
+    if _is_credit_exhausted_message(code_str + " " + str(message or "")):
+        return CodeArtsUpstreamError(message, status=429, code="CREDIT_EXHAUSTED")
+    if status == 504 or "apig.0203" in joined or "backend timeout" in joined:
+        return CodeArtsGatewayTimeout(message, status=504, code=code_str or "APIG.0203")
+    if _is_auth_gateway_message(code_str, message):
+        return CodeArtsAuthError(message, status=401, code=code_str or "APIG.0301",
+                                 permanent=False)
+    if "4004.200" in joined or "benefit not found" in joined:
+        return CodeArtsModelError(message, status=400, code="InferHub.4004.200")
+    if "002002009" in joined or "not registered" in joined:
+        return CodeArtsModelError(message, status=404, code="002002009")
+    if ("tm.000010051" in joined or "无权调用该模型" in joined
+            or "无权调用" in joined or "no permission" in joined):
+        return CodeArtsModelError(message, status=403, code=code_str or "TM.000010051")
+    if ("001001005" in joined or "001001044" in joined or "001001020" in joined
+            or "request param is invalid" in joined
+            or "message role cannot empty" in joined
+            or "request model is not multimodal" in joined
+            or "tool function cannot empty" in joined
+            or "image_url.url field is unsafe" in joined
+            or _is_moderation_message(message)):
+        return CodeArtsBadRequest(message, status=400, code=code_str or str(status or 400))
+    if _is_concurrency_message(joined) or status == 429 or _is_rate_limit_message(joined):
+        return CodeArtsUpstreamError(
+            message, status=429,
+            code=code_str or ("TM.00001041" if _is_concurrency_message(joined) else "429"))
+    if status == 400:
+        return CodeArtsBadRequest(message, status=400, code=code_str or "400")
+    if status is not None and status >= 500:
+        return CodeArtsUnavailable("CodeArts 返回 HTTP %s：%s" % (status, message), status=status)
+    return CodeArtsUpstreamError(message, status=status, code=code_str or None)
 
 
 def _model_output_limit(acct, model):
@@ -2181,37 +4117,144 @@ def _clamp_output_tokens(acct, model, body):
         body[key] = limit
 
 
+CREDIT_ROLLBACK_GUARD_SECONDS = 300.0
+
+
+def _valid_credit_total_sample(acct, info, settled=None, prev_end=""):
+    """Extract validated cumulative used credits from fetch_account_info().
+
+    Rejects empty/unpopulated metric frames (amount <= 0 and used <= 0) and
+    transient 0.0 drops on the same package end_date when a non-zero prior
+    reading exists. Returns (used_float, end_date_str) or (None, "").
+    """
+    if not isinstance(info, dict):
+        return None, ""
+    total = ((info.get("credits") or {}).get("total") or {})
+    raw_used = total.get("used")
+    if raw_used is None:
+        return None, ""
+    try:
+        used = float(raw_used)
+    except (TypeError, ValueError):
+        return None, ""
+    raw_amount = total.get("amount")
+    if raw_amount is not None:
+        try:
+            if float(raw_amount) <= 0.0 and used <= 0.0:
+                return None, ""
+        except (TypeError, ValueError):
+            pass
+    end_date = str(info.get("end_date") or "")
+    cached = getattr(acct, "credits_cache", None)
+    if used <= 0.0:
+        if settled is not None and settled > 1.0:
+            if not prev_end or not end_date or prev_end == end_date:
+                return None, end_date
+        if isinstance(cached, dict):
+            try:
+                cached_used = float(cached.get("used") or 0.0)
+            except (TypeError, ValueError):
+                cached_used = 0.0
+            cached_end = str(cached.get("end_date") or "")
+            if cached_used > 1.0 and (not cached_end or not end_date or cached_end == end_date):
+                return None, end_date
+    return used, end_date
+
+
+def _apply_valid_credits_cache(acct, info):
+    """Persist validated credits snapshot to acct.credits_cache without trusting 0 glitches."""
+    if not isinstance(info, dict):
+        return
+    credits = info.get("credits") or {}
+    total = credits.get("total") or {}
+    if total.get("remain") is None:
+        return
+    try:
+        remain_val = float(total.get("remain") or 0)
+        amount_val = float(total.get("amount") or 0)
+        used_val = float(total.get("used") or 0)
+        expiring_val = float(total.get("expiring") or 0)
+    except (TypeError, ValueError):
+        return
+    if amount_val <= 0.0 and used_val <= 0.0:
+        return
+    end_date = str(info.get("end_date") or "")
+    cached = getattr(acct, "credits_cache", None)
+    if used_val <= 0.0 and isinstance(cached, dict):
+        try:
+            cached_used = float(cached.get("used") or 0.0)
+        except (TypeError, ValueError):
+            cached_used = 0.0
+        cached_end = str(cached.get("end_date") or "")
+        if cached_used > 1.0 and (not cached_end or not end_date or cached_end == end_date):
+            return
+    acct.credits_cache = {
+        "remain": remain_val,
+        "amount": amount_val,
+        "used": used_val,
+        "expiring": expiring_val,
+        "package": info.get("package_name") or "",
+        "end_date": end_date,
+        "fetched_at": acct.info_fetched_at or time.time(),
+    }
+    if getattr(acct, "pool", None) is not None:
+        acct.pool.maybe_persist_credits(acct)
+
+
+def _record_credit_rollback(acct, settled, used, end_date, now):
+    """Remember pre-rollback peak when cumulative counter temporarily dips on the same cycle."""
+    prev_end = getattr(acct, "_credit_rollback_end_date", "") or ""
+    if end_date and prev_end and prev_end != end_date:
+        acct._credit_rollback_peak = None
+        acct._credit_rollback_at = 0.0
+        acct._credit_rollback_end_date = end_date
+        acct._credit_settled_used = used
+        acct._credit_settled_at = now
+        acct._credit_explicit_pending = 0.0
+        return
+    existing_peak = acct._credit_rollback_peak
+    if existing_peak is not None and (now - (acct._credit_rollback_at or 0.0)) > CREDIT_ROLLBACK_GUARD_SECONDS:
+        existing_peak = None
+    peak = settled if existing_peak is None else max(settled, existing_peak)
+    acct._credit_rollback_peak = peak
+    acct._credit_rollback_at = now
+    if end_date:
+        acct._credit_rollback_end_date = end_date
+    acct._credit_settled_used = used
+    acct._credit_settled_at = now
+    acct._credit_explicit_pending = 0.0
+
+
 def _sample_credit_used(acct):
     """Best-effort cumulative credit snapshot; never raises into chat."""
     try:
         _ensure_token(acct)
         with acct._credit_sample_lock:
-            info = fetch_account_info(acct, timeout=5.0)
-        total = ((info.get("credits") or {}).get("total") or {})
-        used = total.get("used")
-        return None if used is None else float(used)
+            info = fetch_account_info(acct, timeout=5.0, update_cache=False)
+        with acct._credit_state_lock:
+            settled = acct._credit_settled_used
+            prev_end = acct._credit_rollback_end_date or ""
+        used, end_date = _valid_credit_total_sample(
+            acct, info, settled=settled, prev_end=prev_end)
+        if used is None:
+            return None
+        _apply_valid_credits_cache(acct, info)
+        if end_date:
+            with acct._credit_state_lock:
+                acct._credit_last_end_date = end_date
+                if not acct._credit_rollback_end_date:
+                    acct._credit_rollback_end_date = end_date
+        return used
     except Exception:
         return None
 
 
-def _client_chat(acct, body, session_key):
-    model = _canonical_model(acct, body.get("model"))
-    chat_id = body.get("chat_id") or _derive_chat_id(session_key, body.get("messages"))
-    if not _valid_chat_id(chat_id):
-        chat_id = _derive_chat_id(session_key, body.get("messages"))
-    import hashlib
-    session_id = hashlib.sha256(("codearts-session:" + chat_id).encode()).hexdigest()[:32]
-    upstream_body = dict(body)
-    upstream_body["model"] = model
-    upstream_body["chat_id"] = chat_id
-    upstream_body["prompt_cache_key"] = chat_id
-    upstream_body["stream"] = True
-    upstream_body["tool_stream"] = True
-    _clamp_output_tokens(acct, model, upstream_body)
-    raw = json.dumps(upstream_body, ensure_ascii=False).encode("utf-8")
-    headers = _chat_headers(acct, chat_id, session_id, acct.is_benefit(model))
+def _build_signed_chat_headers(acct, raw, model, chat_id, session_id, benefit=None):
+    use_benefit = acct.is_benefit(model) if benefit is None else bool(benefit)
+    headers = _chat_headers(acct, chat_id, session_id, use_benefit)
     headers = _signed_headers(acct, "POST", SNAP_HOST + EP_CHAT, headers, raw)
-    # 与 Go 版一致：Chat-Id / Session-Id 在签名之后才加，不进入 SignedHeaders。
+    # 与 Go / DSH 版一致：User-Agent / Chat-Id / Session-Id 在签名之后才加，不进入 SignedHeaders。
+    headers["User-Agent"] = CODEARTS_USER_AGENT
     headers["Chat-Id"] = chat_id
     headers["Session-Id"] = session_id
     if _ot_session_enabled():
@@ -2222,173 +4265,341 @@ def _client_chat(acct, body, session_key):
         headers["x-ot-session-id"] = ot_session
         headers["user-session-id"] = ot_session
         headers["x-ot-trace-id"] = secrets.token_hex(16)
-    timeout = float(acct.pool.config.get("stream_timeout_seconds")
-                    or DEFAULTS["stream_timeout_seconds"])
+    return headers
+
+
+def _upstream_body_limit_bytes(config):
+    mb = _positive_int(
+        (config or {}).get("upstream_max_body_mb"),
+        DEFAULTS["upstream_max_body_mb"], 1, 64)
+    return int(mb) << 20
+
+
+def _client_chat(acct, body, session_key):
+    model = _canonical_model(acct, body.get("model"))
+    chat_id = body.get("chat_id") or _derive_chat_id(session_key, body.get("messages"))
+    if not _valid_chat_id(chat_id):
+        chat_id = _derive_chat_id(session_key, body.get("messages"))
+    import hashlib
+    session_id = hashlib.sha256(("codearts-session:" + chat_id).encode()).hexdigest()[:32]
+    upstream_body = dict(body)
+    test_timeout = upstream_body.pop("_test_timeout", None)
+    upstream_body["model"] = model
+    upstream_body["chat_id"] = chat_id
+    upstream_body["prompt_cache_key"] = chat_id
+    upstream_body["stream"] = True
+    upstream_body["tool_stream"] = True
+    _clamp_output_tokens(acct, model, upstream_body)
+    raw = json.dumps(upstream_body, ensure_ascii=False).encode("utf-8")
+    limit_bytes = _upstream_body_limit_bytes(acct.pool.config)
+    if len(raw) > limit_bytes:
+        limit_mb = max(1, limit_bytes >> 20)
+        raise CodeArtsPayloadTooLarge(
+            "请求体大小 %d 字节超过单次允许上限（%d MiB），"
+            "请减少内联图片、精简历史上下文或开启新会话后重试。"
+            % (len(raw), limit_mb),
+            status=520, code="payload_too_large")
+    use_benefit = acct.is_benefit(model)
+    headers = _build_signed_chat_headers(
+        acct, raw, model, chat_id, session_id, benefit=use_benefit)
+    timeout = float(
+        test_timeout if test_timeout is not None
+        else (acct.pool.config.get("stream_timeout_seconds") or DEFAULTS["stream_timeout_seconds"])
+    )
     last_error = None
     # Sample before the POST: CodeArts settles credits immediately, so a
     # post-response baseline would already include this request's cost.
-    credit_baseline = CodeArtsStream(
-        io.BytesIO(b""), model, acct, acct.pool).take_credit_baseline()
-    for attempt in range(3):
-        req = urllib.request.Request(SNAP_HOST + EP_CHAT, data=raw,
-                                     headers=headers, method="POST")
-        try:
-            resp = _opener(acct.proxy).open(req, timeout=timeout)
-        except urllib.error.HTTPError as exc:
+    baseline_stream = CodeArtsStream(io.BytesIO(b""), model, acct, acct.pool)
+    baseline_stream.take_credit_baseline()
+    auth_recovered = False
+    benefit_toggled = False
+    learned_benefit_retry = False
+    concurrency_retries = 0
+    try:
+        for _attempt in range(6):
+            req = urllib.request.Request(SNAP_HOST + EP_CHAT, data=raw,
+                                         headers=headers, method="POST")
             try:
-                err = exc.read(ERROR_BODY_MAX)
+                resp = _open_url(
+                    req, timeout=timeout, proxy=acct.proxy,
+                    identity=_request_identity(headers, uid=getattr(acct, "uid", "")))
+            except urllib.error.HTTPError as exc:
+                try:
+                    err = exc.read(ERROR_BODY_MAX)
+                except Exception:
+                    err = b""
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                message = _error_text(err)
+                err_code = ""
+                try:
+                    err_obj = json.loads(err.decode("utf-8", "replace"))
+                    if isinstance(err_obj, dict):
+                        err_code = str(err_obj.get("error_code") or err_obj.get("code") or "")
+                except Exception:
+                    pass
+                if exc.code in (401, 403) or _is_auth_gateway_message(err_code, message):
+                    if not auth_recovered:
+                        auth_recovered = True
+                        try:
+                            if _ensure_token(acct, force=True):
+                                if "0301" in (err_code + " " + message).lower():
+                                    time.sleep(0.3)
+                                headers = _build_signed_chat_headers(
+                                    acct, raw, model, chat_id, session_id, benefit=use_benefit)
+                                continue
+                        except CodeArtsAuthError:
+                            raise
+                        except CodeArtsError:
+                            pass
+                    if "tm.000010051" in (err_code + " " + message).lower():
+                        raise CodeArtsModelError(message, status=403, code=err_code or "TM.000010051")
+                    raise CodeArtsAuthError(message, status=exc.code, permanent=False)
+                if exc.code == 400 and _is_concurrency_message(err_code + " " + message):
+                    last_error = CodeArtsUpstreamError(
+                        message, status=429, code=err_code or "TM.00001041")
+                    if concurrency_retries < 2:
+                        concurrency_retries += 1
+                        time.sleep(2.0 * concurrency_retries)
+                        continue
+                    raise last_error
+                classified = _classify_upstream_error(err_code, message, status=exc.code)
+                if (isinstance(classified, CodeArtsModelError)
+                        and classified.code == "InferHub.4004.200"
+                        and use_benefit and not benefit_toggled):
+                    benefit_toggled = True
+                    use_benefit = False
+                    headers = _build_signed_chat_headers(
+                        acct, raw, model, chat_id, session_id, benefit=False)
+                    continue
+                if (isinstance(classified, CodeArtsModelError)
+                        and classified.code == "002002009"
+                        and not use_benefit and not benefit_toggled):
+                    benefit_toggled = True
+                    use_benefit = True
+                    learned_benefit_retry = True
+                    headers = _build_signed_chat_headers(
+                        acct, raw, model, chat_id, session_id, benefit=True)
+                    continue
+                raise classified
+            except (urllib.error.URLError, socket.timeout, TimeoutError,
+                    ConnectionError, OSError, http.client.HTTPException,
+                    wb_upstream_pool.TlsBridgeUnavailable, ValueError, RuntimeError) as exc:
+                reason = getattr(exc, "reason", None) or exc
+                raise CodeArtsUnavailable("连不上上游聊天接口：%s" % reason)
+            stream = CodeArtsStream(resp, model, acct, acct.pool)
+            stream.adopt_credit_baseline(baseline_stream)
+            try:
+                stream.preflight()
+            except CodeArtsAuthError as exc:
+                stream.abort_preflight()
+                if not auth_recovered:
+                    auth_recovered = True
+                    try:
+                        if _ensure_token(acct, force=True):
+                            baseline_stream._acquire_credit_inflight()
+                            if "0301" in (str(exc.code or "") + " " + str(exc)).lower():
+                                time.sleep(0.3)
+                            headers = _build_signed_chat_headers(
+                                acct, raw, model, chat_id, session_id, benefit=use_benefit)
+                            continue
+                    except CodeArtsAuthError:
+                        raise
+                    except CodeArtsError:
+                        pass
+                raise
+            except CodeArtsModelError as exc:
+                stream.abort_preflight()
+                if exc.code == "InferHub.4004.200" and use_benefit and not benefit_toggled:
+                    benefit_toggled = True
+                    use_benefit = False
+                    baseline_stream._acquire_credit_inflight()
+                    headers = _build_signed_chat_headers(
+                        acct, raw, model, chat_id, session_id, benefit=False)
+                    continue
+                if exc.code == "002002009" and not use_benefit and not benefit_toggled:
+                    benefit_toggled = True
+                    use_benefit = True
+                    learned_benefit_retry = True
+                    baseline_stream._acquire_credit_inflight()
+                    headers = _build_signed_chat_headers(
+                        acct, raw, model, chat_id, session_id, benefit=True)
+                    continue
+                raise
+            except CodeArtsUpstreamError as exc:
+                stream.abort_preflight()
+                if _is_concurrency_message((str(getattr(exc, "code", "") or "") + " " + str(exc)).strip()):
+                    last_error = exc
+                    if concurrency_retries < 2:
+                        concurrency_retries += 1
+                        # The failed attempt spent no credits; keep tracking this
+                        # request's inflight baseline slot and retry inside the held pool slot.
+                        baseline_stream._acquire_credit_inflight()
+                        time.sleep(2.0 * concurrency_retries)
+                        continue
+                raise
             except Exception:
-                err = b""
-            message = _error_text(err)
-            if exc.code in (401, 403):
-                raise CodeArtsAuthError(message, status=exc.code)
-            if exc.code == 400 and _is_concurrency_message(message):
-                last_error = CodeArtsUpstreamError(
-                    message, status=429, code="TM.00001041")
-                if attempt < 2:
-                    time.sleep(2.0 * (attempt + 1))
-                    continue
-                raise last_error
-            if exc.code == 400:
-                if _is_credit_exhausted_message(message):
-                    raise CodeArtsUpstreamError(
-                        message, status=429, code="CREDIT_EXHAUSTED")
-                raise CodeArtsBadRequest(message, status=exc.code)
-            if exc.code == 429:
-                raise CodeArtsUpstreamError(message, status=exc.code, code="429")
-            raise CodeArtsError("CodeArts 返回 HTTP %s：%s" % (exc.code, message),
-                                status=exc.code)
-        except (urllib.error.URLError, socket.timeout, TimeoutError,
-                ConnectionError, OSError) as exc:
-            reason = getattr(exc, "reason", None) or exc
-            raise CodeArtsUnavailable("连不上 CodeArts 聊天接口：%s" % reason)
-        stream = CodeArtsStream(resp, model, acct, acct.pool)
-        stream.seed_credit_baseline(credit_baseline)
-        try:
-            stream.preflight()
-        except CodeArtsUpstreamError as exc:
-            stream.close()
-            if _is_concurrency_message(str(exc)):
-                last_error = exc
-                if attempt < 2:
-                    # The failed attempt spent no credits; keep the original
-                    # baseline so the retry does not absorb a phantom delta.
-                    time.sleep(2.0 * (attempt + 1))
-                    continue
-            raise
-        except Exception:
-            stream.close()
-            raise
-        return stream, model
-    raise last_error or CodeArtsUpstreamError("CodeArts 并发会话已满")
+                stream.abort_preflight()
+                raise
+            if learned_benefit_retry:
+                _mark_benefit_learned(model)
+            elif benefit_toggled and not use_benefit:
+                _unmark_benefit_learned(model)
+                acct.model_benefit[str(model or "").strip().lower()] = False
+            return stream, model
+        raise last_error or CodeArtsUpstreamError("CodeArts 并发会话已满")
+    finally:
+        baseline_stream._release_credit_inflight()
 
 
 def _busy_wait_seconds(config):
-    """池内排队等待并发名额的上限（秒）。0 表示不等，立即回 429。"""
+    """池内排队等待并发名额的上限（秒）。0 表示不等，立即返回 520。"""
     return _positive_float((config or {}).get("busy_wait_seconds"),
                            BUSY_WAIT_SECONDS, 0.0, 120.0)
 
 
 def _busy_message(busy, waited):
-    names = "、".join(acct.nickname or acct.uid for acct in busy[:2])
-    return ("CodeArts 账号正忙：%s 的并发名额都被其它请求占用，"
-            "已等待 %.1fs；请稍后重试。" % (names, waited))
+    return ("当前上游服务正忙，并发会话名额已满（已等待 %.1fs），请稍后重试。" % waited)
 
 
-def open_chat(config, body, session_key=None, allowed_accounts=None):
+def open_chat(config, body, session_key=None, allowed_accounts=None,
+              inflight_keys=None, session_concurrent=False):
     """选账号、续期、发现模型并打开 SSE；返回 (stream, account, model)。
 
     并发名额占满时在这里排队等待，而不是像旧实现那样只等约 100ms 就报
-    「没有可用的 CodeArts 账号」。单账号并发上限默认 1，而客户端往往在同一
-    瞬间发出第二个请求（DSH 的自动标题请求就与首轮请求同时到达）；把排队
-    说成账号缺失会让客户端把它当成配置错误，首轮直接失败——用户再发一次
-    「继续」时名额已经空出来，于是又正常了。
+    「没有可用的上游账号」。单账号并发上限默认 1（生产建议设为 3），而
+    客户端可能同一瞬间并发请求；若已绑定核心号并发暂满，微竞态只重试等待，
+    绝不把健康已绑定号加入 `exclude` 甩去冷号。
     """
     if not config.get("enabled"):
         raise CodeArtsBadRequest(
-            "CodeArts 出口未启用：请到设置页打开「启用 CodeArts 出口」。")
+            "当前通道未启用，请先在后台设置启用后再试。")
     pool = pool_for(config["accounts_dir"])
     model = body.get("model") or ""
     exclude = set()
     last_error = None
-    attempts = max(2, len(pool.accounts) + 1)
+    attempts = min(max(2, len(pool.accounts) + 1), MAX_OPEN_ATTEMPTS)
     wait_started = time.time()
     wait_deadline = wait_started + _busy_wait_seconds(config)
-    for _ in range(attempts):
-        acct = None
-        while True:
-            acct = pool.pick(model, session_key=session_key, exclude=exclude,
-                             allowed_accounts=allowed_accounts)
-            if acct is not None:
+    with pool.promotion_budget(2):
+        for _ in range(attempts):
+            acct = None
+            while True:
+                cur_inflight = inflight_keys() if callable(inflight_keys) else inflight_keys
+                cur_concurrent = bool(
+                    session_concurrent() if callable(session_concurrent) else session_concurrent
+                )
+                acct, has_busy = pool.pick_and_acquire(
+                    model, session_key=session_key, exclude=exclude,
+                    allowed_accounts=allowed_accounts,
+                    inflight_keys=cur_inflight,
+                    session_concurrent=cur_concurrent)
+                if acct is not None:
+                    break
+                if not has_busy:
+                    # 池是空的 / 账号全被停用或冷却：排队也等不到名额。
+                    break
+                remaining = wait_deadline - time.time()
+                if remaining <= 0:
+                    busy = pool.busy_accounts(
+                        exclude=exclude, allowed_accounts=allowed_accounts, model=model)
+                    raise CodeArtsBusy(
+                        _busy_message(busy or pool.accounts, time.time() - wait_started))
+                # 上限 0.25s：即使 notify 丢了一次，也能很快重新检查名额。
+                pool.wait_for_slot(min(remaining, 0.25))
+            if acct is None:
                 break
-            busy = pool.busy_accounts(exclude=exclude,
-                                      allowed_accounts=allowed_accounts)
-            if not busy:
-                # 池是空的 / 账号全被停用或冷却：排队也等不到名额。
-                break
-            remaining = wait_deadline - time.time()
-            if remaining <= 0:
-                raise CodeArtsBusy(
-                    _busy_message(busy, time.time() - wait_started))
-            # 上限 0.25s：即使 notify 丢了一次，也能很快重新检查名额。
-            pool.wait_for_slot(min(remaining, 0.25))
-        if acct is None:
-            break
-        if not pool.acquire(acct):
-            exclude.add(acct.uid)
-            continue
-        try:
-            _ensure_token(acct)
             try:
-                ensure_models(acct, timeout=8.0)
-            except CodeArtsError:
-                pass
-            stream, used = _client_chat(acct, body, session_key)
-            pool.note_success(acct)
-            pool.bind_session(session_key, acct.uid)
-            return stream, acct, used
-        except CodeArtsBadRequest:
-            pool.release(acct)
-            raise
-        except CodeArtsAuthError as exc:
-            pool.note_error(acct, str(exc), terminal=True)
-            pool.release(acct)
-            exclude.add(acct.uid)
-            last_error = exc
-        except CodeArtsUpstreamError as exc:
-            soft = (exc.status == 429 or "429" in str(exc.code or ""))
-            cooldown = CREDIT_COOLDOWN if exc.code == "CREDIT_EXHAUSTED" else None
-            pool.note_error(acct, str(exc), soft=soft, cooldown=cooldown)
-            pool.release(acct)
-            exclude.add(acct.uid)
-            last_error = exc
-        except CodeArtsUnavailable as exc:
-            pool.note_error(acct, str(exc), soft=True)
-            pool.release(acct)
-            exclude.add(acct.uid)
-            last_error = exc
-        except CodeArtsError as exc:
-            pool.note_error(acct, str(exc))
-            pool.release(acct)
-            exclude.add(acct.uid)
-            last_error = exc
-        except Exception:
-            pool.release(acct)
-            raise
+                _ensure_token(acct)
+                try:
+                    ensure_models(acct, timeout=8.0)
+                except CodeArtsError:
+                    pass
+                stream, used = _client_chat(acct, body, session_key)
+                pool.note_success(acct, model=model)
+                if pool._core_size <= 0:
+                    pool.bind_session(session_key, acct.uid)
+                return stream, acct, used
+            except CodeArtsBadRequest:
+                pool.release(acct)
+                raise
+            except CodeArtsAuthError as exc:
+                if getattr(exc, "permanent", False):
+                    pool.note_error(acct, str(exc), terminal=True)
+                else:
+                    pool.note_error(acct, str(exc), soft=True,
+                                    cooldown=AUTH_RETRY_COOLDOWN)
+                pool.demote_session(session_key, acct.uid)
+                pool.release(acct)
+                exclude.add(acct.uid)
+                last_error = exc
+            except CodeArtsModelError as exc:
+                pool.note_model_error(acct, model, str(exc))
+                pool.demote_session(session_key, acct.uid)
+                pool.release(acct)
+                exclude.add(acct.uid)
+                last_error = exc
+            except CodeArtsGatewayTimeout as exc:
+                # 504 APIG.0203 为网关瞬态超时：绝不冷却账号，若还有健康备用号可轮换一次。
+                pool.demote_session(session_key, acct.uid)
+                pool.release(acct)
+                exclude.add(acct.uid)
+                last_error = exc
+            except CodeArtsUpstreamError as exc:
+                soft = (exc.status == 429 or "429" in str(exc.code or ""))
+                cooldown = CREDIT_COOLDOWN if exc.code == "CREDIT_EXHAUSTED" else None
+                pool.note_error(acct, str(exc), soft=soft, cooldown=cooldown)
+                pool.demote_session(session_key, acct.uid)
+                pool.release(acct)
+                exclude.add(acct.uid)
+                last_error = exc
+            except CodeArtsUnavailable as exc:
+                pool.note_error(acct, str(exc), soft=True)
+                pool.demote_session(session_key, acct.uid)
+                pool.release(acct)
+                exclude.add(acct.uid)
+                last_error = exc
+            except CodeArtsError as exc:
+                pool.note_error(acct, str(exc))
+                pool.demote_session(session_key, acct.uid)
+                pool.release(acct)
+                exclude.add(acct.uid)
+                last_error = exc
+            except Exception:
+                pool.release(acct)
+                raise
     if last_error is not None:
         raise last_error
+    summary = pool.exhaustion_summary(
+        model=model, exclude=exclude, allowed_accounts=allowed_accounts,
+        session_key=session_key)
+    summary_text = (
+        "total=%(total)d disabled=%(disabled)d cooling=%(cooling)d "
+        "model_blocked=%(model_blocked)d reserve=%(reserve_blocked)d "
+        "exclusive=%(exclusive_blocked)d busy=%(busy)d"
+        % summary
+    )
     reasons = []
     now = time.time()
-    for acct in list(pool.accounts):
+    with pool._lock:
+        accounts_snap = list(pool.accounts)
+    for acct in accounts_snap:
+        if allowed_accounts is not None and acct.uid not in allowed_accounts:
+            continue
         if acct.disabled:
             reasons.append("%s 已停用：%s" % (acct.nickname, acct.disabled_reason or "手动停用"))
         elif acct.cool_until > now:
             reasons.append("%s 冷却中：%s" % (acct.nickname, acct.last_error or "稍后重试"))
+        elif model and acct.model_disabled(model, now=now):
+            reasons.append("%s 模型 %s 暂不可用" % (acct.nickname, model))
     if reasons:
         raise CodeArtsUnavailable(
-            "没有可用的 CodeArts 账号：" + "；".join(reasons[:2]))
+            "当前暂无可用上游账号（%s），请稍后重试。" % summary_text)
     raise CodeArtsUnavailable(
-        "没有可用的 CodeArts 账号：请在看板「账号」页添加并启用至少一个账号。")
+        "当前暂无可用上游账号（%s），请在后台检查并启用账号后重试。" % summary_text)
 
 
 # ---------------------------------------------------------------------------
@@ -2503,16 +4714,55 @@ class _CredentialHolder(object):
         return dict(self._cred)
 
 
-def identity_from_refresh_token(refresh_token):
-    """refresh_token 是 JWT 时取 sub；portal 回调不带身份时的兜底。"""
+def _refresh_token_claims(refresh_token):
     parts = str(refresh_token or "").split(".")
     if len(parts) < 2:
-        return ""
+        return {}
     try:
         payload = json.loads(crypto.b64url_decode(parts[1]).decode("utf-8"))
+        return payload if isinstance(payload, dict) else {}
     except Exception:
-        return ""
-    return str(payload.get("sub") or "")
+        return {}
+
+
+def client_id_from_refresh_token(refresh_token):
+    """Extract authoritative client_id from a CodeArts JWT refresh_token."""
+    return str(_refresh_token_claims(refresh_token).get("client_id") or "").strip()
+
+
+def identity_from_refresh_token(refresh_token):
+    """refresh_token 是 JWT 时取 sub；portal 回调不带身份时的兜底。"""
+    return str(_refresh_token_claims(refresh_token).get("sub") or "")
+
+
+def user_profile_from_refresh_token(refresh_token):
+    """Extract (account_id, display_name) from CodeArts JWT ``user_profile`` claim."""
+    claims = _refresh_token_claims(refresh_token)
+    raw = claims.get("user_profile")
+    if not isinstance(raw, str) or not raw.strip():
+        return "", ""
+    try:
+        profile = json.loads(crypto.b64url_decode(raw.strip()).decode("utf-8"))
+    except Exception:
+        return "", ""
+    if not isinstance(profile, dict):
+        return "", ""
+    account_id = str(profile.get("account_id") or "").strip()
+    account_name = str(profile.get("account_name") or "").strip()
+    urn = str(profile.get("principal_urn") or "").strip()
+    urn_name = ""
+    if ":user:" in urn:
+        urn_name = urn.rsplit(":user:", 1)[-1].strip()
+    is_root = profile.get("principal_is_root_user") is True
+    if not urn_name:
+        name = account_name
+    elif not account_name or account_name == urn_name:
+        name = urn_name
+    elif is_root:
+        name = account_name
+    else:
+        name = "%s@%s" % (urn_name, account_name)
+    return account_id, name
 
 
 def lookup_identity(creds):
@@ -2560,13 +4810,18 @@ def _save_login(config, session, token):
         uid = uid or looked_uid
         name = name or looked_name
         domain = domain or looked_domain
+    rt_str = str(token.get("refresh_token") or "")
+    prof_uid, prof_name = user_profile_from_refresh_token(rt_str)
     if not uid:
-        uid = identity_from_refresh_token(token.get("refresh_token") or "")
+        # Prefer per-user `sub` over shared tenant `account_id` so IAM sub-users don't collide.
+        uid = identity_from_refresh_token(rt_str) or prof_uid
     if not uid:
         # 最后兜底：refresh_token 的稳定哈希，避免写出 codearts-unknown.json。
         import hashlib
         uid = "codearts-" + hashlib.sha256(
-            str(token.get("refresh_token") or "").encode("utf-8")).hexdigest()[:12]
+            rt_str.encode("utf-8")).hexdigest()[:12]
+    if (not name or name == uid) and prof_name:
+        name = prof_name
     if not name:
         name = uid
     auth = {
@@ -2756,7 +5011,7 @@ def _credit_metric(metrics, name):
     return None
 
 
-def fetch_account_info(acct, timeout=15.0):
+def fetch_account_info(acct, timeout=15.0, update_cache=True):
     """查账户/套餐/积分：`snap-manager/v1/statistics/plugin`。
 
     注意：`Agent-Type` / `X-Language` 必须在签名**之后**追加，不能进入
@@ -2767,7 +5022,8 @@ def fetch_account_info(acct, timeout=15.0):
                              {"Content-Type": "application/json"}, b"")
     signed["Agent-Type"] = "PromptCenter"
     signed["X-Language"] = "zh-cn"
-    data = _json_http("GET", url, signed, None, timeout, acct.proxy)
+    with _with_pool_identity(getattr(acct, "uid", "")):
+        data = _json_http("GET", url, signed, None, timeout, acct.proxy)
     package = data.get("package") or {}
     metrics = data.get("metrics") or []
     credits = {
@@ -2808,6 +5064,8 @@ def fetch_account_info(acct, timeout=15.0):
     }
     acct.info = info
     acct.info_fetched_at = time.time()
+    if update_cache:
+        _apply_valid_credits_cache(acct, info)
     return info
 
 
@@ -2826,30 +5084,116 @@ def ensure_account_info(acct, force=False, timeout=15.0):
 
 
 _health_cache = {"at": 0.0, "value": {}}
+_overview_refresh_lock = threading.Lock()
+_overview_refreshing = set()
+
+
+def _refresh_accounts_info_parallel(accounts, force=False, timeout=8.0,
+                                    max_workers=5, ensure_token=False):
+    """Refresh CodeArts account package/credit info with bounded concurrency."""
+    targets = [a for a in accounts if a is not None]
+    if not targets:
+        return 0, []
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    def _one(acct):
+        if ensure_token:
+            _ensure_token(acct)
+        ensure_account_info(acct, force=force, timeout=timeout)
+
+    refreshed = 0
+    errors = []
+    workers = max(1, min(int(max_workers or 1), len(targets)))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {executor.submit(_one, acct): acct for acct in targets}
+        for fut in as_completed(futures):
+            acct = futures[fut]
+            try:
+                fut.result()
+                refreshed += 1
+            except CodeArtsError as exc:
+                errors.append("%s: %s" % (acct.nickname, str(exc)[:160]))
+            except Exception as exc:
+                errors.append("%s: %s" % (acct.nickname, str(exc)[:160]))
+    return refreshed, errors
+
+
+def _trigger_overview_refresh(pool, accounts):
+    """Start a deduplicated background info refresh for stale CodeArts accounts."""
+    targets = [a for a in accounts if a is not None]
+    if not targets:
+        return False
+    key = pool.accounts_dir
+    with _overview_refresh_lock:
+        if key in _overview_refreshing:
+            return True
+        _overview_refreshing.add(key)
+
+    def _run():
+        try:
+            if not os.path.isdir(key):
+                return
+            _refresh_accounts_info_parallel(
+                targets, force=False, timeout=8.0, max_workers=5)
+        finally:
+            with _overview_refresh_lock:
+                _overview_refreshing.discard(key)
+            invalidate_overview()
+
+    t = threading.Thread(target=_run, name="codearts-overview-refresh", daemon=True)
+    t.start()
+    return True
+
+
+def _overview_is_refreshing(pool):
+    with _overview_refresh_lock:
+        return pool.accounts_dir in _overview_refreshing
 
 
 def overview(config, force=False):
     pool = pool_for(config["accounts_dir"])
-    for acct in list(pool.accounts):
-        try:
-            ensure_account_info(acct, timeout=8.0)
-        except CodeArtsError:
-            pass
+    accounts_list = list(pool.accounts)
+    if force:
+        _refresh_accounts_info_parallel(
+            accounts_list, force=True, timeout=8.0, max_workers=5)
+        refreshing = False
+    else:
+        now = time.time()
+        stale = [
+            acct for acct in accounts_list
+            if not acct.disabled and (
+                not acct.info or (now - acct.info_fetched_at >= 60.0)
+            )
+        ]
+        refreshing = _trigger_overview_refresh(pool, stale) if stale else _overview_is_refreshing(pool)
     stats = pool.stats()
-    credit_remain = credit_total = credit_used = 0.0
-    for acct in pool.accounts:
+    credit_remain = credit_total = credit_used = credit_expiring = 0.0
+    for acct in accounts_list:
         total = ((acct.info or {}).get("credits") or {}).get("total")
         if isinstance(total, dict):
             credit_remain += float(total.get("remain") or 0)
             credit_total += float(total.get("amount") or 0)
             credit_used += float(total.get("used") or 0)
+            credit_expiring += float(total.get("expiring") or 0)
+        elif isinstance(acct.credits_cache, dict) and acct.credits_cache.get("remain") is not None:
+            credit_remain += float(acct.credits_cache.get("remain") or 0)
+            credit_total += float(acct.credits_cache.get("amount") or 0)
+            credit_used += float(acct.credits_cache.get("used") or 0)
+            credit_expiring += float(acct.credits_cache.get("expiring") or 0)
     stats["credits"] = round(credit_remain, 2)
     stats["credits_total"] = round(credit_total, 2)
     stats["credits_used"] = round(credit_used, 2)
+    stats["credits_expiring"] = round(credit_expiring, 2)
     accounts = pool.list()
+    core_status = pool.core_pool_status()
+    stats["active_sessions"] = sum(int(a.get("active_sessions") or 0) for a in accounts)
+    stats["active_concurrent"] = sum(int(a.get("active_concurrent") or 0) for a in accounts)
+    stats["core_pool_size"] = int(core_status.get("core_pool_size") or 0)
+    stats["core_max_sessions"] = int(core_status.get("core_max_sessions") or 0)
+    stats["exclusive_accounts"] = int(core_status.get("exclusive_accounts") or 0)
     models = []
     seen = set()
-    for acct in pool.accounts:
+    for acct in accounts_list:
         infos = (acct.info or {}).get("models") or []
         if infos:
             for item in infos:
@@ -2876,7 +5220,9 @@ def overview(config, force=False):
         "region": "cn",
         "online": bool(config.get("enabled")),
         "base_url": SNAP_HOST,
+        "refreshing": bool(refreshing),
         "stats": stats,
+        "core_pool": core_status,
         "accounts": accounts,
         "models": models,
         "schedule": {"watch": {"enabled": False}},
@@ -2955,17 +5301,9 @@ def set_tasks_enabled(config, uid, enabled):
 
 def refresh_credits(config):
     pool = pool_for(config["accounts_dir"])
-    refreshed = 0
-    errors = []
-    for acct in list(pool.accounts):
-        if acct.disabled:
-            continue
-        try:
-            _ensure_token(acct)
-            ensure_account_info(acct, force=True, timeout=15.0)
-            refreshed += 1
-        except CodeArtsError as exc:
-            errors.append("%s: %s" % (acct.nickname, str(exc)[:160]))
+    targets = [acct for acct in list(pool.accounts) if not acct.disabled]
+    refreshed, errors = _refresh_accounts_info_parallel(
+        targets, force=True, timeout=15.0, max_workers=5, ensure_token=True)
     invalidate_overview()
     return {
         "ok": not errors,
@@ -2980,20 +5318,130 @@ def test_account(config, uid):
     acct = pool.get(uid)
     if acct is None:
         raise CodeArtsNotFound("account not found")
+    started = time.time()
+    deadline = started + 25.0
     try:
         _ensure_token(acct)
-        ensure_models(acct, force=True, timeout=15.0)
-        info = fetch_account_info(acct, timeout=15.0)
-        total = (info.get("credits") or {}).get("total") or {}
+        mods = ensure_models(acct, force=True, timeout=15.0)
+        model_ids = [str(m.get("id") or "") for m in (mods or acct.models or ()) if isinstance(m, dict) and m.get("id")]
+        benefit_set = {m.lower() for m in SEED_BENEFIT_MODELS}
+        test_model = (
+            next((m for m in model_ids if m.lower() in benefit_set and "flash" in m.lower()), None)
+            or next((m for m in model_ids if m.lower() in benefit_set), None)
+            or next((m for m in model_ids if "flash" in m.lower()), None)
+            or (model_ids[0] if model_ids else SEED_BENEFIT_MODELS[0])
+        )
+        stream, used_model = _client_chat(
+            acct,
+            {
+                "model": test_model,
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+                "max_tokens": 16,
+                "_test_timeout": 25.0,
+            },
+            session_key="codearts-test:" + str(uid),
+        )
+        reply_parts = []
+        got_chunk = False
+        try:
+            for raw_chunk in stream:
+                if time.time() > deadline:
+                    raise CodeArtsUnavailable("CodeArts 测试对话超时（>25s）")
+                if not raw_chunk:
+                    continue
+                text = raw_chunk.decode("utf-8", "replace").strip()
+                if not text.startswith("data:"):
+                    continue
+                data = text[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                except Exception:
+                    continue
+                choices = obj.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    delta = choices[0].get("delta") or {}
+                    piece = delta.get("content") or delta.get("reasoning_content") or ""
+                    if piece:
+                        reply_parts.append(str(piece))
+                        got_chunk = True
+                    if choices[0].get("finish_reason"):
+                        got_chunk = True
+                        break
+                if sum(len(p) for p in reply_parts) >= 32:
+                    break
+        finally:
+            try:
+                stream.raw.close()
+            except Exception:
+                pass
+            try:
+                stream.finish_credit_sample(getattr(stream, "_usage", None) or {})
+            except Exception:
+                pass
+            # 测试未走 pool.acquire()，用 abort_preflight() 仅关流并释放 credit_inflight，避免错减并发计数
+            stream.abort_preflight()
+        if not got_chunk and not getattr(stream, "_started", False):
+            raise CodeArtsUnavailable("CodeArts 测试对话未返回有效内容")
+        elapsed_ms = int((time.time() - started) * 1000)
+        pool.note_success(acct, model=used_model)
+        with acct._lock:
+            had_extra = bool(acct.cool_until or (acct.disabled and not acct.manual_disabled))
+            acct.cool_until = 0.0
+            if acct.disabled and not acct.manual_disabled:
+                acct.disabled = False
+                acct.disabled_reason = ""
+        if had_extra:
+            pool.save_state()
+        cache = acct.credits_cache if isinstance(acct.credits_cache, dict) else None
+        if cache and (time.time() - float(cache.get("fetched_at") or 0.0)) < 10.0:
+            total = cache
+        else:
+            try:
+                info = fetch_account_info(acct, timeout=10.0)
+                total = (info.get("credits") or {}).get("total") or {}
+            except Exception:
+                total = cache or {}
+        reply_preview = "".join(reply_parts).strip().replace("\n", " ")[:40]
         return {
             "ok": True,
             "uid": uid,
+            "model": used_model,
             "models": len(acct.models),
             "credits": total.get("remain"),
-            "message": "连接正常",
+            "elapsed_ms": elapsed_ms,
+            "reply": reply_preview,
+            "message": "对话正常（%s，%dms）" % (used_model, elapsed_ms),
+        }
+    except CodeArtsAuthError as exc:
+        pool.note_error(acct, str(exc), terminal=bool(getattr(exc, "permanent", False)))
+        status = getattr(exc, "status", 401) or 401
+        return {
+            "ok": False,
+            "uid": uid,
+            "status": status,
+            "code": getattr(exc, "code", None) or str(status),
+            "message": ("凭证异常（HTTP %s）：%s" % (status, str(exc)))[:300],
         }
     except CodeArtsError as exc:
-        return {"ok": False, "uid": uid, "message": str(exc)[:300]}
+        status = getattr(exc, "status", None)
+        code = getattr(exc, "code", None) or ""
+        prefix = ("对话失败（HTTP %s）：" % status) if status else "对话失败："
+        return {
+            "ok": False,
+            "uid": uid,
+            "status": status,
+            "code": code,
+            "message": (prefix + str(exc))[:300],
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "uid": uid,
+            "message": ("对话测试异常：%s" % exc)[:300],
+        }
 
 
 def apply_proxy_slots(accounts_dir, slots=None):
@@ -3038,20 +5486,190 @@ def drop_missing_bindings(accounts_dir, slots):
     return changed
 
 
-def keepalive(config):
+def keepalive(config, pace_seconds=0.3):
     pool = pool_for(config["accounts_dir"])
     refreshed = 0
-    for acct in list(pool.accounts):
-        if acct.disabled:
-            continue
+    accounts = [a for a in list(pool.accounts) if not a.disabled]
+    for idx, acct in enumerate(accounts):
         try:
             if acct.expiring_soon() or acct.expired():
                 _ensure_token(acct)
                 refreshed += 1
+                if pace_seconds and idx + 1 < len(accounts):
+                    time.sleep(max(0.0, float(pace_seconds)))
         except CodeArtsError:
             pass
     return {"ok": True, "refreshed": refreshed,
             "message": "已检查 %d 个账号，续期 %d 个" % (len(pool.accounts), refreshed)}
+
+
+def _extract_import_entries(raw):
+    """兼容单对象、数组、{"accounts": [...]} / {"items": [...]} / {"data": [...]}。"""
+    if isinstance(raw, list):
+        out = []
+        for item in raw:
+            out.extend(_extract_import_entries(item))
+        return out
+    if isinstance(raw, dict):
+        for key in ("items", "accounts", "data"):
+            if key in raw and isinstance(raw[key], (list, dict)):
+                return _extract_import_entries(raw[key])
+        return [raw]
+    return [raw]
+
+
+def _normalize_import_item(item):
+    """将 `codearts-only/v1` 导出包或原生 auth 结构归一化为可入池凭据 dict。
+
+    返回 `(auth_dict, error_reason)`；合法时 `error_reason` 为 None。
+    必须原样保留 `client_id`（如 `CodeArts_Tui`）与 `dpop.privateJwk`，
+    否则 refresh_token 续期将被上游拒为 invalid client id / InvalidDPoPHeader。
+    """
+    if not isinstance(item, dict):
+        return None, "不是合法的 JSON 对象"
+    inner = item.get("codearts") if isinstance(item.get("codearts"), dict) else None
+    src = inner if inner is not None else item
+
+    refresh_token = str(src.get("refresh_token") or item.get("refresh_token") or "").strip()
+    cloud_token = str(
+        src.get("cloud_dragon_token")
+        or src.get("security_token")
+        or item.get("cloud_dragon_token")
+        or item.get("security_token")
+        or ""
+    ).strip()
+    ak = str(src.get("access_key_id") or item.get("access_key_id") or "").strip()
+    sk = str(src.get("secret_access_key") or item.get("secret_access_key") or "").strip()
+    expiration = str(src.get("expiration") or item.get("expiration") or "").strip()
+
+    if not refresh_token and not (cloud_token and ak and sk):
+        return None, "缺少 refresh_token（且 STS AK/SK/Token 不完整）"
+
+    dpop_jwk = None
+    if isinstance(src.get("dpop_private_key"), dict):
+        dpop_jwk = dict(src["dpop_private_key"])
+    elif isinstance(src.get("dpop"), dict) and isinstance(src["dpop"].get("privateJwk"), dict):
+        dpop_jwk = dict(src["dpop"]["privateJwk"])
+    elif isinstance(item.get("dpop_private_key"), dict):
+        dpop_jwk = dict(item["dpop_private_key"])
+    if dpop_jwk is not None and not dpop_jwk.get("d"):
+        return None, "DPoP 私钥缺少参数 d"
+
+    prof_uid, prof_name = user_profile_from_refresh_token(refresh_token) if refresh_token else ("", "")
+    uid = str(
+        src.get("user_id")
+        or src.get("account_id")
+        or item.get("user_id")
+        or item.get("account_id")
+        or ""
+    ).strip()
+    if not uid and refresh_token:
+        uid = identity_from_refresh_token(refresh_token) or prof_uid
+    if not uid and refresh_token:
+        uid = "codearts-" + hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()[:12]
+    if not uid:
+        return None, "缺少 account_id / user_id"
+
+    nickname = str(
+        item.get("account_name")
+        or src.get("user_name")
+        or item.get("user_name")
+        or item.get("phone")
+        or src.get("phone")
+        or prof_name
+        or uid
+    ).strip()
+    domain_id = str(src.get("domain_id") or item.get("domain_id") or "").strip()
+    client_id = (
+        client_id_from_refresh_token(refresh_token)
+        or str(src.get("client_id") or src.get("clientId")
+               or item.get("client_id") or item.get("clientId")
+               or CLIENT_ID).strip()
+        or CLIENT_ID
+    )
+    code_verifier = str(src.get("code_verifier") or item.get("code_verifier") or "").strip()
+
+    auth = {
+        "user_id": uid,
+        "user_name": nickname or uid,
+        "domain_id": domain_id,
+        "cloud_dragon_token": cloud_token,
+        "access_key_id": ak,
+        "secret_access_key": sk,
+        "expiration": expiration,
+        "refresh_token": refresh_token,
+        "client_id": client_id,
+        "updated_at": int(time.time()),
+    }
+    if code_verifier:
+        auth["code_verifier"] = code_verifier
+    if dpop_jwk is not None:
+        auth["dpop_private_key"] = dpop_jwk
+    proxy_slot = str(item.get("proxySlot") or src.get("proxySlot") or "").strip()
+    if proxy_slot:
+        auth["proxySlot"] = proxy_slot
+    return auth, None
+
+
+def import_accounts(config, raw_entries, dry_run=False, overwrite=False):
+    """批量校验并导入 CodeArts JSON 凭据（支持 dryRun 预检与同 UID 覆盖控制）。"""
+    entries = _extract_import_entries(raw_entries)
+    pool = pool_for(config["accounts_dir"], trigger_auto=False)
+    added = []
+    updated = []
+    skipped = []
+    invalid = []
+    seen_uids = set()
+
+    for idx, item in enumerate(entries):
+        auth, err = _normalize_import_item(item)
+        if err:
+            raw_uid = ""
+            if isinstance(item, dict):
+                ca = item.get("codearts") if isinstance(item.get("codearts"), dict) else {}
+                raw_uid = str(
+                    item.get("phone") or item.get("user_id")
+                    or ca.get("account_id") or ca.get("user_id") or ""
+                )
+            invalid.append({
+                "index": idx,
+                "uid": raw_uid or ("#%d" % (idx + 1)),
+                "reason": err,
+            })
+            continue
+        uid = auth["user_id"]
+        nick = auth["user_name"]
+        if uid in seen_uids:
+            skipped.append({"uid": uid, "nickname": nick, "reason": "批次内重复 UID"})
+            continue
+        seen_uids.add(uid)
+        existing = pool.get(uid)
+        if existing is not None and not overwrite:
+            skipped.append({"uid": uid, "nickname": nick, "reason": "已存在（未勾选覆盖）"})
+            continue
+        row_info = {"uid": uid, "nickname": nick, "client_id": auth.get("client_id") or CLIENT_ID}
+        if not dry_run:
+            with _account_file_lock(pool.accounts_dir, uid):
+                if existing is not None and not auth.get("proxySlot") and existing.proxy_slot:
+                    auth["proxySlot"] = existing.proxy_slot
+                saved = save_auth(pool.accounts_dir, auth)
+                pool.add(saved)
+        if existing is not None:
+            updated.append(row_info)
+        else:
+            added.append(row_info)
+
+    if not dry_run and (added or updated):
+        invalidate_overview()
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "total": len(entries),
+        "added": added,
+        "updated": updated,
+        "skipped": skipped,
+        "invalid": invalid,
+    }
 
 
 def _credit_request(acct, method, path, payload=None, timeout=30.0):
@@ -3224,6 +5842,24 @@ AUTO_CHECKIN_RETRY_GAP = 3600.0
 _AUTO_CHECKIN_LOCK = threading.Lock()
 #: {accounts_dir: {uid: [日期, 已尝试次数, 上次尝试时刻]}}
 _AUTO_CHECKIN_STATE = {}
+#: 正在后台错峰签到的 accounts_dir 集合，避免同一目录叠加起多个签到线程。
+_AUTO_CHECKIN_ACTIVE = set()
+
+
+def _auto_checkin_gap_bounds():
+    def _read_env(name, default):
+        raw = os.environ.get(name)
+        if raw is None or not str(raw).strip():
+            return default
+        try:
+            val = float(str(raw).strip())
+        except (TypeError, ValueError):
+            return default
+        return max(0.0, min(3600.0, val))
+
+    lo = _read_env("WB_EXT_CHECKIN_GAP_MIN", 120.0)
+    hi = _read_env("WB_EXT_CHECKIN_GAP_MAX", 240.0)
+    return (min(lo, hi), max(lo, hi))
 
 
 def _checked_in_today(acct, today):
@@ -3234,22 +5870,46 @@ def _checked_in_today(acct, today):
     return str(info.get("checked_at") or "").startswith(today)
 
 
-def _auto_checkin_worker(accounts):
-    """后台线程：逐个领签到积分；任何失败都咽掉，绝不影响正在跑的会话。"""
-    for acct in accounts:
-        if acct.disabled or not getattr(acct, "tasks_enabled", True):
-            continue
-        try:
-            _ensure_token(acct)
-            checkin_account(acct)
-        except CodeArtsError:
-            pass
-        except Exception:  # noqa: BLE001 - 后台任务，不能把异常抛给调用方
-            pass
+def _auto_checkin_worker(accounts, dir_key=None):
+    """后台线程：随机打乱并按 2~4 分钟抖动逐个领签到积分；异常吞掉，不影响会话。"""
+    import random
+    rng = random.SystemRandom()
+    pending = list(accounts or ())
+    rng.shuffle(pending)
+    lo, hi = _auto_checkin_gap_bounds()
+    did_prev = False
+    try:
+        for acct in pending:
+            now = time.time()
+            today = wb_time.day_key(now)
+            if acct.disabled or not getattr(acct, "tasks_enabled", True):
+                continue
+            if acct.cool_until > now or _checked_in_today(acct, today):
+                continue
+            if did_prev and hi > 0:
+                time.sleep(rng.uniform(lo, hi))
+                now = time.time()
+                today = wb_time.day_key(now)
+                if acct.disabled or not getattr(acct, "tasks_enabled", True):
+                    continue
+                if acct.cool_until > now or _checked_in_today(acct, today):
+                    continue
+            did_prev = True
+            try:
+                _ensure_token(acct)
+                checkin_account(acct)
+            except CodeArtsError:
+                pass
+            except Exception:  # noqa: BLE001 - 后台任务，不能把异常抛给调用方
+                pass
+    finally:
+        if dir_key is not None:
+            with _AUTO_CHECKIN_LOCK:
+                _AUTO_CHECKIN_ACTIVE.discard(dir_key)
 
 
 def _maybe_auto_checkin(pool):
-    """惰性触发每日签到；同步部分只做判断与记账，真正的请求在后台线程。"""
+    """惰性触发每日签到；同步部分只做判断与记账，真正的请求在后台线程错峰执行。"""
     try:
         if getattr(_AUTO_CHECKIN_SUPPRESS, "depth", 0):
             return                      # 本线程正在手动签到，别抢
@@ -3260,6 +5920,8 @@ def _maybe_auto_checkin(pool):
         key = os.path.abspath(str(pool.accounts_dir or "."))
         pending = []
         with _AUTO_CHECKIN_LOCK:
+            if key in _AUTO_CHECKIN_ACTIVE:
+                return
             state = dict(_AUTO_CHECKIN_STATE.get(key) or {})
             for acct in list(pool.accounts):
                 if acct.disabled or not acct.uid or not getattr(acct, "tasks_enabled", True):
@@ -3276,9 +5938,15 @@ def _maybe_auto_checkin(pool):
                 state[acct.uid] = [today, entry[1] + 1, now]
                 pending.append(acct)
             _AUTO_CHECKIN_STATE[key] = state
-        if not pending:
-            return
-        threading.Thread(target=_auto_checkin_worker, args=(pending,),
-                         name="codearts-auto-checkin", daemon=True).start()
+            if not pending:
+                return
+            _AUTO_CHECKIN_ACTIVE.add(key)
+        try:
+            threading.Thread(target=_auto_checkin_worker, args=(pending, key),
+                             name="codearts-auto-checkin", daemon=True).start()
+        except Exception:
+            with _AUTO_CHECKIN_LOCK:
+                _AUTO_CHECKIN_ACTIVE.discard(key)
+            raise
     except Exception:  # noqa: BLE001 - 自动签到坏了也不能让业务请求失败
         return

@@ -285,7 +285,10 @@ try:
     C.SNAP_HOST = "http://127.0.0.1:1"
     status, raw = post("/v1/chat/completions", chat, "hub-key-1234")
     check("unreachable -> 502", status == 502, (status, raw[:300]))
-    check("unreachable message", "CodeArts" in raw or "华为云" in raw, raw[:300])
+    check("unreachable message hides vendor details",
+          "当前暂无可用上游账号" in raw
+          and "codearts" not in raw.lower()
+          and "华为云" not in raw, raw[:300])
 finally:
     try:
         hub.shutdown()

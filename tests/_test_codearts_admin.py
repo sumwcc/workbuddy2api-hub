@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -234,6 +235,125 @@ try:
     check("settings save", status == 200, (status, body))
     check("settings max concurrent",
           body["codearts"].get("max_concurrent") == 2, body)
+    print("== import & cross-process refresh protection ==")
+    sample_v1 = {
+        "format": "codearts-only/v1",
+        "product": "codearts",
+        "phone": "17017410732",
+        "codearts": {
+            "access_key_id": "AK-IMP-1",
+            "secret_access_key": "SK-IMP-1",
+            "security_token": "STS-IMP-1",
+            "expiration": "2099-01-01T00:00:00Z",
+            "refresh_token": "RT-IMP-1",
+            "account_id": "01a1ee-import-01",
+            "client_id": "CodeArts_Tui",
+            "dpop": {"privateJwk": {"kty": "EC", "crv": "P-256", "d": "priv-d", "x": "px", "y": "py"}},
+        },
+    }
+    bad_v1 = {"format": "codearts-only/v1", "codearts": {"account_id": "broken"}}
+    status, body = call("POST", "/codearts/accounts/import", {
+        "items": [sample_v1, bad_v1], "dryRun": True, "overwrite": False,
+    }, token=token)
+    check("import dryRun 200", status == 200 and body.get("dry_run") is True, (status, body))
+    check("import dryRun added 1", len(body.get("added") or []) == 1, body)
+    check("import dryRun invalid 1", len(body.get("invalid") or []) == 1, body)
+    check("import dryRun did not persist",
+          C.pool_for(wb_proxy.ACCOUNTS_DIR, trigger_auto=False).get("01a1ee-import-01") is None)
+
+    status, body = call("POST", "/codearts/accounts/import", {
+        "items": [sample_v1, dict(sample_v1)], "dryRun": False, "overwrite": False,
+    }, token=token)
+    check("import commit 200", status == 200, (status, body))
+    check("import added 1 deduped 1",
+          len(body.get("added") or []) == 1 and len(body.get("skipped") or []) == 1, body)
+    imp_acct = C.pool_for(wb_proxy.ACCOUNTS_DIR, trigger_auto=False).get("01a1ee-import-01")
+    check("import preserved client_id",
+          imp_acct is not None and imp_acct.auth.get("client_id") == "CodeArts_Tui",
+          getattr(imp_acct, "auth", None))
+    check("import preserved dpop privateJwk",
+          imp_acct is not None and (imp_acct.auth.get("dpop_private_key") or {}).get("d") == "priv-d",
+          getattr(imp_acct, "auth", None))
+
+    status, body = call("POST", "/codearts/accounts/import", {
+        "items": [sample_v1], "dryRun": False, "overwrite": False,
+    }, token=token)
+    check("import duplicate skipped", len(body.get("skipped") or []) == 1, body)
+
+    sample_v1_upd = json.loads(json.dumps(sample_v1))
+    sample_v1_upd["codearts"]["security_token"] = "STS-IMP-2"
+    status, body = call("POST", "/codearts/accounts/import", {
+        "items": [sample_v1_upd], "dryRun": False, "overwrite": True,
+    }, token=token)
+    check("import overwrite updated", len(body.get("updated") or []) == 1, body)
+    check("import overwrite stored new token",
+          imp_acct.auth.get("cloud_dragon_token") == "STS-IMP-2", imp_acct.auth)
+
+    # 模拟蓝绿重叠：磁盘已被另一个进程先刷新成 RT-DISK-NEW 与未过期时间，当前内存还是旧过期态，
+    # `_ensure_token` 必须从磁盘同步且零次调用上游 `refresh_token_for`。
+    imp_acct.auth["expiration"] = "2000-01-01T00:00:00Z"
+    imp_acct.auth["refresh_token"] = "RT-OLD"
+    disk_newer = dict(imp_acct.auth)
+    disk_newer["refresh_token"] = "RT-DISK-NEW"
+    disk_newer["cloud_dragon_token"] = "STS-DISK-NEW"
+    disk_newer["expiration"] = "2099-01-01T00:00:00Z"
+    disk_newer["updated_at"] = int(time.time()) + 100
+    C.save_auth(wb_proxy.ACCOUNTS_DIR, disk_newer)
+    orig_refresh_fn = C.refresh_token_for
+    refresh_calls = []
+    C.refresh_token_for = lambda *a, **kw: refresh_calls.append(1)
+    try:
+        C._ensure_token(imp_acct)
+    finally:
+        C.refresh_token_for = orig_refresh_fn
+    check("cross-process disk sync skips duplicate refresh",
+          len(refresh_calls) == 0 and imp_acct.auth.get("refresh_token") == "RT-DISK-NEW",
+          (refresh_calls, imp_acct.auth.get("refresh_token")))
+
+    # JWT refresh_token 携带 client_id 时，即使外层 JSON 误标为 codearts-agent 也必须纠正；
+    # 且 refresh_token_for 也优先采用 JWT 内的真实 client_id。
+    import base64
+    jwt_payload = base64.urlsafe_b64encode(
+        json.dumps({"client_id": "CodeArts_Tui", "sub": "uid-jwt-cid"}).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    jwt_rt = "eyJhbGciOiJFUzI1NiJ9.%s.sig" % jwt_payload
+    auth_fixed, err_fixed = C._normalize_import_item({
+        "user_id": "uid-jwt-cid",
+        "client_id": "codearts-agent",
+        "refresh_token": jwt_rt,
+        "cloud_dragon_token": "STS-JWT",
+        "access_key_id": "AK",
+        "secret_access_key": "SK",
+        "expiration": "2099-01-01T00:00:00Z",
+    })
+    check("import resolves client_id from refresh_token JWT",
+          err_fixed is None and (auth_fixed or {}).get("client_id") == "CodeArts_Tui",
+          (auth_fixed, err_fixed))
+    captured_forms = []
+    orig_req_token = C.request_token
+    C.request_token = lambda form, *a, **kw: (
+        captured_forms.append(dict(form)) or {
+            "user_id": "uid-jwt-cid",
+            "user_name": "u",
+            "domain_id": "d",
+            "refresh_token": jwt_rt,
+            "credentials": {
+                "access_key_id": "AK",
+                "secret_access_key": "SK",
+                "security_token": "STS",
+                "expiration": "2099-01-01T00:00:00Z",
+            },
+        }
+    )
+    try:
+        tok_out = C.refresh_token_for({"client_id": "codearts-agent", "refresh_token": jwt_rt})
+    finally:
+        C.request_token = orig_req_token
+    check("refresh_token_for sends JWT client_id",
+          bool(captured_forms) and captured_forms[0].get("client_id") == "CodeArts_Tui"
+          and tok_out.get("client_id") == "CodeArts_Tui",
+          (captured_forms, tok_out))
+
     wb_proxy.CURRENT_REALM = "codearts"
     status, body = call("POST", "/settings/save", {
         "codearts": {"enabled": False},

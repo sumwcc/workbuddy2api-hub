@@ -406,6 +406,19 @@ try:
     except C.CodeArtsBadRequest as exc:
         check("embedded parameter error is a 400", exc.status == 400, exc.status)
 
+    unsafe_img = C.CodeArtsStream(
+        io.BytesIO(b'data: {"error_code":"unsafe_image","error_msg":'
+                   b'"the content of image_url.url field is unsafe"}\n\n'),
+        "deepseek-v4.1-flash", acct, acct.pool)
+    try:
+        unsafe_img.preflight()
+        check("embedded unsafe image_url error is a 400", False)
+    except C.CodeArtsBadRequest as exc:
+        check("embedded unsafe image_url error is a 400", exc.status == 400, exc.status)
+    check("unsafe image_url did not cool account",
+          acct.cool_until == 0 and acct.err_count == 0,
+          (acct.cool_until, acct.err_count))
+
     import io
     stream = C.CodeArtsStream(io.BytesIO(b'data: {"text":"hello"}\n\ndata: [DONE]\n\n'),
                               "model", acct, acct.pool)
@@ -781,11 +794,119 @@ try:
     state.omit_identity = False
 
     print("== overview ==")
-    ov = C.overview(C.load_config(ACCOUNTS))
+    ov = C.overview(C.load_config(ACCOUNTS), force=True)
     check("overview service", ov["service"] == "codearts")
     check("overview accounts", len(ov["accounts"]) >= 1, ov)
     check("overview models", len(ov["models"]) >= 1, ov)
     check("health enabled", C.health(C.load_config(ACCOUNTS))["ok"] is True)
+
+    print("== 401 self-heal & anti-avalanche ==")
+    import io, urllib.error as _ue
+    pool = C.pool_for(ACCOUNTS, trigger_auto=False)
+    acct401 = pool.get("u1")
+    acct401.disabled = False
+    acct401.cool_until = 0
+    acct401.auth["updated_at"] = int(time.time()) - 120
+    orig_opener = C._opener
+    orig_refresh = C.refresh_token_for
+    orig_models = C.ensure_models
+    orig_baseline = C._sample_credit_used
+    try:
+        C.ensure_models = lambda a, timeout=8.0: []
+        C._sample_credit_used = lambda a: None
+
+        # 1) 聊天端点返回 401 decrypt token fail -> 自动强刷一次后同号重签重试成功
+        post_calls = [0]
+
+        class _FakeResp(object):
+            def __init__(self, payload):
+                self._buf = io.BytesIO(payload)
+            def readline(self):
+                return self._buf.readline()
+            def close(self):
+                pass
+
+        class _Opener401ThenOk(object):
+            def open(self, req, timeout=30.0):
+                post_calls[0] += 1
+                if post_calls[0] == 1:
+                    raise _ue.HTTPError(
+                        req.full_url, 401, "Unauthorized", {},
+                        io.BytesIO(b'{"error_msg":"Incorrect IAM authentication information: decrypt token fail"}'))
+                return _FakeResp(b'data: {"choices":[{"delta":{"content":"healed"}}]}\n\ndata: [DONE]\n\n')
+
+        C._opener = lambda proxy="": _Opener401ThenOk()
+        refresh_cnt = [0]
+        def _fake_refresh(auth, timeout=30.0, proxy=""):
+            refresh_cnt[0] += 1
+            return {
+                "user_id": auth.get("user_id") or "u1",
+                "user_name": auth.get("user_name") or "账号一",
+                "domain_id": "d1",
+                "refresh_token": "RT-HEALED-%d" % refresh_cnt[0],
+                "credentials": {
+                    "access_key_id": "AK-NEW",
+                    "secret_access_key": "SK-NEW",
+                    "security_token": "STS-NEW-%d" % refresh_cnt[0],
+                    "expiration": "2099-01-01T00:00:00Z",
+                },
+            }
+        C.refresh_token_for = _fake_refresh
+        healed_stream, healed_acct, _ = C.open_chat(
+            C.load_config(ACCOUNTS),
+            C.build_chat_body({"model": "GLM-5.2", "messages": [{"role": "user", "content": "hi"}]}, "s-401-ok"),
+            "s-401-ok",
+        )
+        healed_stream.close()
+        check("401 self-healed on same account",
+              healed_acct.uid == "u1" and post_calls[0] == 2 and refresh_cnt[0] == 1 and not healed_acct.disabled,
+              (post_calls[0], refresh_cnt[0], healed_acct.disabled))
+
+        # 2) 持续网关 401 decrypt token fail 仅软冷却、绝不永久 disabled=True
+        acct401.auth["updated_at"] = int(time.time())  # 刚刷过 (<60s)，不重复浪费 refresh_token
+        class _Always401(object):
+            def open(self, req, timeout=30.0):
+                raise _ue.HTTPError(
+                    req.full_url, 401, "Unauthorized", {},
+                    io.BytesIO(b'{"error_msg":"Incorrect IAM authentication information: decrypt token fail"}'))
+        C._opener = lambda proxy="": _Always401()
+        got_err = None
+        try:
+            C.open_chat(
+                C.load_config(ACCOUNTS),
+                C.build_chat_body({"model": "GLM-5.2", "messages": [{"role": "user", "content": "hi"}]}, "s-401-cool"),
+                "s-401-cool",
+            )
+        except C.CodeArtsAuthError as exc:
+            got_err = exc
+        check("persistent gateway 401 raises auth error", got_err is not None and not getattr(got_err, "permanent", False))
+        check("persistent gateway 401 cools instead of terminal disable",
+              acct401.disabled is False and acct401.cool_until > time.time(),
+              (acct401.disabled, acct401.cool_until))
+
+        # 3) 只有 refresh_token 本身报 permanent auth error 才真正停用
+        acct401.cool_until = 0
+        acct401.auth["updated_at"] = int(time.time()) - 120
+        def _dead_refresh(auth, timeout=30.0, proxy=""):
+            raise C.CodeArtsAuthError("refresh_token 已失效", status=400, permanent=True)
+        C.refresh_token_for = _dead_refresh
+        got_perm = None
+        try:
+            C.open_chat(
+                C.load_config(ACCOUNTS),
+                C.build_chat_body({"model": "GLM-5.2", "messages": [{"role": "user", "content": "hi"}]}, "s-401-dead"),
+                "s-401-dead",
+            )
+        except C.CodeArtsAuthError as exc:
+            got_perm = exc
+        check("dead refresh_token permanently disables account",
+              got_perm is not None and getattr(got_perm, "permanent", False) and acct401.disabled is True,
+              (got_perm, acct401.disabled))
+    finally:
+        C._opener = orig_opener
+        C.refresh_token_for = orig_refresh
+        C.ensure_models = orig_models
+        C._sample_credit_used = orig_baseline
 finally:
     stop_server(srv)
 

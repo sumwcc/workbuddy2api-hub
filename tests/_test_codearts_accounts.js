@@ -41,10 +41,17 @@ try {
   api = new Function(script + `
     window.updateUI = function(){};
     return {renderCodeartsAccounts: renderCodeartsAccounts,
+            renderCodeartsCards: renderCodeartsCards,
+            loadCodeartsOverview: loadCodeartsOverview,
             codeartsAccountAction: codeartsAccountAction,
             codeartsCheckinAll: codeartsCheckinAll,
             codeartsSetProxy: codeartsSetProxy,
             refreshCodeartsCredits: refreshCodeartsCredits,
+            clearCodeartsFilters: clearCodeartsFilters,
+            setUsage: function(v){ USAGE_BY_ACCOUNT = v; },
+            getUsage: function(){ return USAGE_BY_ACCOUNT; },
+            CODEARTS_FILTERS: CODEARTS_FILTERS,
+            WB_I18N: window.WB_I18N,
             setSlots: function(v){ PROXY_SLOTS = v; }};
   `)();
 } catch (e) {
@@ -148,6 +155,85 @@ assert.ok(evilHtml.includes("codeartsAccountAction('delete','xonmouseoveralert1'
   const checkin = POSTS.find(p => p.url.indexOf('/codearts/accounts/checkin') >= 0);
   assert.ok(checkin, '全员签到应 POST /codearts/accounts/checkin');
   assert.deepEqual(checkin.body, {}, '全员签到不应带 uid');
+
+  // 对齐 WorkBuddy：冷却倒计时+恢复时刻、历史过期限流区分、单模型冷却行、流量三列与筛选
+  const nowSec = Math.floor(Date.now() / 1000);
+  api.setUsage({
+    'u-cool': {account: 'u-cool', requests: 123, total_tokens: 4560000, cached_tokens: 1200000, prompt_tokens: 4000000, completion_tokens: 560000},
+  });
+  const richOverview = {
+    stats: {total: 4, healthy: 1, cooling: 1, disabled: 0, credits: 3000, credits_total: 4000, credits_used: 1000},
+    models: [{id: 'glm-5.3'}],
+    accounts: [
+      {uid: 'u-cool', nickname: '限流号', disabled: false, cooling: true,
+       cooldown_for: 45, cool_until_ts: nowSec + 45,
+       reason: 'Too many requests, the rate limit is 300000000 tokens per minute.',
+       token_remaining: '1h', expires_at: '', active_concurrent: 0, max_concurrent: 3},
+      {uid: 'u-rec', nickname: '已恢复号', disabled: false, cooling: false,
+       cooldown_for: 0, cool_until_ts: 0, last_cool_until_ts: nowSec - 120,
+       last_error: 'Too many requests', err_count: 0,
+       token_remaining: '1h', expires_at: '', active_concurrent: 0, max_concurrent: 3},
+      {uid: 'u-mod', nickname: '模型限流号', disabled: false, cooling: false,
+       model_cooldowns: {'glm-5.3': 300},
+       model_cooldown_list: [{model: 'glm-5.3', remaining: 300, expires_at: nowSec + 300}],
+       token_remaining: '1h', expires_at: '', active_concurrent: 0, max_concurrent: 3},
+      {uid: 'u-res', nickname: '保留积分号', disabled: false, cooling: false,
+       reserve_blocked: true, credits: {remain: 50, amount: 2000, used: 1950, days_left: 2.0, end_date: '2026-11-22'},
+       token_remaining: '1h', expires_at: '', active_concurrent: 0, max_concurrent: 3},
+      {uid: 'u-tok', nickname: '失效号', disabled: false, cooling: false,
+       token_expired: true, credits: {remain: 100, amount: 1000, used: 900, days_left: 5.0, end_date: '2026-11-25'},
+       token_remaining: '0m', expires_at: '', active_concurrent: 0, max_concurrent: 3},
+      {uid: 'u-dis', nickname: '停用号', disabled: true, cooling: false,
+       credits: {remain: 10, amount: 100, used: 90, days_left: -1.0},
+       token_remaining: '1h', expires_at: '', active_concurrent: 0, max_concurrent: 3},
+    ],
+  };
+  api.renderCodeartsCards(richOverview);
+  assert.ok(document.getElementById('codeartsCards').innerHTML.includes('已用流量'), '顶部卡片应展示已用流量');
+  api.renderCodeartsAccounts(richOverview);
+  const richHtml = box.innerHTML;
+  assert.ok(/<table class="data-cards codearts-account-cards">/.test(richHtml),
+    'CodeArts 表格应使用独立类 .codearts-account-cards，避免误命中 WorkBuddy 12 列下标样式');
+  assert.ok(richHtml.includes('冷却 45s') && richHtml.includes('恢复时刻 '), '冷却账号应展示倒计时与恢复时刻');
+  assert.ok(richHtml.includes('上次限流已到期'), '已到期历史错误不应伪装成当前限流');
+  assert.ok(richHtml.includes('部分限流 (1)') && richHtml.includes('glm-5.3') && richHtml.includes('cool-row'),
+    '模型级冷却应显示部分限流徽章及 cool-row 恢复时间');
+  assert.ok(richHtml.includes('保留积分') && richHtml.includes('临期') && richHtml.includes('7天内到期'),
+    '应正确渲染保留积分、临期与 7 天内到期徽章');
+  assert.ok(richHtml.includes('凭证失效') && richHtml.includes('请重新登录'), '失效号应展示凭证失效与重新登录提示');
+  assert.ok(richHtml.includes('123') && richHtml.includes('4.56M') && richHtml.includes('1.2M'),
+    '流量列应显示请求数、总 Token 与缓存用量');
+
+  // 完整覆盖所有状态筛选与关键字搜索
+  for (const [st, expectedName] of [
+    ['cooling', '限流号'], ['healthy', '已恢复号'], ['model_limited', '模型限流号'],
+    ['reserve', '保留积分号'], ['token_expired', '失效号'], ['disabled', '停用号'],
+  ]) {
+    api.CODEARTS_FILTERS.status = st;
+    api.renderCodeartsAccounts(richOverview);
+    assert.ok(box.innerHTML.includes(expectedName), st + ' 筛选应包含 ' + expectedName);
+  }
+  api.CODEARTS_FILTERS.status = '';
+  api.CODEARTS_FILTERS.query = '模型限流';
+  api.renderCodeartsAccounts(richOverview);
+  assert.ok(box.innerHTML.includes('模型限流号') && !box.innerHTML.includes('u-cool'), '关键字搜索应过滤昵称');
+  api.clearCodeartsFilters();
+  assert.ok(box.innerHTML.includes('限流号') && box.innerHTML.includes('停用号'), '清除筛选应恢复全部账号');
+
+  // EN i18n 无混译检查
+  for (const phrase of [
+    '恢复时刻 2026-11-20 15:00:00', '请重新登录', '停任务', '开任务',
+    '暂无网关调用统计', '已用流量', '部分限流 (1)', '凭证', '清冷却',
+    '上次异常（已恢复）：', '由本进程直接管理', '到点自动恢复', '手动/上游', 'CodeArts 目录',
+    '套餐临近 3 天内到期，优先调度消耗避免作废',
+  ]) {
+    const enOut = api.WB_I18N.translate(phrase);
+    assert.ok(!/[\u4e00-\u9fff]/.test(enOut), 'EN 翻译漏译: ' + phrase + ' -> ' + enOut);
+  }
+
+  // loadCodeartsOverview 在 /usage/by-account 失败时仍能安全回退渲染
+  await api.loadCodeartsOverview(false);
+  assert.ok(box.innerHTML.length > 0, 'loadCodeartsOverview 应完成渲染');
 
   console.log('codearts account assertions passed');
 })().catch(error => { console.log = realLog; console.error(error); process.exit(1); });
