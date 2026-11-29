@@ -415,6 +415,9 @@ try:
         check("embedded unsafe image_url error is a 400", False)
     except C.CodeArtsBadRequest as exc:
         check("embedded unsafe image_url error is a 400", exc.status == 400, exc.status)
+        check("unsafe image_url includes Chinese hint and original text",
+              "图片未通过上游安全审核" in str(exc) and "image_url.url field is unsafe" in str(exc),
+              str(exc))
     check("unsafe image_url did not cool account",
           acct.cool_until == 0 and acct.err_count == 0,
           (acct.cool_until, acct.err_count))

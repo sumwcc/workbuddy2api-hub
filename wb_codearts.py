@@ -4051,12 +4051,16 @@ def _classify_upstream_error(code, message, status=None):
     if ("tm.000010051" in joined or "无权调用该模型" in joined
             or "无权调用" in joined or "no permission" in joined):
         return CodeArtsModelError(message, status=403, code=code_str or "TM.000010051")
+    if "image_url.url field is unsafe" in joined:
+        hint = "图片未通过上游安全审核，请更换图片、移除会话历史中的旧图片或新开对话后重试"
+        msg_text = str(message or "").strip()
+        full_msg = "%s（%s）" % (hint, msg_text) if msg_text else hint
+        return CodeArtsBadRequest(full_msg, status=400, code=code_str or str(status or 400))
     if ("001001005" in joined or "001001044" in joined or "001001020" in joined
             or "request param is invalid" in joined
             or "message role cannot empty" in joined
             or "request model is not multimodal" in joined
             or "tool function cannot empty" in joined
-            or "image_url.url field is unsafe" in joined
             or _is_moderation_message(message)):
         return CodeArtsBadRequest(message, status=400, code=code_str or str(status or 400))
     if _is_concurrency_message(joined) or status == 429 or _is_rate_limit_message(joined):
