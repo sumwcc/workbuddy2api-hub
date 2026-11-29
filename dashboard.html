@@ -682,6 +682,7 @@ a:hover{text-decoration:underline}
 .realm-badge-cn{color:#a03c32;background:rgba(201,100,66,.12);border:1px solid rgba(201,100,66,.32);padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600}
 .realm-badge-codearts{color:#5b3fa0;background:rgba(124,92,214,.13);border:1px solid rgba(124,92,214,.34);padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600}
 .realm-badge-lingxi{color:#0f766e;background:rgba(13,148,136,.12);border:1px solid rgba(13,148,136,.32);padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600}
+.realm-badge-loomy{color:#b45309;background:rgba(217,119,6,.12);border:1px solid rgba(217,119,6,.32);padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600}
 .badge-effort{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;line-height:1.4;white-space:nowrap;margin:1px 2px;background:var(--think-soft);color:var(--think);border:1px solid rgba(138,106,150,.3);font-weight:600}
 .realm-filter{display:inline-flex;gap:6px;margin-left:8px}
 .realm-filter button{background:var(--panel2);border:1px solid var(--line);color:var(--dim);padding:3px 9px;font-size:11px}
@@ -816,6 +817,7 @@ a:hover{text-decoration:underline}
 [data-theme="dark"] .realm-badge-cn{color:#e09a80;background:rgba(201,100,66,.22);border-color:rgba(201,100,66,.42)}
 [data-theme="dark"] .realm-badge-codearts{color:#c4b1f5;background:rgba(124,92,214,.24);border-color:rgba(124,92,214,.46)}
 [data-theme="dark"] .realm-badge-lingxi{color:#5eead4;background:rgba(13,148,136,.22);border-color:rgba(20,184,166,.44)}
+[data-theme="dark"] .realm-badge-loomy{color:#fcd34d;background:rgba(217,119,6,.22);border-color:rgba(245,158,11,.44)}
 [data-theme="dark"] .realm-switch button.active#accountsRealmCn{color:var(--bad);border-color:var(--bad)}
 [data-theme="dark"] .modal-mask{background:rgba(0,0,0,.65)}
 /* The page sections are toggled by a class so the inline head script can
@@ -5592,13 +5594,15 @@ html[data-ui="next"] .realm-card .credit-summary span[style*="font-size:22px"]{f
 html[data-ui="next"] .realm-badge-intl,
 html[data-ui="next"] .realm-badge-cn,
 html[data-ui="next"] .realm-badge-codearts,
-html[data-ui="next"] .realm-badge-lingxi{
+html[data-ui="next"] .realm-badge-lingxi,
+html[data-ui="next"] .realm-badge-loomy{
   border-radius:999px!important;padding:3px 8px!important;font-size:9.5px!important;font-weight:700!important;
 }
 html[data-ui="next"] .realm-badge-intl{background:var(--accent-soft)!important;color:var(--accent)!important;border:1px solid rgba(79,70,229,.18)!important}
 html[data-ui="next"] .realm-badge-cn{background:var(--warn-soft)!important;color:var(--warn)!important;border:1px solid rgba(247,144,9,.2)!important}
 html[data-ui="next"] .realm-badge-codearts{background:var(--accent2-soft)!important;color:#047857!important;border:1px solid rgba(18,183,106,.2)!important}
 html[data-ui="next"] .realm-badge-lingxi{background:rgba(13,148,136,.12)!important;color:#0f766e!important;border:1px solid rgba(13,148,136,.22)!important}
+html[data-ui="next"] .realm-badge-loomy{background:rgba(217,119,6,.12)!important;color:#b45309!important;border:1px solid rgba(217,119,6,.24)!important}
 html[data-ui="next"] .badge{
   border-radius:999px!important;font-size:9.5px!important;padding:3px 7px!important;font-weight:650!important;
 }
@@ -6158,6 +6162,24 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       </div>
     </div>
 
+    <!-- 卡片 4b: Loomy (讯飞) -->
+    <div id="tabLoomy" class="realm-card" onclick="switchViewRealm('loomy')" style="display:none">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+        <span class="realm-badge-loomy">Loomy (讯飞)</span>
+        <span id="tabLoomyHost" class="mono" style="font-size:11px;color:var(--dim)">loomyad.xunfei.cn</span>
+        <span id="tabLoomyDefaultBadge" class="badge ok mini" style="font-weight:600;display:none">默认出口</span>
+        <span id="tabLoomyViewBadge" class="badge s mini" style="display:none">当前视图</span>
+        <span id="tabLoomyOffline" class="badge bad mini" style="display:none">离线</span>
+      </div>
+      <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div class="credit-summary" style="display:flex;align-items:baseline;gap:5px;flex-wrap:wrap;min-width:0">
+          <span id="tabLoomyHealthy" style="font-size:22px;font-weight:700;color:var(--accent);letter-spacing:-.5px" title="可用账号数 / 账号总数">—</span>
+          <span style="font-size:12px;color:var(--dim)">/ <span id="tabLoomyTotal" style="color:var(--fg);font-weight:600">0</span> 账号 · <span id="tabLoomyModels" style="color:var(--fg);font-weight:600">0</span> 模型 · <span id="tabLoomyCredits" style="color:var(--fg);font-weight:600">—</span> 积分</span>
+        </div>
+        <span id="tabLoomyKeyBadge" class="badge s mini" style="font-weight:600">0 个 Key</span>
+      </div>
+    </div>
+
     <!-- 卡片 5: 网关出口控制 -->
     <div id="cardGatewayCtrl" class="realm-card gateway-ctrl" style="cursor:default">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
@@ -6203,6 +6225,10 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
   <!-- 灵犀视图的统计条 -->
   <div id="lingxiSummary" style="display:none;margin-bottom:18px">
     <div class="cards" id="lingxiCards"></div>
+  </div>
+  <!-- Loomy 视图的统计条 -->
+  <div id="loomySummary" style="display:none;margin-bottom:18px">
+    <div class="cards" id="loomyCards"></div>
   </div>
 
   <div class="console-insights" id="consoleInsights">
@@ -6266,6 +6292,7 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
           <button type="button" data-realm="cn" onclick="switchViewRealm('cn')">国内版</button>
           <button type="button" data-realm="codearts" id="nextGatewayRealmCodearts" onclick="switchViewRealm('codearts')">CodeArts</button>
           <button type="button" data-realm="lingxi" id="nextGatewayRealmLingxi" onclick="switchViewRealm('lingxi')">灵犀</button>
+          <button type="button" data-realm="loomy" id="nextGatewayRealmLoomy" onclick="switchViewRealm('loomy')">Loomy</button>
         </div>
       </div>
     </div>
@@ -6331,6 +6358,7 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       <button type="button" id="accountsRealmCn" onclick="switchViewRealm('cn')" aria-pressed="false">国内版</button>
       <button type="button" id="accountsRealmCodearts" onclick="switchViewRealm('codearts')" aria-pressed="false" style="display:none">CodeArts</button>
       <button type="button" id="accountsRealmLingxi" onclick="switchViewRealm('lingxi')" aria-pressed="false" style="display:none">灵犀</button>
+      <button type="button" id="accountsRealmLoomy" onclick="switchViewRealm('loomy')" aria-pressed="false" style="display:none">Loomy</button>
     </div>
     <div id="accountsSubTabs" class="accounts-subtabs" role="tablist" aria-label="账号子页面">
       <button type="button" id="acctSubTabAccounts" role="tab" onclick="switchAccountsSubTab('accounts')" aria-selected="true">账号列表</button>
@@ -6338,6 +6366,7 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       <button type="button" id="acctSubTabActivity" role="tab" onclick="switchAccountsSubTab('activity')" aria-selected="false">签到与活跃记录</button>
       <button type="button" id="acctSubTabCaAccounts" role="tab" onclick="switchAccountsSubTab('accounts')" aria-selected="true" style="display:none">账号</button>
       <button type="button" id="acctSubTabLxAccounts" role="tab" onclick="switchAccountsSubTab('accounts')" aria-selected="true" style="display:none">账号</button>
+      <button type="button" id="acctSubTabLmAccounts" role="tab" onclick="switchAccountsSubTab('accounts')" aria-selected="true" style="display:none">账号</button>
       <button type="button" id="acctSubTabLxActivity" role="tab" onclick="switchAccountsSubTab('activity')" aria-selected="false" style="display:none">签到记录</button>
       <button type="button" id="acctSubTabRequests" role="tab" onclick="switchAccountsSubTab('requests')" aria-selected="false">使用记录</button>
     </div>
@@ -6400,6 +6429,38 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       </div>
     </div>
     <div id="lingxiAccounts"></div>
+  </section>
+  <!-- Loomy 视图：讯飞 Loomy 账号池由本进程直接管理。 -->
+  <section id="loomyAccountsSection" style="display:none">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px">
+      <h2 style="margin:0">Loomy 账号<em id="loomyAcctCount"></em></h2>
+      <div class="legend" style="margin:0">原生 OpenAI 流式直连（自动防 60s 504、图片自动切 kb.vision、14 天会话到期优先调度）。</div>
+    </div>
+    <div class="console-filterbar acct-filterbar" aria-label="Loomy 账号筛选">
+      <input id="loomySearchFilter" class="console-search" type="search" placeholder="搜索手机号、备注或 UID" aria-label="搜索 Loomy 账号" oninput="LOOMY_FILTERS.query=this.value;if(window.LOOMY_OVERVIEW)renderLoomyAccounts(window.LOOMY_OVERVIEW)">
+      <button type="button" class="sec mini" id="btnLoomyRefresh" onclick="loadLoomyOverview(true)" title="立即刷新 Loomy 账号列表">刷新</button>
+      <select id="loomyStatusFilter" aria-label="Loomy 账号状态" onchange="LOOMY_FILTERS.status=this.value;if(window.LOOMY_OVERVIEW)renderLoomyAccounts(window.LOOMY_OVERVIEW)">
+        <option value="">全部状态</option><option value="ok">可用</option><option value="cooling">冷却中</option><option value="expired">已过期</option><option value="disabled">已停用</option>
+      </select>
+      <span class="console-filter-count" id="loomyFilterCount">全部账号</span>
+      <button type="button" class="sec mini" onclick="clearLoomyFilters()">清除筛选</button>
+    </div>
+    <div class="toolbar">
+      <button onclick="openLoomyImportModal()">+ 导入 Session / JSON</button>
+      <button class="sec" id="btnLoomyExport" onclick="exportLoomyAccounts(this)" title="有勾选时导出勾选账号，未勾选时导出当前筛选结果">导出 JSON</button>
+      <button class="sec" onclick="refreshLoomyCredits(this)">刷新积分</button>
+      <button class="sec" onclick="loomyKeepalive(this)">巡检保活</button>
+      <div class="tb-group tb-bulk">
+        <span class="console-filter-count" id="loomySelectedCount" style="display:none"></span>
+        <span class="tb-bulk-trio">
+          <button class="sec" onclick="loomyBatchAction('enable', this)">批量启用</button>
+          <button class="sec" onclick="loomyBatchAction('disable', this)">批量停用</button>
+          <button class="sec" onclick="loomyBatchAction('clear-cooldown', this)">批量清冷却</button>
+          <button class="danger" onclick="loomyBatchAction('delete', this)">批量删除</button>
+        </span>
+      </div>
+    </div>
+    <div id="loomyAccounts"></div>
   </section>
   <section id="workbuddyAccountsSection">
     <h2 title="多个账号按会话粘性 + 轮询使用；某个账号被上游拒绝时自动切到下一个">
@@ -7375,6 +7436,51 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
         <button onclick="saveLingxiSettings(this)">保存灵犀设置</button>
         <button class="sec" onclick="testLingxiConnection(this)">测试连接</button>
         <span id="setLingxiHint" style="font-size:12px;color:var(--dim)"></span>
+      </div>
+    </section>
+
+    <section class="panel" style="margin-bottom:18px">
+      <h2>Loomy 接入 <em id="setLoomyState"></em></h2>
+      <p class="hint" style="margin-top:-6px">
+        启用后将在顶部和账号页显示「Loomy (讯飞)」出口；支持在 <code>new-api</code> 渠道通过 <code>X-Realm: loomy</code> 或绑定专属 API Key 分流调用。
+      </p>
+      <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:13px">
+          <input id="setLoomyEnabled" type="checkbox" style="margin:0">
+          启用 Loomy 出口
+        </label>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px">
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">上游网关 Base URL</div>
+          <input id="setLoomyBaseUrl" type="text" placeholder="https://loomyad.xunfei.cn/api/v1"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">客户端版本头 (loomy-version)</div>
+          <input id="setLoomyVersion" type="text" placeholder="0.9.39"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">单号最大并发</div>
+          <input id="setLoomyMaxConcurrent" type="number" min="1" max="20"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">低余额保留积分</div>
+          <input id="setLoomyReservePoints" type="number" min="0" step="10"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">核心池大小</div>
+          <input id="setLoomyCorePoolSize" type="number" min="1" max="100"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px">
+        <button onclick="saveLoomySettings(this)">保存 Loomy 设置</button>
+        <button class="sec" onclick="testLoomyConnection(this)">测试连接</button>
+        <span id="setLoomyHint" style="font-size:12px;color:var(--dim)"></span>
       </div>
     </section>
 
@@ -8731,6 +8837,52 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
   </div>
 </div>
 
+<div class="modal-mask" id="loomyImportModal">
+  <div class="modal" role="dialog" aria-modal="true" style="width:min(720px,100%)">
+    <div class="modal-hd">
+      <h2>批量导入 Loomy 账号 (Session / JSON)</h2>
+      <button class="modal-x" onclick="closeLoomyImportModal()" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-bd">
+      <p class="hint" style="margin-top:0">
+        支持多选 <code>loomy/v1</code> 账号 JSON 文件（如 <code>账号01_xxx.json</code>，自动带入文件名备注、永久余额与 14 天到期时间），
+        也支持粘贴 JSON 对象/数组或纯文本 <code>session</code> / <code>uid:session</code>（每行一条）。
+      </p>
+      <div class="realm-switch" role="tablist" aria-label="Loomy 导入方式" style="margin-bottom:12px">
+        <button type="button" id="lmImportModeFile" class="active" role="tab" aria-selected="true"
+                aria-controls="lmImportFilePane" onclick="setLoomyImportMode('file')">选择 JSON 文件</button>
+        <button type="button" id="lmImportModePaste" role="tab" aria-selected="false"
+                aria-controls="lmImportPastePane" onclick="setLoomyImportMode('paste')">粘贴 Session / JSON</button>
+      </div>
+      <div id="lmImportFilePane" role="tabpanel">
+        <div style="margin-bottom:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="sec" id="btnLoomyImportPick" onclick="pickLoomyImportFiles()">选择 JSON 文件（可多选）…</button>
+          <span class="hint" style="margin:0">选好后自动校验并生成预览</span>
+        </div>
+      </div>
+      <div id="lmImportPastePane" role="tabpanel" style="display:none">
+        <textarea id="lmImportPasteInput" rows="6" spellcheck="false" autocomplete="off"
+                  placeholder='粘贴 loomy/v1 JSON、JSON 数组，或每行一条 session / uid:session'
+                  style="width:100%;box-sizing:border-box;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px 12px;color:var(--fg);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.6;resize:vertical"></textarea>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px">
+          <button class="sec" onclick="parseLoomyImportPaste()">解析并预览</button>
+        </div>
+      </div>
+      <div id="loomyImportBody"><p class="hint">尚未选择文件或粘贴内容。</p></div>
+    </div>
+    <div class="modal-ft" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+      <label class="sec" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+        <input type="checkbox" id="lmImportOverwrite" style="margin:0" onchange="revalidateLoomyImport()">
+        覆盖同 UID 账号
+      </label>
+      <div style="display:flex;gap:8px">
+        <button class="sec" onclick="closeLoomyImportModal()">取消</button>
+        <button id="btnLoomyImportCommit" onclick="commitLoomyImport(this)" disabled>确认导入</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="modal-mask" id="loginModal">
   <div class="modal" role="dialog" aria-modal="true">
     <div class="modal-hd">
@@ -9199,24 +9351,27 @@ window.MODEL_ALIASES = {};
    请求；默认关，与后端缺省口径一致。 */
 window.MODEL_ALIASES_ENABLED = false;
 
-let ACCOUNTS_SUB_TAB = { wb: 'accounts', codearts: 'accounts', lingxi: 'accounts' };
+let ACCOUNTS_SUB_TAB = { wb: 'accounts', codearts: 'accounts', lingxi: 'accounts', loomy: 'accounts' };
 
 function accountsCurrentSubTab(){
   if(window.VIEW_REALM === 'codearts') return ACCOUNTS_SUB_TAB.codearts || 'accounts';
   if(window.VIEW_REALM === 'lingxi') return ACCOUNTS_SUB_TAB.lingxi || 'accounts';
+  if(window.VIEW_REALM === 'loomy') return ACCOUNTS_SUB_TAB.loomy || 'accounts';
   return ACCOUNTS_SUB_TAB.wb || 'accounts';
 }
 
 function syncAccountsSubTabs(){
   const isCa = (window.VIEW_REALM === 'codearts');
   const isLx = (window.VIEW_REALM === 'lingxi');
-  const isExt = isCa || isLx;
-  let sub = isCa ? ACCOUNTS_SUB_TAB.codearts : (isLx ? ACCOUNTS_SUB_TAB.lingxi : ACCOUNTS_SUB_TAB.wb);
-  if(isCa && sub !== 'accounts' && sub !== 'requests') sub = 'accounts';
+  const isLm = (window.VIEW_REALM === 'loomy');
+  const isExt = isCa || isLx || isLm;
+  let sub = isCa ? ACCOUNTS_SUB_TAB.codearts : (isLx ? ACCOUNTS_SUB_TAB.lingxi : (isLm ? ACCOUNTS_SUB_TAB.loomy : ACCOUNTS_SUB_TAB.wb));
+  if((isCa || isLm) && sub !== 'accounts' && sub !== 'requests') sub = 'accounts';
   if(isLx && !['accounts', 'activity', 'requests'].includes(sub)) sub = 'accounts';
   if(!isExt && !['accounts', 'disabled', 'activity', 'requests'].includes(sub)) sub = 'accounts';
   if(isCa) ACCOUNTS_SUB_TAB.codearts = sub;
   else if(isLx) ACCOUNTS_SUB_TAB.lingxi = sub;
+  else if(isLm) ACCOUNTS_SUB_TAB.loomy = sub;
   else ACCOUNTS_SUB_TAB.wb = sub;
 
   const setTabBtn = (id, show, active) => {
@@ -9232,6 +9387,7 @@ function syncAccountsSubTabs(){
   setTabBtn('acctSubTabCaAccounts', isCa, isCa && sub === 'accounts');
   setTabBtn('acctSubTabLxAccounts', isLx, isLx && sub === 'accounts');
   setTabBtn('acctSubTabLxActivity', isLx, isLx && sub === 'activity');
+  setTabBtn('acctSubTabLmAccounts', isLm, isLm && sub === 'accounts');
   setTabBtn('acctSubTabRequests', true, sub === 'requests');
 
   const setVis = (id, show) => {
@@ -9250,6 +9406,8 @@ function syncAccountsSubTabs(){
   setVis('codeartsAccountsSection', isCa && sub === 'accounts');
   setVis('lingxiSummary', isLx);
   setVis('lingxiAccountsSection', isLx && sub === 'accounts');
+  setVis('loomySummary', isLm);
+  setVis('loomyAccountsSection', isLm && sub === 'accounts');
 
   const recentHost = document.getElementById('accountsRecentHost');
   const recentSec = document.getElementById('recentRequestsSection');
@@ -9269,10 +9427,13 @@ function syncAccountsSubTabs(){
 function switchAccountsSubTab(sub){
   const isCa = (window.VIEW_REALM === 'codearts');
   const isLx = (window.VIEW_REALM === 'lingxi');
+  const isLm = (window.VIEW_REALM === 'loomy');
   if(isCa){
     ACCOUNTS_SUB_TAB.codearts = (sub === 'requests') ? 'requests' : 'accounts';
   } else if(isLx){
     ACCOUNTS_SUB_TAB.lingxi = ['accounts', 'activity', 'requests'].includes(sub) ? sub : 'accounts';
+  } else if(isLm){
+    ACCOUNTS_SUB_TAB.loomy = (sub === 'requests') ? 'requests' : 'accounts';
   } else {
     ACCOUNTS_SUB_TAB.wb = ['accounts', 'disabled', 'activity', 'requests'].includes(sub) ? sub : 'accounts';
   }
@@ -9284,6 +9445,7 @@ function switchAccountsSubTab(sub){
     else if(activeSub === 'accounts' || activeSub === 'disabled'){
       if(isCa) loadCodeartsOverview(true);
       else if(isLx) loadLingxiOverview(true);
+      else if(isLm) loadLoomyOverview(true);
       else loadAccounts(false);
     }
   }
@@ -9294,13 +9456,16 @@ function updateUI(){
   const isCnView = (window.VIEW_REALM === "cn");
   const isCodeartsView = (window.VIEW_REALM === "codearts");
   const isLingxiView = (window.VIEW_REALM === "lingxi");
-  const isExtView = isCodeartsView || isLingxiView;
+  const isLoomyView = (window.VIEW_REALM === "loomy");
+  const isExtView = isCodeartsView || isLingxiView || isLoomyView;
   const caEnabled = (window.REALM_OPTIONS || []).includes("codearts");
   const lxEnabled = (window.REALM_OPTIONS || []).includes("lingxi");
+  const lmEnabled = (window.REALM_OPTIONS || []).includes("loomy");
   const tIntl = document.getElementById("tabIntl");
   const tCn = document.getElementById("tabCn");
   const tCa = document.getElementById("tabCodearts");
   const tLx = document.getElementById("tabLingxi");
+  const tLm = document.getElementById("tabLoomy");
   if(tIntl) tIntl.className = "realm-card" + (isIntlView ? " active" : "");
   if(tCn) tCn.className = "realm-card" + (isCnView ? " active" : "");
   if(tCa){
@@ -9311,6 +9476,10 @@ function updateUI(){
     tLx.style.display = lxEnabled ? "" : "none";
     tLx.className = "realm-card" + (isLingxiView ? " active" : "");
   }
+  if(tLm){
+    tLm.style.display = lmEnabled ? "" : "none";
+    tLm.className = "realm-card" + (isLoomyView ? " active" : "");
+  }
   const vbIntl = document.getElementById("tabIntlViewBadge");
   if(vbIntl) vbIntl.style.display = isIntlView ? "inline-block" : "none";
   const vbCn = document.getElementById("tabCnViewBadge");
@@ -9319,6 +9488,8 @@ function updateUI(){
   if(vbCa) vbCa.style.display = isCodeartsView ? "inline-block" : "none";
   const vbLx = document.getElementById("tabLingxiViewBadge");
   if(vbLx) vbLx.style.display = isLingxiView ? "inline-block" : "none";
+  const vbLm = document.getElementById("tabLoomyViewBadge");
+  if(vbLm) vbLm.style.display = isLoomyView ? "inline-block" : "none";
 
   // 账号页页头的版本切换与上面两张卡片同一份状态（VIEW_REALM），所以两边永远
   // 一起亮：在账号页切过去，回网关页看到的就是刚切的那一版，反之亦然。
@@ -9344,12 +9515,18 @@ function updateUI(){
     rsLx.classList.toggle("active", isLingxiView);
     rsLx.setAttribute("aria-pressed", isLingxiView ? "true" : "false");
   }
+  const rsLm = document.getElementById("accountsRealmLoomy");
+  if(rsLm){
+    rsLm.style.display = lmEnabled ? "" : "none";
+    rsLm.classList.toggle("active", isLoomyView);
+    rsLm.setAttribute("aria-pressed", isLoomyView ? "true" : "false");
+  }
 
   // 区块标题上的出口标签：这几个区块的内容都按当前视图区域取（账号、禁用汇总、
   // 最近请求、模型清单），标出来免得把国际版的数字看成全局的。用 <em> 承载：
   // 侧栏导航由 h2 生成时会剥掉 <em>，所以标签不会串进导航项。
   const sectionRealm = isIntlView ? "（国际版）"
-    : (isCnView ? "（国内版）" : (isCodeartsView ? "（CodeArts）" : "（灵犀）"));
+    : (isCnView ? "（国内版）" : (isCodeartsView ? "（CodeArts）" : (isLingxiView ? "（灵犀）" : "（Loomy）")));
   ["disabledRealmTag", "recentRealmTag", "modelsRealmTag"].forEach(function(id){
     const el = document.getElementById(id);
     if(el) el.textContent = sectionRealm;
@@ -9364,6 +9541,7 @@ function updateUI(){
   const isCnGw = (gwRealm === "cn");
   const isCaGw = (gwRealm === "codearts");
   const isLxGw = (gwRealm === "lingxi");
+  const isLmGw = (gwRealm === "loomy");
   const dbIntl = document.getElementById("tabIntlDefaultBadge");
   if(dbIntl) dbIntl.style.display = isIntlGw ? "inline-block" : "none";
   const dbCn = document.getElementById("tabCnDefaultBadge");
@@ -9372,19 +9550,22 @@ function updateUI(){
   if(dbCa) dbCa.style.display = isCaGw ? "inline-block" : "none";
   const dbLx = document.getElementById("tabLingxiDefaultBadge");
   if(dbLx) dbLx.style.display = isLxGw ? "inline-block" : "none";
+  const dbLm = document.getElementById("tabLoomyDefaultBadge");
+  if(dbLm) dbLm.style.display = isLmGw ? "inline-block" : "none";
 
   const gwName = document.getElementById("activeGatewayName");
   if(gwName) {
     gwName.textContent = isIntlGw ? "国际版 (Global)"
-      : (isCnGw ? "国内版 (China)" : (isCaGw ? "CodeArts (华为云)" : "灵犀 (WPS)"));
+      : (isCnGw ? "国内版 (China)" : (isCaGw ? "CodeArts (华为云)" : (isLxGw ? "灵犀 (WPS)" : "Loomy (讯飞)")));
     gwName.style.color = isIntlGw ? "var(--accent)"
-      : (isCnGw ? "var(--bad)" : (isCaGw ? "#5b3fa0" : "#0f766e"));
+      : (isCnGw ? "var(--bad)" : (isCaGw ? "#5b3fa0" : (isLxGw ? "#0f766e" : "#b45309")));
   }
   const ep = document.getElementById("activeEndpoint");
   if(ep) ep.textContent = isIntlGw ? "https://www.workbuddy.ai/v2"
     : (isCnGw ? "https://copilot.tencent.com/v2"
       : (isCaGw ? ((window.CODEARTS_OVERVIEW || {}).base_url || "华为云 CodeArts")
-                : ((window.LINGXI_OVERVIEW || {}).base_url || "https://lingxi.wps.cn")));
+        : (isLxGw ? ((window.LINGXI_OVERVIEW || {}).base_url || "https://lingxi.wps.cn")
+                  : ((window.LOOMY_OVERVIEW || {}).base_url || "https://loomyad.xunfei.cn/api/v1"))));
 
   const gwOptions = (window.REALM_OPTIONS && window.REALM_OPTIONS.length)
     ? window.REALM_OPTIONS : ["intl", "cn"];
@@ -9419,9 +9600,10 @@ function updateUI(){
   const cnKeys = keys.filter(k => k.enabled !== false && k.realm === 'cn').length;
   const caKeys = keys.filter(k => k.enabled !== false && k.realm === 'codearts').length;
   const lxKeys = keys.filter(k => k.enabled !== false && k.realm === 'lingxi').length;
+  const lmKeys = keys.filter(k => k.enabled !== false && k.realm === 'loomy').length;
   const followKeys = keys.filter(k => k.enabled !== false && !k.realm).length;
   const activeKeysTotal = isIntlGw ? (intlKeys + followKeys)
-    : (isCnGw ? (cnKeys + followKeys) : ((isCaGw ? caKeys : lxKeys) + followKeys));
+    : (isCnGw ? (cnKeys + followKeys) : ((isCaGw ? caKeys : (isLxGw ? lxKeys : lmKeys)) + followKeys));
 
   const elGwKeyBadge = document.getElementById("activeGatewayKeyCount");
   if(elGwKeyBadge) elGwKeyBadge.textContent = activeKeysTotal + ' 个 Key 生效';
@@ -9435,6 +9617,8 @@ function updateUI(){
   if(elCaKey) elCaKey.textContent = caKeys + ' 个 Key';
   const elLxKey = document.getElementById("tabLingxiKeyBadge");
   if(elLxKey) elLxKey.textContent = lxKeys + ' 个 Key';
+  const elLmKey = document.getElementById("tabLoomyKeyBadge");
+  if(elLmKey) elLmKey.textContent = lmKeys + ' 个 Key';
 
   // 左侧卡片账号数与积分统计：大数字是「总剩余」（含停用账号），副行的
   // 「可用」只算 isAcctActive（启用且未触发保留/限额护栏）的账号——与旁边
@@ -9525,6 +9709,25 @@ function updateUI(){
     catch(e) { elLxHost.textContent = lx.base_url; }
   }
 
+  // Loomy 卡片
+  const lm = window.LOOMY_OVERVIEW || {};
+  const lmSum = lm.summary || {};
+  const elLmHealthy = document.getElementById("tabLoomyHealthy");
+  if(elLmHealthy) elLmHealthy.textContent = (lmSum.ready != null) ? lmSum.ready : "—";
+  const elLmTotal = document.getElementById("tabLoomyTotal");
+  if(elLmTotal) elLmTotal.textContent = (lmSum.total != null) ? lmSum.total : 0;
+  const elLmModels = document.getElementById("tabLoomyModels");
+  if(elLmModels) elLmModels.textContent = (lm.models && lm.models.count != null) ? lm.models.count : 0;
+  const elLmCredits = document.getElementById("tabLoomyCredits");
+  if(elLmCredits) elLmCredits.textContent = fmtCredits(lmSum.total_available_balance);
+  const elLmOffline = document.getElementById("tabLoomyOffline");
+  if(elLmOffline) elLmOffline.style.display = (lm.online === false) ? "inline-block" : "none";
+  const elLmHost = document.getElementById("tabLoomyHost");
+  if(elLmHost && lm.base_url){
+    try { elLmHost.textContent = new URL(lm.base_url).host; }
+    catch(e) { elLmHost.textContent = lm.base_url; }
+  }
+
   // 账号子页面互斥显示：第一层切换版本（国际版 / 国内版 / CodeArts / 灵犀），第二层切分互斥子页面。
   syncAccountsSubTabs();
   const wbCards = document.getElementById("cards");
@@ -9556,6 +9759,9 @@ function loadRealmViewTasks(r){
       }
     });
     return [lxTask, loadModels(), analytics, refresh()];
+  }
+  if(r === "loomy"){
+    return [loadLoomyOverview(true), loadModels(), analytics, refresh()];
   }
   // 成长任务只服务「任务与福利」页，上游耗时约 2 秒；切视图时后台刷新，不拖慢账号页切换。
   if(typeof loadGrowthTasks === 'function') loadGrowthTasks().catch(() => {});
@@ -9589,7 +9795,7 @@ async function switchViewRealm(r){
   // 重取一次，否则切到国际版后它还在列上一次（国内版）的目录。不 await——
   // 它要 import wb_agents 并探测本机客户端，比其它接口慢得多。
   if(typeof loadAgents === 'function') loadAgents();
-  if(r === "codearts" || r === "lingxi"){
+  if(r === "codearts" || r === "lingxi" || r === "loomy"){
     await Promise.all(loadRealmViewTasks(r));
     return;
   }
@@ -9600,6 +9806,7 @@ function realmLabel(r){
   if(r === "intl") return "国际版";
   if(r === "cn") return "国内版";
   if(r === "lingxi") return "灵犀";
+  if(r === "loomy") return "Loomy";
   return "CodeArts";
 }
 
@@ -11401,6 +11608,443 @@ async function testLingxiConnection(btn){
   }
 }
 
+/* ==================== Loomy (讯飞) 管理逻辑 ==================== */
+window.LOOMY_OVERVIEW = null;
+const LOOMY_FILTERS = { query: '', status: '' };
+const LOOMY_SELECTED_UIDS = new Set();
+const LOOMY_TESTING_UIDS = new Set();
+let _loomyImportPayload = null;
+let _loomyImportMode = 'file';
+
+function clearLoomyFilters(){
+  LOOMY_FILTERS.query = '';
+  LOOMY_FILTERS.status = '';
+  const q = document.getElementById('loomySearchFilter');
+  const s = document.getElementById('loomyStatusFilter');
+  if(q) q.value = '';
+  if(s) s.value = '';
+  if(window.LOOMY_OVERVIEW) renderLoomyAccounts(window.LOOMY_OVERVIEW);
+}
+
+function loomyFilteredAccounts(data){
+  const list = (data && Array.isArray(data.accounts)) ? data.accounts : [];
+  const q = (LOOMY_FILTERS.query || '').trim().toLowerCase();
+  const st = LOOMY_FILTERS.status || '';
+  return list.filter(a => {
+    if(st && a.status !== st) return false;
+    if(q){
+      const hay = [a.uid, a.nickname, a.phone, a.note, a.disabled_reason, a.last_error].join(' ').toLowerCase();
+      if(!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function renderLoomySummary(data){
+  const box = document.getElementById('loomyCards');
+  if(!box || !data) return;
+  const s = data.summary || {};
+  box.innerHTML = ''
+    + '<div class="card"><div class="k">可用账号</div><div class="v">' + (s.ready || 0) + ' / ' + (s.total || 0) + '</div><div class="s">冷却 ' + (s.cooling || 0) + ' · 停用 ' + (s.disabled || 0) + '</div></div>'
+    + '<div class="card"><div class="k">总可用积分</div><div class="v">' + fmtCredits(s.total_available_balance) + '</div><div class="s">永久 ' + fmtCredits(s.total_balance) + ' + 今日赠额 ' + fmtCredits(s.total_daily_balance) + '</div></div>'
+    + '<div class="card"><div class="k">累计已消耗</div><div class="v">' + fmtCredits(s.total_hub_points_spent) + '</div><div class="s">在途请求 ' + (s.in_flight || 0) + '</div></div>';
+}
+
+function loomySlotSelectHtml(a){
+  const slots = (typeof PROXY_SLOTS !== 'undefined' && Array.isArray(PROXY_SLOTS)) ? PROXY_SLOTS : [];
+  const cur = a.proxy_slot || '';
+  const opts = ['<option value="">直连</option>'].concat(slots.map(s => {
+    const id = String(s.id || '');
+    const lbl = s.name || s.label || id;
+    return '<option value="' + esc(id) + '"' + (cur === id ? ' selected' : '') + '>' + esc(lbl) + '</option>';
+  }));
+  return '<select style="max-width:120px;font-size:12px" onchange="loomySetProxySlot(\'' + esc(a.uid) + '\', this.value, this)">' + opts.join('') + '</select>';
+}
+
+function renderLoomyAccounts(data){
+  const box = document.getElementById('loomyAccounts');
+  if(!box) return;
+  renderLoomySummary(data);
+  const all = (data && Array.isArray(data.accounts)) ? data.accounts : [];
+  const rows = loomyFilteredAccounts(data);
+  const cntEl = document.getElementById('loomyAcctCount');
+  if(cntEl) cntEl.textContent = '（共 ' + all.length + ' 个，可用 ' + ((data.summary || {}).ready || 0) + ' 个）';
+  const fEl = document.getElementById('loomyFilterCount');
+  if(fEl) fEl.textContent = (rows.length === all.length) ? ('全部 ' + all.length + ' 个') : ('筛选 ' + rows.length + ' / ' + all.length);
+
+  // 清理已不存在的选中项
+  const validUids = new Set(all.map(a => a.uid));
+  Array.from(LOOMY_SELECTED_UIDS).forEach(u => { if(!validUids.has(u)) LOOMY_SELECTED_UIDS.delete(u); });
+  const selEl = document.getElementById('loomySelectedCount');
+  if(selEl){
+    selEl.style.display = LOOMY_SELECTED_UIDS.size ? '' : 'none';
+    selEl.textContent = '已选 ' + LOOMY_SELECTED_UIDS.size + ' 个';
+  }
+
+  if(!rows.length){
+    box.innerHTML = '<div class="empty" style="padding:28px 0">暂无 Loomy 账号，点击上方「+ 导入 Session / JSON」导入。</div>';
+    return;
+  }
+  const allChecked = rows.every(a => LOOMY_SELECTED_UIDS.has(a.uid));
+  const trs = rows.map(a => {
+    const uidEsc = esc(a.uid);
+    const checked = LOOMY_SELECTED_UIDS.has(a.uid) ? ' checked' : '';
+    let badge = '<span class="badge ok">可用</span>';
+    if(a.status === 'disabled') badge = '<span class="badge bad" title="' + esc(a.disabled_reason || '') + '">已停用</span>';
+    else if(a.status === 'expired') badge = '<span class="badge bad">已过期</span>';
+    else if(a.status === 'cooling') badge = '<span class="badge warn">冷却 ' + (a.cooling_seconds || 0) + 's</span>';
+    const subReason = a.disabled_reason || a.last_error || '';
+    const daysTxt = (a.expire_days_left != null)
+      ? (a.expire_days_left <= 0 ? '<span style="color:var(--bad)">已过期</span>' : (a.expire_days_left + ' 天'))
+      : '—';
+    const testing = LOOMY_TESTING_UIDS.has(a.uid);
+    const toggleBtn = a.disabled
+      ? '<button class="sec mini" onclick="loomyAccountAction(\'enable\',\'' + uidEsc + '\',this)">启用</button>'
+      : '<button class="sec mini" onclick="loomyAccountAction(\'disable\',\'' + uidEsc + '\',this)">停用</button>';
+    return '<tr>'
+      + '<td class="sel-col"><input type="checkbox"' + checked + ' onchange="loomyToggleSelect(\'' + uidEsc + '\',this.checked)"></td>'
+      + '<td><div style="font-weight:600">' + esc(a.note || a.nickname || a.uid) + '</div>'
+      + '<div class="mono" style="font-size:11px;color:var(--dim)">' + uidEsc + (a.phone ? (' · ' + esc(a.phone)) : '') + '</div></td>'
+      + '<td>' + badge + (subReason ? ('<div style="font-size:11px;color:var(--dim);margin-top:2px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(subReason) + '">' + esc(subReason) + '</div>') : '') + '</td>'
+      + '<td title="' + esc(a.expire_at || '') + '">' + daysTxt + '</td>'
+      + '<td>' + loomySlotSelectHtml(a) + '</td>'
+      + '<td class="mono">' + fmtCredits(a.available_balance) + '<div style="font-size:11px;color:var(--dim)">永 ' + fmtCredits(a.balance) + ' / 日 ' + fmtCredits(a.daily_balance) + '</div></td>'
+      + '<td class="mono">' + fmtCredits(a.hub_points_spent) + '</td>'
+      + '<td class="mono">' + (a.in_flight || 0) + '/' + (a.max_concurrent || 1) + '</td>'
+      + '<td><div style="display:flex;gap:4px;flex-wrap:wrap">'
+      + toggleBtn
+      + '<button class="sec mini" ' + (testing ? 'disabled' : '') + ' onclick="loomyAccountAction(\'test\',\'' + uidEsc + '\',this)">' + (testing ? '测试中…' : '测试') + '</button>'
+      + '<button class="sec mini" onclick="loomyAccountAction(\'clear-cooldown\',\'' + uidEsc + '\',this)">清冷却</button>'
+      + '<button class="sec mini" onclick="loomyEditNote(\'' + uidEsc + '\',' + JSON.stringify(a.note || '') + ')">备注</button>'
+      + '<button class="sec mini" onclick="loomyShowLedger(\'' + uidEsc + '\')">流水</button>'
+      + '<button class="danger mini" onclick="loomyAccountAction(\'delete\',\'' + uidEsc + '\',this)">删除</button>'
+      + '</div></td>'
+      + '</tr>';
+  }).join('');
+
+  box.innerHTML = '<div style="overflow-x:auto"><table class="tbl"><thead><tr>'
+    + '<th style="width:28px"><input type="checkbox"' + (allChecked ? ' checked' : '') + ' onchange="loomyToggleSelectAll(this.checked)"></th>'
+    + '<th>账号 / 备注</th><th>状态</th><th>剩余有效期</th><th>代理出口</th><th>可用积分</th><th>累计消耗</th><th>并发</th><th>操作</th>'
+    + '</tr></thead><tbody>' + trs + '</tbody></table></div>';
+}
+
+function loomyToggleSelect(uid, on){
+  if(on) LOOMY_SELECTED_UIDS.add(uid); else LOOMY_SELECTED_UIDS.delete(uid);
+  if(window.LOOMY_OVERVIEW) renderLoomyAccounts(window.LOOMY_OVERVIEW);
+}
+
+function loomyToggleSelectAll(on){
+  const rows = loomyFilteredAccounts(window.LOOMY_OVERVIEW);
+  rows.forEach(a => { if(on) LOOMY_SELECTED_UIDS.add(a.uid); else LOOMY_SELECTED_UIDS.delete(a.uid); });
+  if(window.LOOMY_OVERVIEW) renderLoomyAccounts(window.LOOMY_OVERVIEW);
+}
+
+async function loadLoomyOverview(force){
+  try{
+    const data = await getJSON('/loomy/overview');
+    window.LOOMY_OVERVIEW = data;
+    renderLoomyAccounts(data);
+    updateUI();
+    return data;
+  }catch(e){
+    if(force) toast('加载 Loomy 概览失败：' + e.message, 'bad');
+    return null;
+  }
+}
+
+async function loomyAccountAction(action, uid, btn){
+  if(action === 'delete' && !confirm('确认删除 Loomy 账号 ' + uid + ' 吗？')) return;
+  if(action === 'test'){
+    LOOMY_TESTING_UIDS.add(uid);
+    if(window.LOOMY_OVERVIEW) renderLoomyAccounts(window.LOOMY_OVERVIEW);
+  } else if(btn){
+    btn.disabled = true;
+  }
+  try{
+    const r = await postJSON('/loomy/accounts/' + action, { uid });
+    if(action === 'test'){
+      toast(r.ok ? ('[Loomy] ' + (r.message || '测试通过')) : ('[Loomy] 测试失败：' + (r.message || '未知错误')), r.ok ? 'ok' : 'bad');
+    } else {
+      toast('操作成功', 'ok');
+    }
+    await loadLoomyOverview(false);
+  }catch(e){
+    toast('操作失败：' + e.message, 'bad');
+  }finally{
+    LOOMY_TESTING_UIDS.delete(uid);
+    if(btn) btn.disabled = false;
+    if(window.LOOMY_OVERVIEW) renderLoomyAccounts(window.LOOMY_OVERVIEW);
+  }
+}
+
+async function loomySetProxySlot(uid, slotId, sel){
+  if(sel) sel.disabled = true;
+  try{
+    await postJSON('/loomy/accounts/proxy', { uid, slot_id: slotId || '' });
+    toast('代理槽位已更新', 'ok');
+    await loadLoomyOverview(false);
+  }catch(e){
+    toast('更新代理失败：' + e.message, 'bad');
+  }finally{
+    if(sel) sel.disabled = false;
+  }
+}
+
+async function loomyEditNote(uid, current){
+  const next = prompt('设置 Loomy 账号备注（' + uid + '）：', current || '');
+  if(next === null) return;
+  try{
+    await postJSON('/loomy/accounts/note', { uid, note: next });
+    toast('备注已保存', 'ok');
+    await loadLoomyOverview(false);
+  }catch(e){
+    toast('保存备注失败：' + e.message, 'bad');
+  }
+}
+
+async function loomyShowLedger(uid){
+  try{
+    const r = await postJSON('/loomy/accounts/credits/detail', { uid, page_size: 20 });
+    const lines = (r.rows || []).slice(0, 15).map(x =>
+      (x.created_at || '') + ' | ' + (x.model || x.description || '-') + ' | ' + (x.direction || '') + ' ' + (x.points != null ? x.points : '-') + ' (余 ' + (x.balance_after != null ? x.balance_after : '-') + ')'
+    );
+    alert('账号 ' + uid + ' 可用积分：' + r.available_balance + '（永久 ' + r.balance + ' / 日赠 ' + r.daily_balance + '）\n\n最近流水：\n' + (lines.length ? lines.join('\n') : '暂无记录'));
+  }catch(e){
+    toast('查询流水失败：' + e.message, 'bad');
+  }
+}
+
+async function loomyBatchAction(action, btn){
+  const uids = LOOMY_SELECTED_UIDS.size
+    ? Array.from(LOOMY_SELECTED_UIDS)
+    : loomyFilteredAccounts(window.LOOMY_OVERVIEW).map(a => a.uid);
+  if(!uids.length){ toast('没有可操作的 Loomy 账号', 'warn'); return; }
+  if(action === 'delete' && !confirm('确认批量删除 ' + uids.length + ' 个 Loomy 账号？此操作不可恢复！')) return;
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/loomy/accounts/batch', { action, uids });
+    toast(r.message || '批量操作完成', 'ok');
+    if(action === 'delete') LOOMY_SELECTED_UIDS.clear();
+    await loadLoomyOverview(false);
+  }catch(e){
+    toast('批量操作失败：' + e.message, 'bad');
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function refreshLoomyCredits(btn){
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/loomy/credits/refresh', {});
+    toast(r.message || '积分刷新完成', r.ok ? 'ok' : 'warn');
+    await loadLoomyOverview(false);
+  }catch(e){
+    toast('刷新积分失败：' + e.message, 'bad');
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function loomyKeepalive(btn){
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/loomy/keepalive', {});
+    toast(r.message || '巡检保活完成', r.ok ? 'ok' : 'warn');
+    await loadLoomyOverview(false);
+  }catch(e){
+    toast('巡检失败：' + e.message, 'bad');
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+
+function exportLoomyAccounts(){
+  const uids = LOOMY_SELECTED_UIDS.size
+    ? Array.from(LOOMY_SELECTED_UIDS)
+    : loomyFilteredAccounts(window.LOOMY_OVERVIEW).map(a => a.uid);
+  const qs = uids.length ? ('&uid=' + encodeURIComponent(uids.join(','))) : '';
+  window.open('/loomy/accounts/export?download=1&secrets=1' + qs, '_blank');
+}
+
+function openLoomyImportModal(){
+  _loomyImportPayload = null;
+  const body = document.getElementById('loomyImportBody');
+  if(body) body.innerHTML = '<p class="hint">尚未选择文件或粘贴内容。</p>';
+  const btn = document.getElementById('btnLoomyImportCommit');
+  if(btn) btn.disabled = true;
+  const ta = document.getElementById('lmImportPasteInput');
+  if(ta) ta.value = '';
+  setLoomyImportMode('file');
+  const m = document.getElementById('loomyImportModal');
+  if(m) m.classList.add('open');
+}
+
+function closeLoomyImportModal(){
+  const m = document.getElementById('loomyImportModal');
+  if(m) m.classList.remove('open');
+}
+
+function setLoomyImportMode(mode){
+  _loomyImportMode = mode;
+  const fBtn = document.getElementById('lmImportModeFile');
+  const pBtn = document.getElementById('lmImportModePaste');
+  const fPane = document.getElementById('lmImportFilePane');
+  const pPane = document.getElementById('lmImportPastePane');
+  if(fBtn) fBtn.classList.toggle('active', mode === 'file');
+  if(pBtn) pBtn.classList.toggle('active', mode === 'paste');
+  if(fPane) fPane.style.display = (mode === 'file') ? '' : 'none';
+  if(pPane) pPane.style.display = (mode === 'paste') ? '' : 'none';
+}
+
+function pickLoomyImportFiles(){
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.multiple = true;
+  inp.accept = '.json,.txt,application/json,text/plain';
+  inp.onchange = async () => {
+    const files = Array.from(inp.files || []);
+    if(!files.length) return;
+    const items = [];
+    for(const f of files){
+      const text = await f.text();
+      const stem = (f.name || '').replace(/\.[^.]+$/, '');
+      try{
+        const obj = JSON.parse(text);
+        if(Array.isArray(obj)){
+          obj.forEach(x => { if(x && typeof x === 'object' && !x.note) x.note = stem; items.push(x); });
+        } else if(obj && typeof obj === 'object'){
+          if(Array.isArray(obj.accounts)){
+            obj.accounts.forEach(x => items.push(x));
+          } else {
+            if(!obj.note) obj.note = stem;
+            items.push(obj);
+          }
+        }
+      }catch(_){
+        text.split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith('#')).forEach(s => items.push(s));
+      }
+    }
+    _loomyImportPayload = items;
+    await revalidateLoomyImport();
+  };
+  inp.click();
+}
+
+async function parseLoomyImportPaste(){
+  const ta = document.getElementById('lmImportPasteInput');
+  const raw = ta ? ta.value.trim() : '';
+  if(!raw){ toast('请先粘贴内容', 'warn'); return; }
+  try{
+    _loomyImportPayload = JSON.parse(raw);
+  }catch(_){
+    _loomyImportPayload = raw;
+  }
+  await revalidateLoomyImport();
+}
+
+async function revalidateLoomyImport(){
+  const body = document.getElementById('loomyImportBody');
+  const btn = document.getElementById('btnLoomyImportCommit');
+  if(_loomyImportPayload == null){
+    if(btn) btn.disabled = true;
+    return;
+  }
+  const overwrite = !!(document.getElementById('lmImportOverwrite') || {}).checked;
+  try{
+    const r = await postJSON('/loomy/accounts/import', { items: _loomyImportPayload, dryRun: true, overwrite });
+    const okCnt = (r.added || []).length + (r.updated || []).length;
+    if(body){
+      body.innerHTML = '<div style="font-size:13px;line-height:1.7">'
+        + '共解析 <b>' + (r.total || 0) + '</b> 条：'
+        + '<span style="color:var(--ok)">新增 ' + (r.added || []).length + '</span> · '
+        + '<span style="color:var(--accent)">覆盖 ' + (r.updated || []).length + '</span> · '
+        + '<span style="color:var(--dim)">跳过 ' + (r.skipped || []).length + '</span> · '
+        + '<span style="color:var(--bad)">无效 ' + (r.invalid || []).length + '</span>'
+        + ((r.invalid && r.invalid.length) ? ('<div style="margin-top:6px;font-size:12px;color:var(--bad)">' + r.invalid.slice(0, 5).map(x => esc(x.uid + ': ' + x.reason)).join('<br>') + '</div>') : '')
+        + '</div>';
+    }
+    if(btn) btn.disabled = (okCnt === 0);
+  }catch(e){
+    if(body) body.innerHTML = '<p style="color:var(--bad)">校验失败：' + esc(e.message) + '</p>';
+    if(btn) btn.disabled = true;
+  }
+}
+
+async function commitLoomyImport(btn){
+  if(_loomyImportPayload == null) return;
+  const overwrite = !!(document.getElementById('lmImportOverwrite') || {}).checked;
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/loomy/accounts/import', { items: _loomyImportPayload, dryRun: false, overwrite });
+    toast('导入完成：新增 ' + (r.added || []).length + '，更新 ' + (r.updated || []).length, 'ok');
+    closeLoomyImportModal();
+    await loadLoomyOverview(true);
+  }catch(e){
+    toast('导入失败：' + e.message, 'bad');
+    if(btn) btn.disabled = false;
+  }
+}
+
+function renderLoomySettings(cfg){
+  if(!cfg) return;
+  const en = document.getElementById('setLoomyEnabled');
+  if(en) en.checked = cfg.enabled === true;
+  const bu = document.getElementById('setLoomyBaseUrl');
+  if(bu) bu.value = cfg.base_url || 'https://loomyad.xunfei.cn/api/v1';
+  const ver = document.getElementById('setLoomyVersion');
+  if(ver) ver.value = cfg.loomy_version || '0.9.39';
+  const conc = document.getElementById('setLoomyMaxConcurrent');
+  if(conc) conc.value = cfg.max_concurrent || 1;
+  const res = document.getElementById('setLoomyReservePoints');
+  if(res) res.value = (cfg.reserve_points != null) ? cfg.reserve_points : 0;
+  const core = document.getElementById('setLoomyCorePoolSize');
+  if(core) core.value = (cfg.core_pool_size != null) ? cfg.core_pool_size : 10;
+  const st = document.getElementById('setLoomyState');
+  if(st){
+    st.textContent = cfg.enabled ? '(已启用)' : '(未启用)';
+    st.style.color = cfg.enabled ? 'var(--accent2)' : 'var(--dim)';
+  }
+}
+
+async function saveLoomySettings(btn){
+  const val = id => { const el = document.getElementById(id); return el ? el.value : ''; };
+  const payload = {
+    enabled: !!(document.getElementById('setLoomyEnabled') || {}).checked,
+    base_url: val('setLoomyBaseUrl').trim() || 'https://loomyad.xunfei.cn/api/v1',
+    loomy_version: val('setLoomyVersion').trim() || '0.9.39',
+    max_concurrent: parseInt(val('setLoomyMaxConcurrent'), 10) || 1,
+    reserve_points: parseFloat(val('setLoomyReservePoints')) || 0,
+    core_pool_size: parseInt(val('setLoomyCorePoolSize'), 10) || 10,
+  };
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/settings/save', { loomy: payload });
+    if(r && r.warning) toast(r.warning, 'warn');
+    else toast('Loomy 设置已保存', 'ok');
+    if(r && r.loomy) renderLoomySettings(r.loomy);
+    await refreshActiveRealm();
+    updateUI();
+    if(payload.enabled) loadLoomyOverview(false);
+  }catch(e){
+    toast('保存 Loomy 设置失败：' + e.message, 'bad');
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function testLoomyConnection(btn){
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/loomy/test', {});
+    toast(r.message || 'Loomy 连接正常', 'ok');
+  }catch(e){
+    toast('Loomy 连接失败：' + e.message, 'bad');
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+
 async function testCodeartsConnection(btn){
   if(btn) btn.disabled = true;
   try{
@@ -11433,12 +12077,14 @@ async function initRealm(){
   await refreshActiveRealm();
   window.VIEW_REALM = window.ACTIVE_GATEWAY_REALM;
   const viewFromUrl = new URLSearchParams(window.location.search).get('view');
-  if(viewFromUrl && ['intl', 'cn', 'codearts', 'lingxi'].includes(viewFromUrl)) window.VIEW_REALM = viewFromUrl;
+  if(viewFromUrl && ['intl', 'cn', 'codearts', 'lingxi', 'loomy'].includes(viewFromUrl)) window.VIEW_REALM = viewFromUrl;
   const limitFromUrl = new URLSearchParams(window.location.search).get('limit');
   if(limitFromUrl && [10, 20, 50, 100].includes(parseInt(limitFromUrl, 10))) RECENT_LIMIT = parseInt(limitFromUrl, 10);
   window.updateUI();
   if(window.VIEW_REALM === 'codearts') loadCodeartsOverview(true);
   if(window.VIEW_REALM === 'lingxi') loadLingxiOverview(true);
+  if(window.VIEW_REALM === 'loomy') loadLoomyOverview(true);
+  else if((window.REALM_OPTIONS || []).includes('loomy')) loadLoomyOverview(false);
 }
 
 async function refreshModelCatalog(btn){
@@ -11470,6 +12116,21 @@ async function refreshModelCatalog(btn){
       await loadModels();
     }catch(e){
       toast('灵犀模型目录刷新失败：' + e.message, 'bad');
+    }finally{
+      if(btn){ btn.disabled = false; btn.textContent = prevText; }
+    }
+    return;
+  }
+  if(window.VIEW_REALM === 'loomy'){
+    if(btn) btn.disabled = true;
+    const prevText = btn ? btn.textContent : '';
+    if(btn) btn.textContent = '刷新中...';
+    try{
+      const r = await postJSON('/loomy/models/refresh', {});
+      toast('Loomy 模型目录：' + ((r && r.count) || 0) + ' 个模型', 'ok');
+      await loadModels();
+    }catch(e){
+      toast('Loomy 模型目录刷新失败：' + e.message, 'bad');
     }finally{
       if(btn){ btn.disabled = false; btn.textContent = prevText; }
     }
@@ -17124,7 +17785,8 @@ function renderConsoleAccountHealth(accts){
   if(!box) return;
   const isCodearts = window.VIEW_REALM === 'codearts';
   const isLingxi = window.VIEW_REALM === 'lingxi';
-  const isExt = isCodearts || isLingxi;
+  const isLoomy = window.VIEW_REALM === 'loomy';
+  const isExt = isCodearts || isLingxi || isLoomy;
   const all = isExt ? [] : accountsInView();
   const groups = isCodearts ? (() => {
     const st = (window.CODEARTS_OVERVIEW || {}).stats || {};
@@ -17136,10 +17798,15 @@ function renderConsoleAccountHealth(accts){
     return [
       {label: '灵犀', total: Number(st.total || 0), ok: Number(st.healthy || 0)}
     ];
+  })() : (isLoomy ? (() => {
+    const st = (window.LOOMY_OVERVIEW || {}).summary || {};
+    return [
+      {label: 'Loomy', total: Number(st.total || 0), ok: Number(st.ready || 0)}
+    ];
   })() : [
     {label: '国际版', total: (accts || []).filter(a => a.realm === 'intl').length, ok: (accts || []).filter(a => a.realm === 'intl' && accountIsHealthy(a)).length},
     {label: '国内版', total: (accts || []).filter(a => a.realm === 'cn').length, ok: (accts || []).filter(a => a.realm === 'cn' && accountIsHealthy(a)).length}
-  ]);
+  ]));
   const total = groups.reduce((n, g) => n + g.total, 0);
   const healthy = groups.reduce((n, g) => n + g.ok, 0);
   const summary = document.getElementById('consoleHealthSummary');
@@ -17245,6 +17912,8 @@ function refreshOverview(){
     loadCodeartsOverview(true);
   } else if(window.VIEW_REALM === 'lingxi' && typeof loadLingxiOverview === 'function'){
     loadLingxiOverview(true);
+  } else if(window.VIEW_REALM === 'loomy' && typeof loadLoomyOverview === 'function'){
+    loadLoomyOverview(true);
   }
 }
 
@@ -19638,6 +20307,7 @@ async function loadSettings(showToast, opts){
     renderKeyRows();
     renderCodeartsSettings(data.codearts);
     renderLingxiSettings(data.lingxi);
+    renderLoomySettings(data.loomy);
     updateUI();
     const set = (id, value) => { const el = document.getElementById(id); if(el) el.textContent = value || '-'; };
     set('setProject', data.project);
@@ -21626,7 +22296,8 @@ function renderDeletedKeyRows(){
     const realmLbl = (k.realm === 'intl') ? '固定国际版出口'
       : ((k.realm === 'cn') ? '固定国内版出口'
         : ((k.realm === 'codearts') ? '固定 CodeArts 出口'
-          : ((k.realm === 'lingxi') ? '固定灵犀出口' : '跟随面板切换')));
+          : ((k.realm === 'lingxi') ? '固定灵犀出口'
+            : ((k.realm === 'loomy') ? '固定 Loomy 出口' : '跟随面板切换'))));
     return '<div style="font-size:12px;color:var(--dim);display:flex;gap:14px;flex-wrap:wrap;padding:7px 0;border-top:1px solid var(--line)">'
       + '<span style="color:var(--fg);font-weight:600">' + esc(k.name || '未命名') + '</span>'
       + '<span>' + esc(realmLbl) + '</span>'
@@ -21652,6 +22323,7 @@ function keyRealmBadge(realm, px){
   if(realm === 'cn') return '<span class="realm-badge-cn" style="' + size + '">固定国内版出口</span>';
   if(realm === 'codearts') return '<span class="realm-badge-codearts" style="' + size + '">固定 CodeArts 出口</span>';
   if(realm === 'lingxi') return '<span class="realm-badge-lingxi" style="' + size + '">固定灵犀出口</span>';
+  if(realm === 'loomy') return '<span class="realm-badge-loomy" style="' + size + '">固定 Loomy 出口</span>';
   return '<span class="badge s" style="' + size + '">跟随面板切换</span>';
 }
 
@@ -21669,7 +22341,8 @@ function renderKeyRows(){
       const opts = window.REALM_OPTIONS || [];
       const realmChoices = REALM_CHOICES.concat(
         opts.includes('codearts') ? [['codearts', '固定 CodeArts 出口']] : [],
-        opts.includes('lingxi') ? [['lingxi', '固定灵犀出口']] : []);
+        opts.includes('lingxi') ? [['lingxi', '固定灵犀出口']] : [],
+        opts.includes('loomy') ? [['loomy', '固定 Loomy 出口']] : []);
       const options = realmChoices.map(([val, lbl]) =>
         '<option value="' + val + '"' + ((row.realm || '') === val ? ' selected' : '') + '>' + lbl + '</option>'
       ).join('');
@@ -21895,9 +22568,12 @@ async function loadKeyModelCatalog(row){
     || (window.REALM_OPTIONS || []).indexOf('codearts') >= 0;
   const lingxiOn = bound === 'lingxi'
     || (window.REALM_OPTIONS || []).indexOf('lingxi') >= 0;
+  const loomyOn = bound === 'loomy'
+    || (window.REALM_OPTIONS || []).indexOf('loomy') >= 0;
   const realms = bound ? [bound] : ['intl', 'cn'];
   if(!bound && codeartsOn) realms.push('codearts');
   if(!bound && lingxiOn) realms.push('lingxi');
+  if(!bound && loomyOn) realms.push('loomy');
   // 分区目录是主口径；单个分区失败只丢它自己，不把整个 picker 弄空。
   for(const realm of realms){
     try {
@@ -22886,6 +23562,7 @@ function switchMainTab(tab){
     else if(tab === 'accounts'){
       if(window.VIEW_REALM === 'codearts') loadCodeartsOverview(true);
       else if(window.VIEW_REALM === 'lingxi') loadLingxiOverview(true);
+      else if(window.VIEW_REALM === 'loomy') loadLoomyOverview(true);
       else loadAccounts(true);
       if(typeof accountsCurrentSubTab === 'function' && accountsCurrentSubTab() === 'requests') refresh();
     }
@@ -26565,6 +27242,7 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
     var realm = window.VIEW_REALM || 'intl';
     if(realm === 'codearts') return 'CodeArts';
     if(realm === 'lingxi') return '灵犀';
+    if(realm === 'loomy') return 'Loomy';
     if(realm === 'cn') return '国内版';
     return '国际版';
   }
@@ -26674,6 +27352,12 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
     if(lxBtn){
       var lxVisible = !!(lxCard && getComputedStyle(lxCard).display !== 'none');
       lxBtn.hidden = !lxVisible;
+    }
+    var lmBtn = document.getElementById('nextGatewayRealmLoomy');
+    var lmCard = document.getElementById('tabLoomy');
+    if(lmBtn){
+      var lmVisible = !!(lmCard && getComputedStyle(lmCard).display !== 'none');
+      lmBtn.hidden = !lmVisible;
     }
     var agentsOff = false;
     try { agentsOff = (typeof AGENTS_AVAILABLE !== 'undefined' && !AGENTS_AVAILABLE); } catch(e){}

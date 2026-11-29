@@ -550,7 +550,7 @@ def ensure_launcher_key(accounts_dir):
 # Each key can be bound to one upstream realm, so several clients can hit
 # different exits at the same time instead of sharing the global switch.
 
-REALMS = ("", "intl", "cn", "codearts", "lingxi")
+REALMS = ("", "intl", "cn", "codearts", "lingxi", "loomy")
 
 
 def codearts_config(accounts_dir):
@@ -583,6 +583,22 @@ def set_lingxi_config(accounts_dir, patch):
 def lingxi_configured(accounts_dir):
     import wb_lingxi
     return wb_lingxi.configured(accounts_dir)
+
+
+def loomy_config(accounts_dir):
+    """Loomy 配置的薄包装，避免 wb_settings ↔ wb_loomy 的模块级循环。"""
+    import wb_loomy
+    return wb_loomy.load_config(accounts_dir)
+
+
+def set_loomy_config(accounts_dir, patch):
+    import wb_loomy
+    return wb_loomy.save_config(accounts_dir, patch)
+
+
+def loomy_configured(accounts_dir):
+    import wb_loomy
+    return wb_loomy.configured(accounts_dir)
 
 
 def _clean_model_patterns(value):
