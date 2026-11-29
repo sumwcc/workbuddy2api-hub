@@ -7439,7 +7439,7 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       </div>
     </section>
 
-    <section class="panel" style="margin-bottom:18px">
+    <section data-cat="keys">
       <h2>Loomy 接入 <em id="setLoomyState"></em></h2>
       <p class="hint" style="margin-top:-6px">
         启用后将在顶部和账号页显示「Loomy (讯飞)」出口；支持在 <code>new-api</code> 渠道通过 <code>X-Realm: loomy</code> 或绑定专属 API Key 分流调用。
@@ -27250,7 +27250,7 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
   var NEXT_META = {
     overview: { title: '总览', desc: '出口与账号健康一屏看完。' },
     gateway: { title: '网关', desc: '模型目录、能力、思考档位与在售倍率。' },
-    accounts: { title: '账号', desc: 'WorkBuddy、CodeArts 与灵犀账号、积分和签到记录。' },
+    accounts: { title: '账号', desc: 'WorkBuddy、CodeArts、灵犀与 Loomy 账号、积分和签到记录。' },
     analytics: { title: '用量', desc: 'Token、请求、缓存、成本和剩余额度。' },
     tasks: { title: '自动化', desc: '后台调度器、一次性 / 活动福利和每日任务。' },
     agents: { title: '智能体', desc: '把本机 AI 客户端一键指向当前网关。' },
@@ -27422,8 +27422,8 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
     },
     api: {
       title: 'API 与出口',
-      desc: 'API Key、CodeArts、灵犀、代理槽、账号限额和出站身份。',
-      items: ['API Key', 'CodeArts 接入', '灵犀接入', '出站 TLS 状态', '账号代理槽', '账号限额', '自动切换出站身份', '出站身份版本号', '设备 Token 文件', '桌面 chat 兼容头', '跨出口回退']
+      desc: 'API Key、CodeArts、灵犀、Loomy、代理槽、账号限额和出站身份。',
+      items: ['API Key', 'CodeArts 接入', '灵犀接入', 'Loomy 接入', '出站 TLS 状态', '账号代理槽', '账号限额', '自动切换出站身份', '出站身份版本号', '设备 Token 文件', '桌面 chat 兼容头', '跨出口回退']
     },
     model: {
       title: '模型与定价',
