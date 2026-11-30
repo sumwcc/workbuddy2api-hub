@@ -1241,6 +1241,18 @@ def cors_origin_allowed(path):
 _lock = threading.Lock()
 _login_lock = threading.Lock()
 _chat_slots = threading.BoundedSemaphore(MAX_CONCURRENT_CHAT)
+# 按出口隔离并发槽：WorkBuddy (intl/cn) 共用 _chat_slots，CodeArts / 灵犀 / Loomy 各有独立信号量，
+# 防止某一个慢上游（例如 Loomy 拥堵挂起）把全局 32 槽占满后拖垮其他健康出口。
+_REALM_CHAT_SLOTS = {
+    "codearts": threading.BoundedSemaphore(MAX_CONCURRENT_CHAT),
+    "lingxi": threading.BoundedSemaphore(MAX_CONCURRENT_CHAT),
+    "loomy": threading.BoundedSemaphore(MAX_CONCURRENT_CHAT),
+}
+
+
+def _chat_slots_for_realm(realm):
+    key = str(realm or "").strip().lower()
+    return _REALM_CHAT_SLOTS.get(key, _chat_slots)
 def resize_chat_slots(ready_accounts):
     """Size the chat concurrency ceiling from the pool, when asked to.
 
@@ -30769,10 +30781,12 @@ class Handler(BaseHTTPRequestHandler):
                                reset_at=reset_at)
 
         try:
+            slot_realm = self._request_realm() or CURRENT_REALM
+            chat_sem = _chat_slots_for_realm(slot_realm)
             if is_messages_route:
                 if path.endswith("/count_tokens"):
                     return self._handle_messages_count_tokens(payload)
-                if not _chat_slots.acquire(timeout=CHAT_SLOT_WAIT_SECONDS):
+                if not chat_sem.acquire(timeout=CHAT_SLOT_WAIT_SECONDS):
                     message = ("gateway is at its concurrent chat limit "
                                "(%d in flight); retry shortly" % MAX_CONCURRENT_CHAT)
                     record_error(payload.get("model") or "unknown", 503, message,
@@ -30781,17 +30795,17 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     return self._handle_messages(payload)
                 finally:
-                    _chat_slots.release()
+                    chat_sem.release()
             # Both OpenAI-shaped routes below can hold a thread for up to 600s.
             # Take a slot for the duration; release it in finally so every early
             # return (including client disconnects) gives the slot back.
-            if not _chat_slots.acquire(timeout=CHAT_SLOT_WAIT_SECONDS):
+            if not chat_sem.acquire(timeout=CHAT_SLOT_WAIT_SECONDS):
                 return self._error(503, "gateway is at its concurrent chat limit "
                                         "(%d in flight); retry shortly" % MAX_CONCURRENT_CHAT)
             try:
                 return self._dispatch_chat_post(path, payload)
             finally:
-                _chat_slots.release()
+                chat_sem.release()
         finally:
             _release_key_slot(self.key_entry)
 

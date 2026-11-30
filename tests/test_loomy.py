@@ -230,6 +230,41 @@ class TestLoomyIntegration(unittest.TestCase):
         sec = wb_loomy._seconds_until_beijing_midnight(ts_23)
         self.assertAlmostEqual(sec, 3660.0, delta=2.0)
 
+    def test_server_overload_uses_model_cooldown_and_isolated_realm_slots(self):
+        import wb_proxy
+        self.assertIsNot(wb_proxy._chat_slots_for_realm("loomy"), wb_proxy._chat_slots_for_realm("cn"))
+        self.assertIsNot(wb_proxy._chat_slots_for_realm("loomy"), wb_proxy._chat_slots_for_realm("codearts"))
+        self.assertIs(wb_proxy._chat_slots_for_realm("intl"), wb_proxy._chat_slots_for_realm("cn"))
+
+        future = time.time() + 86400 * 10
+        wb_loomy.import_accounts(self.cfg, [
+            {"userid": "u1", "session": "a" * 32, "expire_at": future, "balance": 1000, "daily_balance": 500},
+            {"userid": "u2", "session": "b" * 32, "expire_at": future, "balance": 1000, "daily_balance": 500},
+            {"userid": "u3", "session": "c" * 32, "expire_at": future, "balance": 1000, "daily_balance": 500},
+        ], refresh=False)
+
+        seen_timeouts = []
+        def fake_chat(acct, cfg, body, session_key=None, timeout=None):
+            seen_timeouts.append(timeout)
+            raise wb_loomy.LoomyUnavailable("Loomy 上游返回 HTTP 503：该模型服务暂时不可用", status=503)
+
+        with mock.patch.object(wb_loomy, "fetch_models", return_value=wb_loomy._fallback_model_entries()), \
+                mock.patch.object(wb_loomy, "_client_chat", side_effect=fake_chat):
+            body = wb_loomy.build_chat_body({"model": "deepseek-v4-flash-1017", "messages": [{"role": "user", "content": "hi"}]})
+            with self.assertRaises(wb_loomy.LoomyUnavailable):
+                wb_loomy.open_chat(self.cfg, body, session_key="s_ov")
+
+        # 最多尝试 MAX_OPEN_ATTEMPTS=2 次，且单次首包超时 <= 25s
+        self.assertEqual(len(seen_timeouts), 2)
+        self.assertTrue(all(t is not None and t <= wb_loomy.FIRST_BYTE_TIMEOUT for t in seen_timeouts))
+
+        pool = wb_loomy.pool_for(self.tmp.name)
+        u1 = pool.get("u1")
+        # 绝不触发全账号冷却：u1 的 cool_until 仍为 0，只有 deepseek-v4-flash-1017 在 15s 短退避，GLM-5.3-Flash 立即可用
+        self.assertEqual(u1.cool_until, 0.0)
+        self.assertTrue(u1.is_model_cooling("deepseek-v4-flash-1017"))
+        self.assertFalse(u1.is_model_cooling("GLM-5.3-Flash"))
+
 
 if __name__ == "__main__":
     unittest.main()

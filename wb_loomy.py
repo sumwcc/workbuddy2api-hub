@@ -64,6 +64,8 @@ SUBDIR = "loomy"
 STATE_FILE = "state.json"
 
 CHAT_TIMEOUT = 180.0
+FIRST_BYTE_TIMEOUT = 25.0
+OPEN_BUDGET_SECONDS = 45.0
 MODELS_TIMEOUT = 30.0
 POINTS_TIMEOUT = 25.0
 BUSY_WAIT_SECONDS = 25.0
@@ -77,7 +79,8 @@ ERR_COOLDOWN = 600.0
 SOFT_COOLDOWN = 60.0
 CREDIT_COOLDOWN = 600.0
 MODEL_ERROR_COOLDOWN = 300.0
-MAX_OPEN_ATTEMPTS = 5
+SERVER_OVERLOAD_MODEL_COOLDOWN = 15.0
+MAX_OPEN_ATTEMPTS = 2
 ERROR_BODY_MAX = 256 * 1024
 MODELS_BODY_MAX = 2 * 1024 * 1024
 DEFAULT_MAX_OUTPUT_TOKENS = 65536
@@ -1938,7 +1941,49 @@ class LoomyStream:
 # ---------------------------------------------------------------------------
 
 
-def _client_chat(acct, cfg, body, session_key=None, timeout=CHAT_TIMEOUT):
+def _set_response_timeout(raw_resp, timeout):
+    """拿到首包 SSE 后放宽底层 socket 读超时，避免误杀长流式回复。"""
+    if raw_resp is None:
+        return
+    candidates = []
+    fp = getattr(raw_resp, "fp", None)
+    if fp is not None:
+        raw = getattr(fp, "raw", None)
+        if raw is not None:
+            candidates.append(getattr(raw, "_sock", None))
+        candidates.append(getattr(fp, "_sock", None))
+    candidates.append(getattr(raw_resp, "_sock", None))
+    candidates.append(getattr(raw_resp, "sock", None))
+    for sock in candidates:
+        if sock is not None and hasattr(sock, "settimeout"):
+            try:
+                sock.settimeout(float(timeout))
+                return
+            except Exception:
+                continue
+
+
+def _is_server_overload_error(exc):
+    """判断是否为上游服务端过载/抖动（502/503/408/读超时），此类故障不应冷却整个账号。"""
+    if isinstance(exc, LoomyUnavailable):
+        return True
+    if isinstance(exc, LoomyError) and exc.status in (408, 500, 502, 503, 504):
+        return True
+    text = str(exc or "").lower()
+    return any(k in text for k in (
+        "暂时不可用",
+        "当前繁忙",
+        "响应超时",
+        "code 408",
+        "timed out",
+        "timeout",
+        "bad gateway",
+        "service unavailable",
+        "connection reset",
+    ))
+
+
+def _client_chat(acct, cfg, body, session_key=None, timeout=FIRST_BYTE_TIMEOUT):
     url = cfg["base_url"] + EP_CHAT
     headers = _chat_headers(acct.session, cfg, body, session_key=session_key)
     raw_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")
@@ -1966,7 +2011,7 @@ def _client_chat(acct, cfg, body, session_key=None, timeout=CHAT_TIMEOUT):
 
 
 def open_chat(cfg, body, session_key=None, allowed_accounts=None, inflight_keys=None):
-    """选号并打开 Loomy 流式响应，前置失败自动按错误级别换号重试。"""
+    """选号并打开 Loomy 流式响应，带首包超时拆分、总预算止损与服务端过载保护。"""
     if not configured_config(cfg):
         raise LoomyBadRequest("Loomy 出口未启用：请到设置页打开「启用 Loomy 出口」。")
 
@@ -1979,8 +2024,13 @@ def open_chat(cfg, body, session_key=None, allowed_accounts=None, inflight_keys=
     tried = set()
     last_exc = None
     max_attempts = min(MAX_OPEN_ATTEMPTS, max(1, len(pool.accounts)))
+    deadline = time.monotonic() + float(OPEN_BUDGET_SECONDS)
 
-    for _attempt in range(max_attempts):
+    for attempt in range(max_attempts):
+        remaining = deadline - time.monotonic()
+        if attempt > 0 and remaining < 5.0:
+            break
+        attempt_timeout = min(float(FIRST_BYTE_TIMEOUT), max(5.0, remaining))
         acct = pool.acquire(
             cfg, model=upstream_model, session_key=session_key,
             exclude_uids=tried, allowed_accounts=allowed_accounts,
@@ -1988,12 +2038,16 @@ def open_chat(cfg, body, session_key=None, allowed_accounts=None, inflight_keys=
         tried.add(acct.uid)
         stream = None
         try:
-            raw_resp = _client_chat(acct, cfg, send_body, session_key=session_key)
+            raw_resp = _client_chat(
+                acct, cfg, send_body, session_key=session_key,
+                timeout=attempt_timeout,
+            )
             stream = LoomyStream(
                 raw_resp, upstream_model, acct, pool,
                 requested_model=requested_model,
             )
             stream.preflight()
+            _set_response_timeout(raw_resp, CHAT_TIMEOUT)
             pool.note_success(acct)
             return stream, acct, upstream_model
         except LoomyBadRequest:
@@ -2025,19 +2079,29 @@ def open_chat(cfg, body, session_key=None, allowed_accounts=None, inflight_keys=
                 stream.close()
             else:
                 pool.release(acct)
-            cool = (
-                _seconds_until_beijing_midnight()
-                if exc.code == "CREDIT_EXHAUSTED"
-                else SOFT_COOLDOWN
-            )
-            pool.note_failure(acct, str(exc), cooldown=cool)
+            if exc.code == "CREDIT_EXHAUSTED":
+                pool.note_failure(acct, str(exc), cooldown=_seconds_until_beijing_midnight())
+            elif _is_server_overload_error(exc):
+                # 讯飞上游 502/503/408/首包超时属于服务端过载：只做 15s 模型级短退避，
+                # 绝不冷却整个账号，防止单模型抖动把全池健康号一锅端。
+                pool.note_failure(
+                    acct, str(exc),
+                    cooldown=SERVER_OVERLOAD_MODEL_COOLDOWN,
+                    model=upstream_model,
+                )
+            else:
+                pool.note_failure(acct, str(exc), cooldown=SOFT_COOLDOWN)
             last_exc = exc
         except Exception as exc:
             if stream is not None:
                 stream.close()
             else:
                 pool.release(acct)
-            pool.note_failure(acct, str(exc), cooldown=SOFT_COOLDOWN)
+            pool.note_failure(
+                acct, str(exc),
+                cooldown=SERVER_OVERLOAD_MODEL_COOLDOWN,
+                model=upstream_model,
+            )
             last_exc = LoomyUnavailable(str(exc), status=502)
 
     if last_exc is not None:
