@@ -96,12 +96,14 @@ _TLS_BRIDGE_LOCK = threading.RLock()
 _TLS_BRIDGE_START_EVENT = threading.Event()
 _TLS_BRIDGE_START_EVENT.set()
 
-# Process-local TLS routing state. The bridge is attempted once per configuration
-# and process lifetime: a failed start (or a bridge that exits later) makes all
-# subsequent auto requests use Python TLS until the gateway is restarted.
+# Process-local TLS routing state. Non-recoverable errors (missing binary,
+# explicit off, invalid external config) stay disabled for the process lifetime;
+# transient/runtime bridge failures automatically retry after a bounded cooldown.
 _TLS_STATE_CONFIG_KEY = None
 _TLS_AUTO_ATTEMPTED = False
 _TLS_BRIDGE_DISABLED_REASON = ""
+_TLS_BRIDGE_DISABLED_AT = 0.0
+_TLS_BRIDGE_FAIL_STREAK = 0
 _TLS_BRIDGE_STATE = "not_started"
 _TLS_LAST_ROUTE = ""
 _TLS_LAST_ROUTE_REASON = ""
@@ -109,6 +111,64 @@ _TLS_LAST_FALLBACK_REASON = ""
 _TLS_LAST_FALLBACK_AT = ""
 _TLS_BRIDGE_GENERATION = 0
 _TLS_LOG = None
+
+_TLS_BRIDGE_RECOVERABLE_REASONS = frozenset({
+    "runtime_exited",
+    "bridge_local_unavailable",
+    "bridge_local_io",
+    "start_failed",
+    "bridge_start_timeout",
+})
+_TLS_BRIDGE_RETRY_BASE_SECONDS = 15.0
+_TLS_BRIDGE_RETRY_MAX_SECONDS = 120.0
+
+
+def _bridge_retry_cooldown_seconds(streak):
+    raw = os.environ.get("WB_TLS_BRIDGE_RETRY_SECONDS", "").strip()
+    if raw:
+        try:
+            base = float(raw)
+        except ValueError:
+            base = _TLS_BRIDGE_RETRY_BASE_SECONDS
+    else:
+        base = _TLS_BRIDGE_RETRY_BASE_SECONDS
+    if base <= 0:
+        return 0.0
+    exp = max(0, int(streak or 1) - 1)
+    return min(_TLS_BRIDGE_RETRY_MAX_SECONDS, base * (2 ** min(exp, 4)))
+
+
+def _bundled_bridge_alive():
+    with _TLS_BRIDGE_LOCK:
+        proc = _TLS_BRIDGE_PROCESS
+        if proc is None:
+            return False
+        try:
+            return proc.poll() is None
+        except Exception:
+            return False
+
+
+def _maybe_rearm_bundled_bridge_locked():
+    """Cooldown-gated self-healing for recoverable bundled bridge failures."""
+    global _TLS_AUTO_ATTEMPTED, _TLS_BRIDGE_DISABLED_AT
+    global _TLS_BRIDGE_DISABLED_REASON, _TLS_BRIDGE_STATE
+    if _TLS_BRIDGE_STATE != "disabled":
+        return False
+    if _TLS_BRIDGE_DISABLED_REASON not in _TLS_BRIDGE_RECOVERABLE_REASONS:
+        return False
+    if _TLS_BRIDGE_DISABLED_AT <= 0:
+        return False
+    cooldown = _bridge_retry_cooldown_seconds(_TLS_BRIDGE_FAIL_STREAK)
+    if cooldown <= 0:
+        return False
+    if (time.monotonic() - _TLS_BRIDGE_DISABLED_AT) < cooldown:
+        return False
+    _TLS_AUTO_ATTEMPTED = False
+    _TLS_BRIDGE_DISABLED_REASON = ""
+    _TLS_BRIDGE_DISABLED_AT = 0.0
+    _TLS_BRIDGE_STATE = "not_started"
+    return True
 
 
 def set_tls_logger(logger):
@@ -185,6 +245,7 @@ def _tls_state_config_key():
 
 def _reset_tls_state_locked():
     global _TLS_AUTO_ATTEMPTED, _TLS_BRIDGE_CACHE, _TLS_BRIDGE_DISABLED_REASON
+    global _TLS_BRIDGE_DISABLED_AT, _TLS_BRIDGE_FAIL_STREAK
     global _TLS_BRIDGE_GENERATION, _TLS_BRIDGE_PROCESS, _TLS_BRIDGE_SECRET
     global _TLS_BRIDGE_STATE, _TLS_LAST_FALLBACK_AT, _TLS_LAST_FALLBACK_REASON
     global _TLS_LAST_ROUTE, _TLS_LAST_ROUTE_REASON
@@ -195,6 +256,8 @@ def _reset_tls_state_locked():
     _TLS_BRIDGE_SECRET = ""
     _TLS_AUTO_ATTEMPTED = False
     _TLS_BRIDGE_DISABLED_REASON = ""
+    _TLS_BRIDGE_DISABLED_AT = 0.0
+    _TLS_BRIDGE_FAIL_STREAK = 0
     _TLS_LAST_ROUTE = ""
     _TLS_LAST_ROUTE_REASON = ""
     _TLS_LAST_FALLBACK_REASON = ""
@@ -234,6 +297,7 @@ def _remember_route(route, reason, fallback=False):
 def _mark_bridge_unavailable(reason):
     """Invalidate this bridge generation and close all of its idle sockets."""
     global _TLS_AUTO_ATTEMPTED, _TLS_BRIDGE_CACHE, _TLS_BRIDGE_DISABLED_REASON
+    global _TLS_BRIDGE_DISABLED_AT, _TLS_BRIDGE_FAIL_STREAK
     global _TLS_BRIDGE_GENERATION, _TLS_BRIDGE_PROCESS, _TLS_BRIDGE_SECRET
     global _TLS_BRIDGE_STATE, _TLS_LAST_FALLBACK_AT, _TLS_LAST_FALLBACK_REASON
     with _TLS_BRIDGE_LOCK:
@@ -249,6 +313,12 @@ def _mark_bridge_unavailable(reason):
         _TLS_BRIDGE_SECRET = ""
         _TLS_AUTO_ATTEMPTED = True
         _TLS_BRIDGE_DISABLED_REASON = reason
+        if reason in _TLS_BRIDGE_RECOVERABLE_REASONS:
+            _TLS_BRIDGE_DISABLED_AT = time.monotonic()
+            _TLS_BRIDGE_FAIL_STREAK += 1
+        else:
+            _TLS_BRIDGE_DISABLED_AT = 0.0
+            _TLS_BRIDGE_FAIL_STREAK = 0
         _TLS_LAST_FALLBACK_REASON = reason
         _TLS_LAST_FALLBACK_AT = _tls_now()
         _TLS_BRIDGE_STATE = "disabled"
@@ -265,6 +335,7 @@ def _mark_bridge_unavailable(reason):
 def _refresh_bridge_process_locked():
     """Mark a started bridge unavailable when its child process has exited."""
     global _TLS_BRIDGE_CACHE, _TLS_BRIDGE_DISABLED_REASON
+    global _TLS_BRIDGE_DISABLED_AT, _TLS_BRIDGE_FAIL_STREAK
     global _TLS_BRIDGE_GENERATION, _TLS_BRIDGE_PROCESS, _TLS_BRIDGE_SECRET
     global _TLS_BRIDGE_STATE, _TLS_LAST_FALLBACK_AT, _TLS_LAST_FALLBACK_REASON
     if _TLS_BRIDGE_PROCESS is None:
@@ -280,6 +351,8 @@ def _refresh_bridge_process_locked():
     _TLS_BRIDGE_CACHE = None
     _TLS_BRIDGE_SECRET = ""
     _TLS_BRIDGE_DISABLED_REASON = "runtime_exited"
+    _TLS_BRIDGE_DISABLED_AT = time.monotonic()
+    _TLS_BRIDGE_FAIL_STREAK += 1
     _TLS_LAST_FALLBACK_REASON = "runtime_exited"
     _TLS_LAST_FALLBACK_AT = _tls_now()
     _TLS_BRIDGE_STATE = "disabled"
@@ -487,12 +560,14 @@ def _start_bundled_tls_bridge(mode):
     """Start the first usable bundled bridge; never called for external mode."""
     global _TLS_AUTO_ATTEMPTED, _TLS_BRIDGE_CACHE, _TLS_BRIDGE_PROCESS
     global _TLS_BRIDGE_SECRET, _TLS_BRIDGE_GENERATION, _TLS_BRIDGE_STATE
+    global _TLS_BRIDGE_DISABLED_AT, _TLS_BRIDGE_FAIL_STREAK
     ident, _build = _resolve_ssl_factory()
     if ident not in _INITIAL_SSL_FACTORIES:
         raise TlsBridgeUnavailable("unsupported_ssl_factory")
     if _PooledHTTPSConnection is not _INITIAL_POOLED_HTTPS_CONN:
         raise TlsBridgeUnavailable("unsupported_connection_class")
     with _TLS_BRIDGE_LOCK:
+        _maybe_rearm_bundled_bridge_locked()
         if _TLS_BRIDGE_CACHE and _TLS_BRIDGE_PROCESS is not None:
             if _TLS_BRIDGE_PROCESS.poll() is None:
                 return _TLS_BRIDGE_CACHE
@@ -525,6 +600,8 @@ def _start_bundled_tls_bridge(mode):
             _TLS_BRIDGE_PROCESS = proc
             _TLS_BRIDGE_SECRET = secret
             _TLS_BRIDGE_CACHE = address
+            _TLS_BRIDGE_DISABLED_AT = 0.0
+            _TLS_BRIDGE_FAIL_STREAK = 0
             _TLS_BRIDGE_GENERATION += 1
             _TLS_BRIDGE_STATE = "ready"
             _TLS_BRIDGE_START_EVENT.set()
@@ -690,6 +767,7 @@ def _resolve_tls_route(scheme, host, proxy_info=None, require_bridge=False):
         return _bridge_route(mode, address, _TLS_BRIDGE_SECRET)
 
     with _TLS_BRIDGE_LOCK:
+        _maybe_rearm_bundled_bridge_locked()
         if _TLS_BRIDGE_STATE == "disabled":
             return _python_route(
                 mode, _TLS_BRIDGE_DISABLED_REASON or "unavailable",
@@ -1139,11 +1217,24 @@ class _PooledHTTPSConnection(http.client.HTTPSConnection):
             while b"\r\n\r\n" not in buf:
                 try:
                     chunk = sock.recv(1)
-                except Exception as exc:
+                except (socket.timeout, TimeoutError) as exc:
+                    # The local bridge accepted our CONNECT headers; waiting past
+                    # self.timeout means the remote TCP/TLS handshake was slow,
+                    # NOT that the local bridge process died.
                     raise TlsBridgeConnectError(
-                        "bridge_local_io", True) from exc
+                        "upstream_connect_timeout", False) from exc
+                except Exception as exc:
+                    bridge_down = not _bundled_bridge_alive()
+                    raise TlsBridgeConnectError(
+                        "bridge_local_io" if bridge_down else "upstream_connect_io",
+                        bridge_down,
+                    ) from exc
                 if not chunk:
-                    raise TlsBridgeConnectError("bridge_local_io", True)
+                    bridge_down = not _bundled_bridge_alive()
+                    raise TlsBridgeConnectError(
+                        "bridge_local_io" if bridge_down else "upstream_connect_eof",
+                        bridge_down,
+                    )
                 buf += chunk
                 if len(buf) > 16384:
                     raise TlsBridgeConnectError(

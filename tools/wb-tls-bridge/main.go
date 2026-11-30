@@ -182,7 +182,7 @@ func main() {
 
 func serveClient(client net.Conn, secret string) {
 	defer client.Close()
-	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
+	_ = client.SetDeadline(time.Now().Add(10 * time.Second))
 
 	reader := bufio.NewReader(client)
 	req, err := http.ReadRequest(reader)
@@ -209,6 +209,11 @@ func serveClient(client net.Conn, secret string) {
 		writeHTTPError(client, http.StatusBadRequest, "Bad CONNECT Target")
 		return
 	}
+
+	// Upstream TCP dial (up to 10s) + TLS handshake (up to 15s) can exceed 15s total;
+	// extend local client deadline to 30s so slow upstream failures return HTTP 502 cleanly
+	// instead of dropping the local socket with EOF.
+	_ = client.SetDeadline(time.Now().Add(30 * time.Second))
 
 	var raw net.Conn
 	proxyURL := strings.TrimSpace(req.Header.Get("X-WB-Upstream-Proxy"))

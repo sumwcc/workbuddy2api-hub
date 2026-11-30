@@ -836,6 +836,96 @@ class TLSFingerprintTests(unittest.TestCase):
         self.assertEqual(fields["session_id_length"], 32)
         self.assertEqual(len(raw), 255)
 
+    def test_bridge_connect_timeout_and_alive_eof_do_not_disable_bridge(self):
+        # 1) Slow upstream handshake causing client sock.recv timeout must NOT kill the bridge
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(2)
+        port = srv.getsockname()[1]
+        stop_ev = threading.Event()
+
+        def _slow_then_eof():
+            # Connection 1: hang past timeout
+            c1, _ = srv.accept()
+            c1.recv(4096)
+            stop_ev.wait(1.0)
+            c1.close()
+            # Connection 2: immediate EOF while bundled bridge process is still alive
+            c2, _ = srv.accept()
+            c2.recv(4096)
+            c2.close()
+
+        t = threading.Thread(target=_slow_then_eof, daemon=True)
+        t.start()
+        try:
+            class _AliveProc:
+                def poll(self):
+                    return None
+                def terminate(self):
+                    pass
+                def wait(self, timeout=None):
+                    return 0
+                def kill(self):
+                    pass
+
+            route = {
+                "mode": "auto",
+                "route": "bridge",
+                "reason": "ready",
+                "bridge_address": ("127.0.0.1", port),
+                "bridge_secret": "s" * 48,
+                "external": False,
+            }
+            with mock.patch.object(pool, "_TLS_BRIDGE_PROCESS", _AliveProc()), \
+                 mock.patch.object(pool, "_TLS_BRIDGE_STATE", "ready"):
+                c_to = pool._new_connection("https", "example.test", 443, None, 0.15, route=route)
+                with self.assertRaises(pool.TlsBridgeConnectError) as ctx_to:
+                    c_to.connect()
+                self.assertEqual(ctx_to.exception.reason, "upstream_connect_timeout")
+                self.assertFalse(ctx_to.exception.bridge_unavailable)
+
+                c_eof = pool._new_connection("https", "example.test", 443, None, 1.0, route=route)
+                with self.assertRaises(pool.TlsBridgeConnectError) as ctx_eof:
+                    c_eof.connect()
+                self.assertEqual(ctx_eof.exception.reason, "upstream_connect_eof")
+                self.assertFalse(ctx_eof.exception.bridge_unavailable)
+        finally:
+            stop_ev.set()
+            t.join(timeout=2)
+            srv.close()
+
+    def test_bundled_bridge_auto_recovers_after_recoverable_cooldown(self):
+        with EnvironmentPatch(
+                WB_TLS_FINGERPRINT="auto",
+                WB_TLS_BRIDGE=None,
+                WB_UPSTREAM_KEEPALIVE=None,
+                WB_TLS_BRIDGE_RETRY_SECONDS="0.05"):
+            pool._sync_tls_state()
+            pool._mark_bridge_unavailable("runtime_exited")
+            self.assertEqual(pool.tls_status()["bridge_state"], "disabled")
+            # Before cooldown expires: auto stays python, require_bridge still raises
+            early = pool._resolve_tls_route("https", "api5-normal.mchost.guru")
+            self.assertEqual(early["route"], "python")
+            time.sleep(0.08)
+
+            class _FakeProc:
+                def poll(self):
+                    return None
+                def terminate(self):
+                    pass
+                def wait(self, timeout=None):
+                    return 0
+                def kill(self):
+                    pass
+
+            with mock.patch.object(pool, "_bridge_binary_candidates", return_value=["/fake/bridge"]), \
+                 mock.patch.object(pool, "_spawn_auto_tls_bridge", return_value=(_FakeProc(), "k" * 48, ("127.0.0.1", 43210))):
+                recovered = pool._resolve_tls_route("https", "api5-normal.mchost.guru", require_bridge=True)
+                self.assertEqual(recovered["route"], "bridge")
+                self.assertEqual(pool.tls_status()["bridge_state"], "ready")
+            pool.reset_tls_state()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
