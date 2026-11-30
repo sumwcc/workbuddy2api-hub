@@ -91,6 +91,54 @@ func officialHelloSpec() *utls.ClientHelloSpec {
 	}
 }
 
+// traeAhaHelloSpec 复刻 Trae 官方客户端 aha/TTNet 网络栈的 ClientHello（JA3 cd08e31494f9531f560d64c695473da9）。
+// ALPN 使用 http/1.1 以匹配上游 Python http.client 线协议，其余扩展逐项对齐真实抓包。
+func traeAhaHelloSpec() *utls.ClientHelloSpec {
+	return &utls.ClientHelloSpec{
+		CipherSuites: []uint16{
+			0x0a0a, // GREASE（由 uTLS 每连接随机填充）
+			0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030,
+			0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+		},
+		CompressionMethods: []byte{0x00},
+		TLSVersMax:         utls.VersionTLS13,
+		TLSVersMin:         utls.VersionTLS12,
+		Extensions: []utls.TLSExtension{
+			&utls.UtlsGREASEExtension{},
+			&utls.SNIExtension{},
+			&utls.GenericExtension{Id: 23, Data: []byte{}},        // extended_master_secret
+			&utls.GenericExtension{Id: 65281, Data: []byte{0x00}}, // renegotiation_info
+			&utls.SupportedCurvesExtension{Curves: []utls.CurveID{
+				utls.X25519, utls.CurveP256, utls.CurveP384,
+			}},
+			&utls.GenericExtension{Id: 11, Data: []byte{0x01, 0x00}}, // ec_point_formats
+			&utls.GenericExtension{Id: 35, Data: []byte{}},           // session_ticket
+			&utls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}},
+			&utls.GenericExtension{Id: 5, Data: []byte{0x01, 0x00, 0x00, 0x00, 0x00}}, // status_request
+			&utls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []utls.SignatureScheme{
+				0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+			}},
+			&utls.GenericExtension{Id: 18, Data: []byte{}}, // signed_certificate_timestamp
+			&utls.KeyShareExtension{KeyShares: []utls.KeyShare{{Group: utls.X25519}}},
+			&utls.GenericExtension{Id: 45, Data: []byte{0x01, 0x01}}, // psk_key_exchange_modes
+			&utls.SupportedVersionsExtension{Versions: []uint16{utls.VersionTLS13, utls.VersionTLS12}},
+			&utls.GenericExtension{Id: 27, Data: []byte{0x02, 0x00, 0x02}}, // compress_certificate: brotli
+			&utls.GenericExtension{Id: 17513, Data: []byte{0x00, 0x03, 0x02, 0x68, 0x32}},
+			&utls.UtlsGREASEExtension{},
+			&utls.GenericExtension{Id: 21, Data: make([]byte, 220)}, // padding
+		},
+	}
+}
+
+func selectHelloSpec(profile string) *utls.ClientHelloSpec {
+	switch strings.ToLower(strings.TrimSpace(profile)) {
+	case "trae-aha", "trae_aha", "trae":
+		return traeAhaHelloSpec()
+	default:
+		return officialHelloSpec()
+	}
+}
+
 func main() {
 	listen := flag.String("listen", "127.0.0.1:0", "loopback address to listen on")
 	parentWatch := flag.Bool("parent-watch", false, "exit when stdin reaches EOF")
@@ -175,12 +223,13 @@ func serveClient(client net.Conn, secret string) {
 	}
 	defer raw.Close()
 
+	tlsProfile := strings.TrimSpace(req.Header.Get("X-WB-TLS-Profile"))
 	_ = raw.SetDeadline(time.Now().Add(15 * time.Second))
 	tlsConn := utls.UClient(raw, &utls.Config{
 		ServerName: host,
 		MinVersion: tls.VersionTLS12,
 	}, utls.HelloCustom)
-	if err := tlsConn.ApplyPreset(officialHelloSpec()); err != nil {
+	if err := tlsConn.ApplyPreset(selectHelloSpec(tlsProfile)); err != nil {
 		writeHTTPError(client, http.StatusBadGateway, "TLS Fingerprint Failed")
 		return
 	}

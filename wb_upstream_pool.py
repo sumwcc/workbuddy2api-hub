@@ -612,13 +612,17 @@ def _fallback_after_bridge_connect(decision, exc, scheme, host, proxy_info):
     return next_route
 
 
-def _resolve_tls_route(scheme, host, proxy_info=None):
+def _resolve_tls_route(scheme, host, proxy_info=None, require_bridge=False):
     """Resolve one new upstream connection to ``bridge`` or ``python``."""
     global _TLS_BRIDGE_STATE
-    mode = tls_fingerprint_mode()
+    mode = "node" if require_bridge else tls_fingerprint_mode()
     if mode == "python":
         return _python_route(mode, "explicit_python")
     if _bridge_explicitly_off():
+        if require_bridge:
+            raise TlsBridgeUnavailable(
+                "explicit_bridge_off",
+                "TLS bridge is explicitly disabled, refusing raw Python TLS")
         return _python_route(mode, "explicit_bridge_off")
     if not enabled():
         if mode == "node":
@@ -1078,6 +1082,7 @@ class _PooledHTTPSConnection(http.client.HTTPSConnection):
     response_class = _PooledResponse
     _wb_proxy_url = ""
     _wb_tls_route = None
+    _wb_tls_profile = ""
 
     def connect(self):
         target_host = self._tunnel_host or self.host
@@ -1114,6 +1119,11 @@ class _PooledHTTPSConnection(http.client.HTTPSConnection):
                     raise TlsBridgeConnectError(
                         "upstream_proxy_invalid", False)
                 lines.append("X-WB-Upstream-Proxy: %s" % self._wb_proxy_url)
+            if self._wb_tls_profile:
+                if "\r" in self._wb_tls_profile or "\n" in self._wb_tls_profile:
+                    raise TlsBridgeConnectError(
+                        "tls_profile_invalid", False)
+                lines.append("X-WB-TLS-Profile: %s" % self._wb_tls_profile)
             lines.append("")
             lines.append("")
             try:
@@ -1433,7 +1443,7 @@ def _proxy_bypassed(host):
         return False
 
 
-def _new_connection(scheme, host, port, proxy_info, timeout, route=None):
+def _new_connection(scheme, host, port, proxy_info, timeout, route=None, tls_profile=""):
     """新建一条连接对象（不连接，惰性连接交给 http.client 自己）。
 
     - 直连：HTTPS 目标用 HTTPSConnection（context 走进程级共享的
@@ -1442,6 +1452,7 @@ def _new_connection(scheme, host, port, proxy_info, timeout, route=None):
     - 经 HTTP 代理：连的是代理的地址；HTTPS 目标走 CONNECT 隧道（set_tunnel），
       HTTP 目标直接把绝对 URL 当请求目标发给代理。
     """
+    prof = str(tls_profile or "").strip()
     if proxy_info:
         # urllib 的默认端口由连接类决定（HTTPSConnection=443 / HTTPConnection=80），
         # 代理串没写端口时保持一致。
@@ -1454,6 +1465,7 @@ def _new_connection(scheme, host, port, proxy_info, timeout, route=None):
                                           context=context)
             conn._wb_proxy_url = _proxy_url(proxy_info)
             conn._wb_tls_route = route
+            conn._wb_tls_profile = prof
             tunnel_headers = {}
             auth = _proxy_auth_header(proxy_info)
             if auth:
@@ -1468,6 +1480,7 @@ def _new_connection(scheme, host, port, proxy_info, timeout, route=None):
         conn = _PooledHTTPSConnection(host, port, timeout=timeout,
                                       context=context)
         conn._wb_tls_route = route
+        conn._wb_tls_profile = prof
         return conn
     return _PooledHTTPConnection(host, port, timeout=timeout)
 
@@ -1742,7 +1755,8 @@ def egress_key(url, proxy=""):
         pass
     return (scheme, host, port, proxy_raw)
 
-def urlopen(req, timeout=30, proxy="", headers=None, identity=None):
+def urlopen(req, timeout=30, proxy="", headers=None, identity=None,
+            tls_profile="", require_bridge=False):
     """连接池版 urlopen。默认签名与 wb_accounts.urlopen 一致，多了 headers。
 
     headers：可选的有序 (name, value) 序列（或 dict）。给了就按原样发这些头名
@@ -1777,17 +1791,20 @@ def urlopen(req, timeout=30, proxy="", headers=None, identity=None):
     # 池键按（目标, 代理串, 凭据）分：不同出口的账号绝不共用一条连接，即使代理
     # 地址相同、只是串写法不同（宁可多一条连接，也不赌两个出口是同一个）；同一
     # 出口上的不同账号也绝不共用（凭据摘要不同），见模块 docstring。
-    route = _resolve_tls_route(scheme, host, proxy_info)
+    prof = str(tls_profile or "").strip()
+    route = _resolve_tls_route(
+        scheme, host, proxy_info, require_bridge=bool(require_bridge))
     route_fallback_used = False
 
     def pool_key(decision):
         return (scheme, host, port, proxy_raw,
                 _identity_discriminator(req, ordered_headers, identity=identity),
-                decision["transport"])
+                prof, decision["transport"])
 
     def make_connection(decision):
         conn = _new_connection(
-            scheme, host, port, proxy_info, timeout, route=decision)
+            scheme, host, port, proxy_info, timeout,
+            route=decision, tls_profile=prof)
         if decision["route"] != "bridge":
             return conn
         # http.client connects lazily on the first request. For a bridge route

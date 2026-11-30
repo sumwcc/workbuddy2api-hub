@@ -80,6 +80,7 @@ import wb_ipintel
 import wb_lingxi
 import wb_loomy
 import wb_astudio
+import wb_trae
 import wb_logstore
 import wb_media
 import wb_media_client
@@ -1232,7 +1233,7 @@ CORS_PATH_PREFIXES = ("/v1", "/chat", "/completions", "/models", "/responses")
 # /v1/usage reports account-level spend and is gated by the panel session.
 MANAGEMENT_PATH_PREFIXES = ("/v1/usage", "/usage", "/accounts", "/settings",
                             "/tasks", "/scheduler", "/panel", "/logs",
-                            "/codearts", "/lingxi", "/loomy", "/astudio")
+                            "/codearts", "/lingxi", "/loomy", "/astudio", "/trae")
 def cors_origin_allowed(path):
     """True when the OpenAI-style API path should advertise CORS."""
     path = (path or "").split("?")[0]
@@ -1249,6 +1250,7 @@ _REALM_CHAT_SLOTS = {
     "lingxi": threading.BoundedSemaphore(MAX_CONCURRENT_CHAT),
     "loomy": threading.BoundedSemaphore(MAX_CONCURRENT_CHAT),
     "astudio": threading.BoundedSemaphore(MAX_CONCURRENT_CHAT),
+    "trae": threading.BoundedSemaphore(MAX_CONCURRENT_CHAT),
 }
 
 
@@ -1760,6 +1762,17 @@ def _sanitize_astudio_public_error(message):
     return text
 
 
+def _sanitize_trae_public_error(message):
+    """Strip vendor, domains and internal pool identifiers before returning Trae errors."""
+    text = str(message or "")
+    if not text:
+        return "上游服务请求异常，请稍后重试。"
+    text = re.sub(r"https?://[^\s\"'<>()]+", "upstream_url", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(?:[a-z0-9-]+\.)*(?:mchost\.guru|trae\.cn|trae\.com\.cn|trae\.ai|traeapi\.us|zijieapi\.com)\b", "upstream_host", text, flags=re.IGNORECASE)
+    text = re.sub(r"字节|抖音|\btrae\b|\bsolo\b", "上游服务", text, flags=re.IGNORECASE)
+    return text
+
+
 def _sanitize_public_upstream_error(exc):
     """Strip vendor identifiers for any upstream domain exception."""
     if isinstance(exc, wb_codearts.CodeArtsError):
@@ -1770,6 +1783,8 @@ def _sanitize_public_upstream_error(exc):
         return _sanitize_loomy_public_error(exc)
     if isinstance(exc, wb_astudio.AStudioError):
         return _sanitize_astudio_public_error(exc)
+    if isinstance(exc, wb_trae.TraeError):
+        return _sanitize_trae_public_error(exc)
     return exc
 
 
@@ -1849,7 +1864,7 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None, gen_m
         # 那会让「按价目表统计」把媒体请求算进某个 chat 策略的样本里。
         row["cost_policy"] = "media"
     else:
-        row["cost_policy"] = (f"{realm}:unpriced" if realm in ("codearts", "lingxi", "loomy", "astudio")
+        row["cost_policy"] = (f"{realm}:unpriced" if realm in ("codearts", "lingxi", "loomy", "astudio", "trae")
                               else wb_pricing.current_policy_id(model))
     # Only when the request had one: the panel shows a chip for rows that carry
     # the field, and a model without reasoning controls has nothing to report.
@@ -3083,7 +3098,11 @@ def _sync_redis_ttl():
         as_ttl = int(wb_astudio.load_config(ACCOUNTS_DIR).get("core_session_ttl_minutes") or 30)
     except Exception:
         as_ttl = 30
-    REDIS_SYNC.set_ttl(max(300, max(wb_ttl, ca_ttl, lx_ttl, lm_ttl, as_ttl) * 120))
+    try:
+        tr_ttl = int(wb_trae.load_config(ACCOUNTS_DIR).get("core_session_ttl_minutes") or 30)
+    except Exception:
+        tr_ttl = 30
+    REDIS_SYNC.set_ttl(max(300, max(wb_ttl, ca_ttl, lx_ttl, lm_ttl, as_ttl, tr_ttl) * 120))
 
 
 def apply_core_pool(refresh=False):
@@ -5942,6 +5961,13 @@ def _usage_snapshot_uncached(realm=None, since=None, until=None):
                 acct_map[ast.uid] = {"nickname": ast.nickname, "realm": "astudio"}
     except Exception:
         pass
+    try:
+        tr_pool = wb_trae.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+        for tr in list(tr_pool.accounts):
+            if tr.uid and tr.uid not in acct_map:
+                acct_map[tr.uid] = {"nickname": tr.nickname, "realm": "trae"}
+    except Exception:
+        pass
     snap["accounts_map"] = acct_map
     snap["account"] = {
         "uid": (rep.uid if rep else ""),
@@ -7528,6 +7554,11 @@ def _core_pool_view():
         status["astudio"] = as_pool.core_pool_status()
     except Exception:
         pass
+    try:
+        tr_pool = wb_trae.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+        status["trae"] = tr_pool.core_pool_status()
+    except Exception:
+        pass
     return status
 
 # ------------------------------------------------- 全量刷积分的并发与节奏护栏
@@ -7663,11 +7694,16 @@ def _realm_selectable(realm):
             return wb_settings.astudio_configured(ACCOUNTS_DIR)
         except Exception:
             return False
+    if realm == "trae":
+        try:
+            return wb_settings.trae_configured(ACCOUNTS_DIR)
+        except Exception:
+            return False
     return False
 
 
 def realm_options():
-    """看板/`/realm` 的出口选项。CodeArts/灵犀/Loomy/AStudio 未配置时不出现在列表里。"""
+    """看板/`/realm` 的出口选项。CodeArts/灵犀/Loomy/AStudio/Trae 未配置时不出现在列表里。"""
     options = ["intl", "cn"]
     if _realm_selectable("codearts"):
         options.append("codearts")
@@ -7677,6 +7713,8 @@ def realm_options():
         options.append("loomy")
     if _realm_selectable("astudio"):
         options.append("astudio")
+    if _realm_selectable("trae"):
+        options.append("trae")
     return options
 
 
@@ -7719,6 +7757,15 @@ def reconcile_astudio_realm():
     return False
 
 
+def reconcile_trae_realm():
+    """Trae 被关闭后，把默认出口从 trae 收敛回 intl。"""
+    if CURRENT_REALM == "trae" and not _realm_selectable("trae"):
+        save_persisted_realm("intl")
+        log("trae realm disabled; default exit reset to intl")
+        return True
+    return False
+
+
 def load_persisted_realm():
     global CURRENT_REALM
     path = realm_state_file()
@@ -7727,8 +7774,8 @@ def load_persisted_realm():
             with open(path, "r", encoding="utf-8") as fh:
                 d = json.load(fh)
                 r = d.get("realm")
-                if r in ("intl", "cn", "codearts", "lingxi", "loomy", "astudio"):
-                    if r in ("codearts", "lingxi", "loomy", "astudio") and not _realm_selectable(r):
+                if r in ("intl", "cn", "codearts", "lingxi", "loomy", "astudio", "trae"):
+                    if r in ("codearts", "lingxi", "loomy", "astudio", "trae") and not _realm_selectable(r):
                         log("persisted realm '%s' is not configured; "
                             "falling back to intl" % r)
                         return CURRENT_REALM
@@ -7739,8 +7786,8 @@ def load_persisted_realm():
     return CURRENT_REALM
 def save_persisted_realm(realm):
     global CURRENT_REALM
-    if realm in ("intl", "cn", "codearts", "lingxi", "loomy", "astudio"):
-        if realm in ("codearts", "lingxi", "loomy", "astudio") and not _realm_selectable(realm):
+    if realm in ("intl", "cn", "codearts", "lingxi", "loomy", "astudio", "trae"):
+        if realm in ("codearts", "lingxi", "loomy", "astudio", "trae") and not _realm_selectable(realm):
             return CURRENT_REALM
         CURRENT_REALM = realm
         try:
@@ -8376,6 +8423,13 @@ def proxy_slots_view():
         pass
     try:
         for account in wb_astudio.pool_for(ACCOUNTS_DIR).accounts:
+            slot_id = account.proxy_slot
+            if slot_id and not account.disabled:
+                counts[slot_id] = counts.get(slot_id, 0) + 1
+    except Exception:
+        pass
+    try:
+        for account in wb_trae.pool_for(ACCOUNTS_DIR).accounts:
             slot_id = account.proxy_slot
             if slot_id and not account.disabled:
                 counts[slot_id] = counts.get(slot_id, 0) + 1
@@ -13070,6 +13124,7 @@ def runtime_settings_view():
         "lingxi": wb_lingxi.masked_config(ACCOUNTS_DIR),
         "loomy": wb_loomy.masked_config(ACCOUNTS_DIR),
         "astudio": wb_astudio.masked_config(ACCOUNTS_DIR),
+        "trae": wb_trae.masked_config(ACCOUNTS_DIR),
         "daily_activity": wb_settings.daily_activity_enabled(ACCOUNTS_DIR),
         "daily_chat_web": wb_settings.daily_chat_web(ACCOUNTS_DIR),
         "daily_chat_web_timeout":
@@ -21863,11 +21918,36 @@ def _open_astudio_chat_body(payload, session_key=None, allowed_accounts=None):
             session_slot_release(session_held)
 
 
+def _open_trae_chat_body(payload, session_key=None, allowed_accounts=None):
+    """Build Trae chat body, acquire session slot and open Trae upstream."""
+    cfg = wb_trae.load_config(ACCOUNTS_DIR)
+    if not wb_trae.configured_config(cfg):
+        raise wb_trae.TraeBadRequest(
+            "Trae 出口未启用：请到设置页打开「启用 Trae 出口」。")
+    body = wb_trae.build_chat_body(payload, session_key)
+    wb_trae.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+    if not session_key:
+        session_key = _codearts_prefix_key(body.get("messages"))
+    session_held = session_slot_acquire(session_key) if session_key else None
+    try:
+        stream, account, model = wb_trae.open_chat(
+            cfg, body, session_key,
+            allowed_accounts=allowed_accounts,
+            inflight_keys=session_inflight_keys)
+        if session_held is not None:
+            bind_session_slot_to_response(stream, session_held)
+            session_held = None
+        return stream, account, model, session_key
+    finally:
+        if session_held is not None:
+            session_slot_release(session_held)
+
+
 def follow_up_with_tool_results(internal_calls, holder, model, session_key, t_start,
                                 drop_tools=False, allowed_accounts=None,
                                 reasoning_content=None, open_codearts=None,
                                 open_lingxi=None, open_loomy=None,
-                                open_astudio=None):
+                                open_astudio=None, open_trae=None):
     """执行反代自己代跑的网路工具，把结果喂回模型，回传新的上游连线。
 
     drop_tools=True 表示这是最后一轮：把网路工具从工具清单收回，模型没有东西
@@ -21953,6 +22033,15 @@ def follow_up_with_tool_results(internal_calls, holder, model, session_key, t_st
             stream, acct, billed_model, resolved_key = open_astudio(body, session_key)
         else:
             stream, acct, billed_model, resolved_key = _open_astudio_chat_body(
+                body, session_key, allowed_accounts=allowed_accounts)
+        if resolved_key and not holder.get("session_key"):
+            holder["session_key"] = resolved_key
+        return stream, acct, billed_model
+    if holder.get("realm") == "trae":
+        if callable(open_trae):
+            stream, acct, billed_model, resolved_key = open_trae(body, session_key)
+        else:
+            stream, acct, billed_model, resolved_key = _open_trae_chat_body(
                 body, session_key, allowed_accounts=allowed_accounts)
         if resolved_key and not holder.get("session_key"):
             holder["session_key"] = resolved_key
@@ -24626,8 +24715,8 @@ class Handler(BaseHTTPRequestHandler):
         """
         if not realm or not model:
             return ""
-        if realm in ("codearts", "lingxi", "loomy", "astudio"):
-            # CodeArts/灵犀/Loomy/AStudio 的模型名和 WorkBuddy 存在重叠，出口已经由 Key/面板显式选定，直接放行。
+        if realm in ("codearts", "lingxi", "loomy", "astudio", "trae"):
+            # CodeArts/灵犀/Loomy/AStudio/Trae 的模型名和 WorkBuddy 存在重叠，出口已经由 Key/面板显式选定，直接放行。
             return ""
         owner = exclusive_realm(model)
         if not owner or owner == realm:
@@ -24759,7 +24848,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path.startswith("/agents"):
             return True
-        if path.startswith("/codearts") or path.startswith("/lingxi") or path.startswith("/loomy") or path.startswith("/astudio"):
+        if path.startswith("/codearts") or path.startswith("/lingxi") or path.startswith("/loomy") or path.startswith("/astudio") or path.startswith("/trae"):
             return True
         return False
     def _strip_pinned_prefix_only(self):
@@ -24913,6 +25002,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_astudio_accounts()
         if path == "/astudio/accounts/export":
             return self._get_astudio_accounts_export(query)
+        if path == "/trae/overview":
+            return self._get_trae_overview()
+        if path == "/trae/accounts":
+            return self._get_trae_accounts()
+        if path == "/trae/accounts/export":
+            return self._get_trae_accounts_export(query)
         if path == "/v1/balance-summary":
             return self._get_v1_balance_summary()
         if path in ("/v1/models", "/models"):
@@ -25104,6 +25199,16 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             info["astudio"] = {"configured": False, "ok": False,
                                "error": str(exc)[:200]}
+        try:
+            tr_cfg = wb_trae.load_config(ACCOUNTS_DIR)
+            trae = {"configured": wb_trae.configured_config(tr_cfg),
+                    "agent_host": tr_cfg.get("agent_host") or wb_trae.DEFAULT_AGENT_HOST}
+            if trae["configured"]:
+                trae.update(wb_trae.health(tr_cfg))
+            info["trae"] = trae
+        except Exception as exc:
+            info["trae"] = {"configured": False, "ok": False,
+                            "error": str(exc)[:200]}
         # 媒体能力：`/health` 是运维第一眼看的地方，早给比晚给好。媒体路由始终
         # 可用；`realm` 只是当前自动选择的结果，调用方仍可按 Key 绑定走另一个出口。
         media_cfg = wb_settings.media_config(ACCOUNTS_DIR)
@@ -25232,6 +25337,28 @@ class Handler(BaseHTTPRequestHandler):
         }
         return self._json(200, payload)
 
+    def _get_trae_models(self):
+        """Trae 出口的模型目录。"""
+        cfg = wb_trae.load_config(ACCOUNTS_DIR)
+        if not wb_trae.configured_config(cfg):
+            return self._error(
+                503, "Trae 出口未启用：请到设置页打开「启用 Trae 出口」。",
+                "invalid_request_error")
+        try:
+            data = wb_trae.model_entries(cfg)
+        except wb_trae.TraeError as exc:
+            return self._error(502, str(exc), "invalid_request_error")
+        if wb_settings.filter_models_by_key(ACCOUNTS_DIR) and self.key_entry:
+            data = [m for m in data
+                    if wb_settings.key_allows_model(self.key_entry, m.get("id"))]
+        payload = {
+            "object": "list",
+            "data": data,
+            "realm": "trae",
+            "catalog": wb_trae.models_meta(cfg),
+        }
+        return self._json(200, payload)
+
     def _get_v1_models(self):
         if not self._authorized():
             return
@@ -25244,6 +25371,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_loomy_models()
         if req_realm == "astudio":
             return self._get_astudio_models()
+        if req_realm == "trae":
+            return self._get_trae_models()
         try:
             entries = fetch_models(realm=req_realm)
         except Exception as exc:
@@ -25535,6 +25664,33 @@ class Handler(BaseHTTPRequestHandler):
             stamp = wb_time.strftime("%Y%m%d-%H%M%S")
             label = (uids[0][:8] + "-") if len(uids) == 1 else ""
             name = "astudio-accounts-%s%s.json" % (label, stamp)
+            return self._download(name, doc)
+        old_extra = self._json_extra_headers
+        self._json_extra_headers = [("Cache-Control", "no-store")]
+        try:
+            return self._json(200, doc)
+        finally:
+            self._json_extra_headers = old_extra
+
+    def _get_trae_accounts_export(self, query):
+        if not self._panel_ok():
+            return self._error(401, "panel password required",
+                               "invalid_request_error")
+        cfg = wb_trae.load_config(ACCOUNTS_DIR)
+        include_secrets = (query.get("secrets") or ["1"])[0] not in ("0", "false", "no")
+        uids = []
+        for raw in query.get("uid") or []:
+            uids.extend(part.strip() for part in str(raw).split(",") if part.strip())
+        try:
+            doc = wb_trae.export_accounts(
+                cfg, uids=uids or None, include_secrets=include_secrets)
+        except wb_trae.TraeError as exc:
+            return self._trae_admin_error(exc)
+        doc = _redact_account_names(doc)
+        if (query.get("download") or ["0"])[0] in ("1", "true", "yes"):
+            stamp = wb_time.strftime("%Y%m%d-%H%M%S")
+            label = (uids[0][:8] + "-") if len(uids) == 1 else ""
+            name = "trae-accounts-%s%s.json" % (label, stamp)
             return self._download(name, doc)
         old_extra = self._json_extra_headers
         self._json_extra_headers = [("Cache-Control", "no-store")]
@@ -26871,7 +27027,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     realm = str(stored.get("realm") or "").strip().lower()
                 if realm not in wb_settings.REALMS:
-                    return self._error(400, "realm must be intl, cn, codearts, lingxi, loomy, astudio or empty",
+                    return self._error(400, "realm must be intl, cn, codearts, lingxi, loomy, astudio, trae or empty",
                                        "invalid_request_error")
                 if realm == "codearts" and not _realm_selectable("codearts"):
                     return self._error(
@@ -26888,6 +27044,10 @@ class Handler(BaseHTTPRequestHandler):
                 if realm == "astudio" and not _realm_selectable("astudio"):
                     return self._error(
                         400, "astudio realm is not configured; enable it in settings first",
+                        "invalid_request_error")
+                if realm == "trae" and not _realm_selectable("trae"):
+                    return self._error(
+                        400, "trae realm is not configured; enable it in settings first",
                         "invalid_request_error")
                 # An older cached panel does not know this field at all, so a
                 # row that omits it keeps whatever is stored instead of
@@ -27720,6 +27880,23 @@ class Handler(BaseHTTPRequestHandler):
             if reconcile_astudio_realm():
                 reply["warning"] = ("AStudio 出口已停用，默认出口已切回国际版；"
                                     "绑定 AStudio 的 Key 需要改绑后才能继续使用。")
+        if "trae" in payload:
+            raw = payload.get("trae")
+            if not isinstance(raw, dict):
+                return self._error(400, "trae must be an object",
+                                   "invalid_request_error")
+            try:
+                wb_trae.save_config(ACCOUNTS_DIR, raw)
+            except (ValueError, wb_trae.TraeError) as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+            wb_trae.invalidate_overview()
+            tr_pool = wb_trae.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+            tr_pool.apply_core_pool(config=wb_trae.load_config(ACCOUNTS_DIR))
+            _sync_redis_ttl()
+            reply["trae"] = wb_trae.masked_config(ACCOUNTS_DIR)
+            if reconcile_trae_realm():
+                reply["warning"] = ("Trae 出口已停用，默认出口已切回国际版；"
+                                    "绑定 Trae 的 Key 需要改绑后才能继续使用。")
         new_key = payload.get("api_key")
         if new_key is not None:
             new_key = str(new_key).strip()
@@ -28921,6 +29098,130 @@ class Handler(BaseHTTPRequestHandler):
         except wb_astudio.AStudioError as exc:
             return self._astudio_admin_error(exc)
 
+    def _get_trae_overview(self):
+        cfg = wb_trae.load_config(ACCOUNTS_DIR)
+        if not wb_trae.configured_config(cfg):
+            return self._error(
+                503, "Trae 出口未启用：请到设置页打开「启用 Trae 出口」。",
+                "invalid_request_error")
+        try:
+            data = wb_trae.overview(cfg)
+        except wb_trae.TraeError as exc:
+            return self._error(502, str(exc), "invalid_request_error")
+        out = dict(data)
+        h = wb_trae.health(cfg)
+        out["online"] = h["ok"]
+        out["health"] = h
+        out["agent_host"] = cfg.get("agent_host") or wb_trae.DEFAULT_AGENT_HOST
+        return self._json(200, out)
+
+    def _get_trae_accounts(self):
+        cfg = wb_trae.load_config(ACCOUNTS_DIR)
+        if not wb_trae.configured_config(cfg):
+            return self._error(
+                503, "Trae 出口未启用：请到设置页打开「启用 Trae 出口」。",
+                "invalid_request_error")
+        try:
+            data = wb_trae.overview(cfg)
+        except wb_trae.TraeError as exc:
+            return self._error(502, str(exc), "invalid_request_error")
+        return self._json(200, {
+            "provider": "trae",
+            "accounts": data.get("accounts") or [],
+            "summary": data.get("summary") or {},
+            "models": data.get("models") or {},
+            "agent_host": cfg.get("agent_host") or wb_trae.DEFAULT_AGENT_HOST,
+        })
+
+    def _trae_admin_error(self, exc):
+        if isinstance(exc, wb_trae.TraeNotFound):
+            return self._error(404, str(exc), "invalid_request_error")
+        if isinstance(exc, wb_trae.TraeBadRequest):
+            return self._error(400, str(exc), "invalid_request_error")
+        return self._error(502, str(exc), "invalid_request_error")
+
+    def _handle_trae(self, path, payload):
+        """`/trae/*` 管理接口：只接受面板会话。"""
+        if not self._panel_ok():
+            return self._error(401, "panel password required",
+                               "invalid_request_error")
+        cfg = wb_trae.load_config(ACCOUNTS_DIR)
+        if path == "/trae/accounts/import":
+            if isinstance(payload, (list, str)):
+                entries, dry_run, overwrite = payload, False, False
+            elif isinstance(payload, dict):
+                entries = (payload.get("items")
+                           if payload.get("items") is not None
+                           else payload.get("data"))
+                if entries is None:
+                    entries = payload
+                dry_run = bool(payload.get("dryRun"))
+                overwrite = bool(payload.get("overwrite"))
+            else:
+                return self._error(400, "expected a JSON object, array or text",
+                                   "invalid_request_error")
+            try:
+                return self._json(200, wb_trae.import_accounts(
+                    cfg, entries, dry_run=dry_run, overwrite=overwrite,
+                    refresh=(not dry_run)))
+            except wb_trae.TraeError as exc:
+                return self._trae_admin_error(exc)
+        if not isinstance(payload, dict):
+            return self._error(400, "expected a JSON object",
+                               "invalid_request_error")
+        if not wb_trae.configured_config(cfg):
+            return self._error(
+                503, "Trae 出口未启用：请到设置页打开「启用 Trae 出口」。",
+                "invalid_request_error")
+        uid = str(payload.get("uid") or "").strip()
+        try:
+            if path == "/trae/test":
+                return self._json(200, wb_trae.test_connection(cfg))
+            if path == "/trae/keepalive":
+                result = wb_trae.keepalive(cfg)
+                wb_trae.invalidate_overview()
+                return self._json(200, result)
+            if path == "/trae/credits/refresh":
+                return self._json(200, wb_trae.refresh_credits(cfg))
+            if path == "/trae/accounts/checkin":
+                if uid:
+                    result = wb_trae.checkin_account(cfg, uid, force=bool(payload.get("force")))
+                else:
+                    result = wb_trae.checkin_all(cfg, force=bool(payload.get("force")))
+                wb_trae.invalidate_overview()
+                return self._json(200, result)
+            if path == "/trae/accounts/batch":
+                result = wb_trae.batch_action(
+                    cfg, payload.get("action"), payload.get("uids"))
+                wb_trae.invalidate_overview()
+                return self._json(200, result)
+            if not uid:
+                return self._error(400, "uid required", "invalid_request_error")
+            if path == "/trae/accounts/proxy":
+                result = wb_trae.set_proxy_slot(
+                    cfg, uid, payload.get("slot_id"))
+            elif path == "/trae/accounts/note":
+                result = wb_trae.set_note(cfg, uid, payload.get("note"))
+            elif path == "/trae/accounts/test":
+                result = wb_trae.test_account(cfg, uid)
+            elif path == "/trae/accounts/enable":
+                result = wb_trae.enable(cfg, uid)
+            elif path == "/trae/accounts/disable":
+                result = wb_trae.disable(cfg, uid, payload.get("reason") or "")
+            elif path == "/trae/accounts/delete":
+                result = wb_trae.remove(cfg, uid)
+            elif path == "/trae/accounts/clear-cooldown":
+                result = wb_trae.clear_cooldown(cfg, uid)
+            elif path == "/trae/accounts/rotate-fingerprint":
+                result = wb_trae.rotate_fingerprint(cfg, uid)
+            else:
+                return self._error(404, "unknown trae endpoint",
+                                   "invalid_request_error")
+            wb_trae.invalidate_overview()
+            return self._json(200, result)
+        except wb_trae.TraeError as exc:
+            return self._trae_admin_error(exc)
+
     def _handle_accounts(self, path, payload):
         """Account-management endpoints (dashboard uses these)."""
         if path.startswith("/codearts"):
@@ -28931,6 +29232,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._handle_loomy(path, payload)
         if path.startswith("/astudio"):
             return self._handle_astudio(path, payload)
+        if path.startswith("/trae"):
+            return self._handle_trae(path, payload)
         if path == "/realm":
             # 默认出口切换不依赖账号池：池子不可用时仍然要能把出口改回来。
             return self._route_realm(payload)
@@ -29474,8 +29777,8 @@ class Handler(BaseHTTPRequestHandler):
                                     "panel session, not an API key",
                                "invalid_request_error")
         new_realm = payload.get("realm")
-        if new_realm not in ("intl", "cn", "codearts", "lingxi", "loomy", "astudio"):
-            return self._error(400, "realm must be intl, cn, codearts, lingxi, loomy or astudio",
+        if new_realm not in ("intl", "cn", "codearts", "lingxi", "loomy", "astudio", "trae"):
+            return self._error(400, "realm must be intl, cn, codearts, lingxi, loomy, astudio or trae",
                                "invalid_request_error")
         if new_realm == "codearts" and not _realm_selectable("codearts"):
             return self._error(
@@ -29492,6 +29795,10 @@ class Handler(BaseHTTPRequestHandler):
         if new_realm == "astudio" and not _realm_selectable("astudio"):
             return self._error(
                 400, "astudio realm is not configured; enable it in settings first",
+                "invalid_request_error")
+        if new_realm == "trae" and not _realm_selectable("trae"):
+            return self._error(
+                400, "trae realm is not configured; enable it in settings first",
                 "invalid_request_error")
         save_persisted_realm(new_realm)
         return self._json(200, {"ok": True, "current": CURRENT_REALM, "persisted": True})
@@ -29602,6 +29909,11 @@ class Handler(BaseHTTPRequestHandler):
                              if a.proxy_slot)
             except Exception as exc:
                 log("login auto proxy slot: AStudio bindings unavailable (%s)" % exc)
+            try:
+                taken.update(a.proxy_slot for a in wb_trae.pool_for(ACCOUNTS_DIR).accounts
+                             if a.proxy_slot)
+            except Exception as exc:
+                log("login auto proxy slot: Trae bindings unavailable (%s)" % exc)
         try:
             started = POOL.start_login(realm=target_realm, platform=platform,
                                        proxy_slot=slot_id, taken_slots=taken)
@@ -30204,6 +30516,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._handle_astudio_responses(
                     chat_req, session_key, model, want_stream, compaction,
                     custom_names, request_meta, ns_map, fp, t_start)
+            if req_realm == "trae":
+                return self._handle_trae_responses(
+                    chat_req, session_key, model, want_stream, compaction,
+                    custom_names, request_meta, ns_map, fp, t_start)
             upstream, account, effort = open_upstream_with_fallback(
                 chat_req, session_key=session_key, target_realm=req_realm,
                 allow_realm_fallback=not explicit_realm,
@@ -30433,6 +30749,8 @@ class Handler(BaseHTTPRequestHandler):
                         followup_kwargs["open_loomy"] = self._open_loomy_chat
                     elif realm == "astudio":
                         followup_kwargs["open_astudio"] = self._open_astudio_chat
+                    elif realm == "trae":
+                        followup_kwargs["open_trae"] = self._open_trae_chat
                     upstream, account, _ = follow_up_with_tool_results(
                         internal, holder, model,
                         holder.get("session_key") or session_key,
@@ -30550,6 +30868,8 @@ class Handler(BaseHTTPRequestHandler):
                         followup_kwargs["open_loomy"] = self._open_loomy_chat
                     elif realm == "astudio":
                         followup_kwargs["open_astudio"] = self._open_astudio_chat
+                    elif realm == "trae":
+                        followup_kwargs["open_trae"] = self._open_trae_chat
                     upstream, account, _ = follow_up_with_tool_results(
                         calls, holder, model,
                         holder.get("session_key") or session_key,
@@ -30565,6 +30885,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self._loomy_error(model, exc, t_start, realm)
                     if realm == "astudio" and isinstance(exc, wb_astudio.AStudioError):
                         return self._astudio_error(model, exc, t_start, realm)
+                    if realm == "trae" and isinstance(exc, wb_trae.TraeError):
+                        return self._trae_error(model, exc, t_start, realm)
                     record_error(model, 502, "web tool follow-up failed: %s" % exc,
                                  elapsed_ms=int((time.time() - t_start) * 1000),
                                  account=account.uid,
@@ -30622,7 +30944,7 @@ class Handler(BaseHTTPRequestHandler):
             # 否则每次都是「新会话」，被 affinity_route 轮询换号，而上游 prompt
             # cache 是按账号存的 —— 换一个号就整段重付一次。
             session_key = msgstat_affinity_key(self._key_id(), chat_req)
-            if not session_key and (self._request_realm() or CURRENT_REALM) not in ("codearts", "lingxi", "loomy", "astudio"):
+            if not session_key and (self._request_realm() or CURRENT_REALM) not in ("codearts", "lingxi", "loomy", "astudio", "trae"):
                 # 真会话（流式 / 已续轮）仍走前缀亲和，顺手把第 2 轮绑定过继；
                 # CodeArts/灵犀分支留待规范化消息体生成后用各自 Pool 承接。
                 prebind_prefix_second_turn(chat_req)
@@ -30659,6 +30981,9 @@ class Handler(BaseHTTPRequestHandler):
                     chat_req, session_key, model, want_stream, fp, t_start)
             if req_realm == "astudio":
                 return self._handle_astudio_messages(
+                    chat_req, session_key, model, want_stream, fp, t_start)
+            if req_realm == "trae":
+                return self._handle_trae_messages(
                     chat_req, session_key, model, want_stream, fp, t_start)
             upstream, account, effort = open_upstream_with_fallback(
                 chat_req, session_key=session_key, target_realm=req_realm,
@@ -30999,6 +31324,7 @@ class Handler(BaseHTTPRequestHandler):
             or path.startswith("/lingxi")
             or path.startswith("/loomy")
             or path.startswith("/astudio")
+            or path.startswith("/trae")
         )
         # 媒体路由（生图 / 改图 / 生视频）与 chat 并列：同一个 API Key 门，但不占
         # chat 的并发槽，也不进 chat 的模型别名与 body 改写。不在这行放行，它们
@@ -31043,7 +31369,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = self._payload_or_error(
                 allow_list=(path in ("/accounts/import", "/codearts/accounts/import",
                                      "/lingxi/accounts/import", "/loomy/accounts/import",
-                                     "/astudio/accounts/import")))
+                                     "/astudio/accounts/import", "/trae/accounts/import")))
         if payload is None:
             return
         if is_account_route:
@@ -31184,6 +31510,11 @@ class Handler(BaseHTTPRequestHandler):
             if blocked:
                 return self._error(400, blocked, "invalid_request_error")
             return self._handle_astudio_chat(payload, session_key, req_realm)
+        if req_realm == "trae":
+            blocked = self._banned_model_error(payload.get("model")) or self._key_model_error(payload.get("model"))
+            if blocked:
+                return self._error(400, blocked, "invalid_request_error")
+            return self._handle_trae_chat(payload, session_key, req_realm)
         forwarded = build_upstream_body(payload)
         given = client_effort_of(payload) or payload.get("reasoning") \
             or payload.get("thinking") or payload.get("enable_thinking")
@@ -31779,6 +32110,128 @@ class Handler(BaseHTTPRequestHandler):
             return self._messages_nonstream_response(
                 upstream, model, fp, account, t_start, base_body=chat_req,
                 session_key=session_key, realm="astudio", effort=effort)
+
+    def _open_trae_chat(self, payload, session_key):
+        """选号并打开 Trae SOLO SSE 上游；返回 (stream, account, model, session_key)。"""
+        return _open_trae_chat_body(
+            payload, session_key, allowed_accounts=self._key_allowed_accounts())
+
+    def _trae_error(self, model, exc, t_start, realm):
+        """把 Trae 上游异常落一条用量行，再回一个脱敏后的 OpenAI 错误。"""
+        elapsed = int((time.time() - t_start) * 1000)
+        err_type = "invalid_request_error"
+        if isinstance(exc, wb_trae.TraeBadRequest):
+            status = 400
+        elif isinstance(exc, wb_trae.TraeAuthError):
+            status = 502
+        elif isinstance(exc, wb_trae.TraeNotFound):
+            status = 404
+        elif isinstance(exc, wb_trae.TraeBusy):
+            status, err_type = 520, "server_error"
+        elif isinstance(exc, wb_trae.TraeUnavailable):
+            status, err_type = 503, "server_error"
+        elif isinstance(exc, wb_trae.TraeError) and exc.status == 429:
+            status, err_type = 429, "rate_limit_error"
+        else:
+            status = 502
+        record_error(model, status, str(exc)[:200], elapsed_ms=elapsed,
+                     realm=realm, key=self._key_id())
+        return self._error(status, _sanitize_trae_public_error(exc), err_type)
+
+    def _handle_trae_chat(self, payload, session_key, realm):
+        """`/v1/chat/completions` 的 Trae 分支。"""
+        model = payload.get("model") or wb_trae.DEFAULT_MODEL
+        effort = wb_trae._requested_effort(payload) or None
+        want_stream = bool(payload.get("stream"))
+        t_start = time.time()
+        fp = prompt_fingerprint(payload.get("messages"))
+        try:
+            upstream, account, billed_model, session_key = self._open_trae_chat(
+                payload, session_key)
+        except wb_trae.TraeError as exc:
+            return self._trae_error(model, exc, t_start, realm)
+        log("trae chat: model=%s stream=%s msgs=%d session=%s key=%s"
+            % (billed_model or model, want_stream,
+               len(payload.get("messages") or []),
+               session_key or "-",
+               key_label(self._key_id()) or "-"))
+        with upstream:
+            def rescue_trae_browser_complete(directive):
+                rescue_payload = _build_browser_complete_rescue_payload(payload, directive)
+                try:
+                    new_up, new_acct, _m, _sk = self._open_trae_chat(rescue_payload, session_key)
+                    return new_up, new_acct, effort
+                except Exception:
+                    return None
+
+            if want_stream:
+                return self._chat_stream_response(
+                    upstream, model, fp, account, t_start, effort=effort, realm=realm,
+                    rescue_complete=rescue_trae_browser_complete)
+            return self._chat_nonstream_response(
+                upstream, model, fp, account, t_start, effort=effort, realm=realm,
+                rescue_complete=rescue_trae_browser_complete)
+
+    def _handle_trae_responses(self, chat_req, session_key, model, want_stream,
+                               compaction, custom_names, request_meta, ns_map,
+                               fp, t_start):
+        """`/v1/responses` 的 Trae 分支。"""
+        effort = wb_trae._requested_effort(chat_req) or None
+        try:
+            upstream, account, _billed_model, session_key = self._open_trae_chat(
+                chat_req, session_key)
+        except wb_trae.TraeError as exc:
+            return self._trae_error(model, exc, t_start, "trae")
+        with upstream:
+            if compaction:
+                return self._responses_compaction_response(
+                    upstream, model, fp, account, t_start, want_stream,
+                    session_key=session_key, realm="trae")
+            if want_stream:
+                return self._responses_stream_response(
+                    upstream, model, custom_names, request_meta, fp, account,
+                    t_start, ns_map, base_body=chat_req, session_key=session_key,
+                    realm="trae", effort=effort)
+            return self._responses_nonstream_response(
+                upstream, model, custom_names, request_meta, fp, account,
+                t_start, ns_map, base_body=chat_req, session_key=session_key,
+                realm="trae", effort=effort)
+
+    def _trae_anthropic_error(self, model, exc, t_start, realm):
+        if isinstance(exc, wb_trae.TraeBadRequest):
+            status, etype = 400, "invalid_request_error"
+        elif isinstance(exc, wb_trae.TraeNotFound):
+            status, etype = 404, "not_found_error"
+        elif isinstance(exc, wb_trae.TraeBusy):
+            status, etype = 520, "api_error"
+        elif isinstance(exc, wb_trae.TraeUnavailable):
+            status, etype = 503, "overloaded_error"
+        elif isinstance(exc, wb_trae.TraeError) and exc.status == 429:
+            status, etype = 429, "rate_limit_error"
+        else:
+            status, etype = 502, "api_error"
+        record_error(model, status, str(exc)[:200],
+                     elapsed_ms=int((time.time() - t_start) * 1000),
+                     realm=realm, key=self._key_id())
+        return self._anthropic_error(status, _sanitize_trae_public_error(exc), etype)
+
+    def _handle_trae_messages(self, chat_req, session_key, model, want_stream,
+                              fp, t_start):
+        """Anthropic Messages 的 Trae 分支。"""
+        effort = wb_trae._requested_effort(chat_req) or None
+        try:
+            upstream, account, _billed_model, session_key = self._open_trae_chat(
+                chat_req, session_key)
+        except wb_trae.TraeError as exc:
+            return self._trae_anthropic_error(model, exc, t_start, "trae")
+        with upstream:
+            if want_stream:
+                return self._messages_stream_response(
+                    upstream, model, fp, account, t_start, base_body=chat_req,
+                    session_key=session_key, realm="trae", effort=effort)
+            return self._messages_nonstream_response(
+                upstream, model, fp, account, t_start, base_body=chat_req,
+                session_key=session_key, realm="trae", effort=effort)
 
     def _chat_stream_response(self, upstream, model, fp, account, t_start, effort=None,
                               reopen=None, headers_sent=False, retried=False,
@@ -32495,7 +32948,9 @@ def _bootstrap_runtime(args):
         lm_ttl = int(lm_cfg.get("core_session_ttl_minutes") or 30)
         as_cfg = wb_astudio.load_config(ACCOUNTS_DIR)
         as_ttl = int(as_cfg.get("core_session_ttl_minutes") or 30)
-        sync_ttl = max(300, max(wb_ttl, ca_ttl, lx_ttl, lm_ttl, as_ttl) * 120)
+        tr_cfg = wb_trae.load_config(ACCOUNTS_DIR)
+        tr_ttl = int(tr_cfg.get("core_session_ttl_minutes") or 30)
+        sync_ttl = max(300, max(wb_ttl, ca_ttl, lx_ttl, lm_ttl, as_ttl, tr_ttl) * 120)
         REDIS_SYNC = wb_redis_state.RedisStateSync(
             redis_url, _redis_state_key(), POOL, ttl_seconds=sync_ttl, log=log,
             extra_pools={
@@ -32503,13 +32958,15 @@ def _bootstrap_runtime(args):
                 "lingxi": lambda: wb_lingxi.pool_for(ACCOUNTS_DIR, trigger_auto=False),
                 "loomy": lambda: wb_loomy.pool_for(ACCOUNTS_DIR, trigger_auto=False),
                 "astudio": lambda: wb_astudio.pool_for(ACCOUNTS_DIR, trigger_auto=False),
+                "trae": lambda: wb_trae.pool_for(ACCOUNTS_DIR, trigger_auto=False),
             })
         restored = REDIS_SYNC.restore()
         ca_restored = (restored.get("extra_pools") or {}).get("codearts") or {}
         lx_restored = (restored.get("extra_pools") or {}).get("lingxi") or {}
         lm_restored = (restored.get("extra_pools") or {}).get("loomy") or {}
         as_restored = (restored.get("extra_pools") or {}).get("astudio") or {}
-        log("redis state: key=%s restored_bindings=%d restored_slots=%d codearts_bindings=%d codearts_slots=%d lingxi_bindings=%d lingxi_slots=%d loomy_bindings=%d astudio_bindings=%d astudio_slots=%d"
+        tr_restored = (restored.get("extra_pools") or {}).get("trae") or {}
+        log("redis state: key=%s restored_bindings=%d restored_slots=%d codearts_bindings=%d codearts_slots=%d lingxi_bindings=%d lingxi_slots=%d loomy_bindings=%d astudio_bindings=%d astudio_slots=%d trae_bindings=%d trae_slots=%d"
             % (_redis_state_key(),
                restored.get("restored_bindings", 0),
                restored.get("restored_slots", 0),
@@ -32519,7 +32976,9 @@ def _bootstrap_runtime(args):
                lx_restored.get("restored_slots", 0),
                lm_restored.get("restored_bindings", 0),
                as_restored.get("restored_bindings", 0),
-               as_restored.get("restored_slots", 0)))
+               as_restored.get("restored_slots", 0),
+               tr_restored.get("restored_bindings", 0),
+               tr_restored.get("restored_slots", 0)))
         REDIS_SYNC.start()
         atexit.register(REDIS_SYNC.stop)
     else:

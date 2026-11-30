@@ -550,7 +550,7 @@ def ensure_launcher_key(accounts_dir):
 # Each key can be bound to one upstream realm, so several clients can hit
 # different exits at the same time instead of sharing the global switch.
 
-REALMS = ("", "intl", "cn", "codearts", "lingxi", "loomy", "astudio")
+REALMS = ("", "intl", "cn", "codearts", "lingxi", "loomy", "astudio", "trae")
 
 
 def codearts_config(accounts_dir):
@@ -615,6 +615,22 @@ def set_astudio_config(accounts_dir, patch):
 def astudio_configured(accounts_dir):
     import wb_astudio
     return wb_astudio.configured(accounts_dir)
+
+
+def trae_config(accounts_dir):
+    """Trae 配置的薄包装，避免 wb_settings ↔ wb_trae 的模块级循环。"""
+    import wb_trae
+    return wb_trae.load_config(accounts_dir)
+
+
+def set_trae_config(accounts_dir, patch):
+    import wb_trae
+    return wb_trae.save_config(accounts_dir, patch)
+
+
+def trae_configured(accounts_dir):
+    import wb_trae
+    return wb_trae.configured(accounts_dir)
 
 
 def _clean_model_patterns(value):

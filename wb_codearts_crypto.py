@@ -152,6 +152,96 @@ def verify_es256(public_x, public_y, message, signature):
     return point is not None and point[0] % N == r
 
 
+def _der_read_tlv(buf, offset=0):
+    if offset >= len(buf):
+        raise ValueError("truncated DER")
+    tag = buf[offset]
+    offset += 1
+    if offset >= len(buf):
+        raise ValueError("truncated DER length")
+    first = buf[offset]
+    offset += 1
+    if first < 0x80:
+        length = first
+    else:
+        nbytes = first & 0x7F
+        if nbytes == 0 or offset + nbytes > len(buf):
+            raise ValueError("invalid DER length")
+        length = int.from_bytes(buf[offset:offset + nbytes], "big")
+        offset += nbytes
+    end = offset + length
+    if end > len(buf):
+        raise ValueError("DER element out of bounds")
+    return tag, buf[offset:end], end
+
+
+def _der_encode_int(val):
+    raw = int(val).to_bytes((int(val).bit_length() + 7) // 8 or 1, "big")
+    if raw[0] & 0x80:
+        raw = b"\x00" + raw
+    return bytes([0x02, len(raw)]) + raw
+
+
+def der_encode_ecdsa_sig(raw_rs):
+    """将 64 字节 raw r||s 转为 ASN.1 DER 编码（供 Trae DeviceProof 等使用）。"""
+    if len(raw_rs) != 64:
+        raise ValueError("raw ECDSA signature must be 64 bytes")
+    r = int.from_bytes(raw_rs[:32], "big")
+    s = int.from_bytes(raw_rs[32:], "big")
+    body = _der_encode_int(r) + _der_encode_int(s)
+    if len(body) < 0x80:
+        return bytes([0x30, len(body)]) + body
+    ln = len(body).to_bytes((len(body).bit_length() + 7) // 8, "big")
+    return bytes([0x30, 0x80 | len(ln)]) + ln + body
+
+
+def ec_private_key_from_pem(pem_text):
+    """从 PKCS#8 (BEGIN PRIVATE KEY) 或 SEC1 (BEGIN EC PRIVATE KEY) PEM 解析 P-256 私钥标量 d。"""
+    lines = [
+        ln.strip() for ln in str(pem_text or "").splitlines()
+        if ln.strip() and not ln.strip().startswith("-----")
+    ]
+    if not lines:
+        raise ValueError("empty PEM private key")
+    der = base64.b64decode("".join(lines))
+    tag, body, _ = _der_read_tlv(der, 0)
+    if tag != 0x30:
+        raise ValueError("expected DER SEQUENCE")
+    # 读取第一个子项：version INTEGER
+    t0, v0, pos = _der_read_tlv(body, 0)
+    if t0 != 0x02:
+        raise ValueError("expected version INTEGER")
+    # 判断下一项是 SEC1 OCTET STRING (0x04) 还是 PKCS#8 AlgorithmIdentifier SEQUENCE (0x30)
+    t1, v1, pos = _der_read_tlv(body, pos)
+    if t1 == 0x04:
+        priv_bytes = v1
+    elif t1 == 0x30:
+        # PKCS#8：接下来是 OCTET STRING，内部包一层 SEC1 ECPrivateKey SEQUENCE
+        t2, inner, _ = _der_read_tlv(body, pos)
+        if t2 != 0x04:
+            raise ValueError("expected PKCS#8 privateKey OCTET STRING")
+        st, sbody, _ = _der_read_tlv(inner, 0)
+        if st != 0x30:
+            raise ValueError("expected inner ECPrivateKey SEQUENCE")
+        _, _, spos = _der_read_tlv(sbody, 0)
+        pt, priv_bytes, _ = _der_read_tlv(sbody, spos)
+        if pt != 0x04:
+            raise ValueError("expected EC private key OCTET STRING")
+    else:
+        raise ValueError("unsupported EC private key DER structure")
+    d = int.from_bytes(priv_bytes, "big")
+    if not (1 <= d < N):
+        raise ValueError("P-256 private scalar out of range")
+    return d
+
+
+def sign_es256_der_b64(pem_or_d, message):
+    """用 P-256 私钥对 message 做 ECDSA-SHA256 签名并返回标准 Base64 编码的 ASN.1 DER 签名。"""
+    d = pem_or_d if isinstance(pem_or_d, int) else ec_private_key_from_pem(pem_or_d)
+    raw_rs = sign_es256(d, message if isinstance(message, (bytes, bytearray)) else str(message).encode("utf-8"))
+    return base64.b64encode(der_encode_ecdsa_sig(raw_rs)).decode("ascii")
+
+
 def dpop_proof(jwk, htu):
     """生成 DPoP JWT（htm=POST，htu=token 端点）。"""
     d, x, y = keypair_from_jwk(jwk)

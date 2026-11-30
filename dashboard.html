@@ -684,6 +684,7 @@ a:hover{text-decoration:underline}
 .realm-badge-lingxi{color:#0f766e;background:rgba(13,148,136,.12);border:1px solid rgba(13,148,136,.32);padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600}
 .realm-badge-loomy{color:#b45309;background:rgba(217,119,6,.12);border:1px solid rgba(217,119,6,.32);padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600}
 .realm-badge-astudio{color:#0369a1;background:rgba(2,132,199,.12);border:1px solid rgba(2,132,199,.32);padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600}
+.realm-badge-trae{color:#047857;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.34);padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600}
 .badge-effort{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;line-height:1.4;white-space:nowrap;margin:1px 2px;background:var(--think-soft);color:var(--think);border:1px solid rgba(138,106,150,.3);font-weight:600}
 .realm-filter{display:inline-flex;gap:6px;margin-left:8px}
 .realm-filter button{background:var(--panel2);border:1px solid var(--line);color:var(--dim);padding:3px 9px;font-size:11px}
@@ -820,6 +821,7 @@ a:hover{text-decoration:underline}
 [data-theme="dark"] .realm-badge-lingxi{color:#5eead4;background:rgba(13,148,136,.22);border-color:rgba(20,184,166,.44)}
 [data-theme="dark"] .realm-badge-loomy{color:#fcd34d;background:rgba(217,119,6,.22);border-color:rgba(245,158,11,.44)}
 [data-theme="dark"] .realm-badge-astudio{color:#7dd3fc;background:rgba(2,132,199,.22);border-color:rgba(56,189,248,.44)}
+[data-theme="dark"] .realm-badge-trae{color:#6ee7b7;background:rgba(16,185,129,.22);border-color:rgba(52,211,153,.44)}
 [data-theme="dark"] .realm-switch button.active#accountsRealmCn{color:var(--bad);border-color:var(--bad)}
 [data-theme="dark"] .modal-mask{background:rgba(0,0,0,.65)}
 /* The page sections are toggled by a class so the inline head script can
@@ -5598,7 +5600,8 @@ html[data-ui="next"] .realm-badge-cn,
 html[data-ui="next"] .realm-badge-codearts,
 html[data-ui="next"] .realm-badge-lingxi,
 html[data-ui="next"] .realm-badge-loomy,
-html[data-ui="next"] .realm-badge-astudio{
+html[data-ui="next"] .realm-badge-astudio,
+html[data-ui="next"] .realm-badge-trae{
   border-radius:999px!important;padding:3px 8px!important;font-size:9.5px!important;font-weight:700!important;
 }
 html[data-ui="next"] .realm-badge-intl{background:var(--accent-soft)!important;color:var(--accent)!important;border:1px solid rgba(79,70,229,.18)!important}
@@ -5607,6 +5610,7 @@ html[data-ui="next"] .realm-badge-codearts{background:var(--accent2-soft)!import
 html[data-ui="next"] .realm-badge-lingxi{background:rgba(13,148,136,.12)!important;color:#0f766e!important;border:1px solid rgba(13,148,136,.22)!important}
 html[data-ui="next"] .realm-badge-loomy{background:rgba(217,119,6,.12)!important;color:#b45309!important;border:1px solid rgba(217,119,6,.24)!important}
 html[data-ui="next"] .realm-badge-astudio{background:rgba(2,132,199,.12)!important;color:#0369a1!important;border:1px solid rgba(2,132,199,.24)!important}
+html[data-ui="next"] .realm-badge-trae{background:rgba(16,185,129,.12)!important;color:#047857!important;border:1px solid rgba(16,185,129,.24)!important}
 html[data-ui="next"] .badge{
   border-radius:999px!important;font-size:9.5px!important;padding:3px 7px!important;font-weight:650!important;
 }
@@ -6202,6 +6206,24 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       </div>
     </div>
 
+    <!-- 卡片 4d: Trae (国内版 SOLO) -->
+    <div id="tabTrae" class="realm-card" onclick="switchViewRealm('trae')" style="display:none">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+        <span class="realm-badge-trae">Trae (国内版)</span>
+        <span id="tabTraeHost" class="mono" style="font-size:11px;color:var(--dim)">api5-normal.mchost.guru</span>
+        <span id="tabTraeDefaultBadge" class="badge ok mini" style="font-weight:600;display:none">默认出口</span>
+        <span id="tabTraeViewBadge" class="badge s mini" style="display:none">当前视图</span>
+        <span id="tabTraeOffline" class="badge bad mini" style="display:none">离线</span>
+      </div>
+      <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div class="credit-summary" style="display:flex;align-items:baseline;gap:5px;flex-wrap:wrap;min-width:0">
+          <span id="tabTraeHealthy" style="font-size:22px;font-weight:700;color:var(--accent);letter-spacing:-.5px" title="可用账号数 / 账号总数">—</span>
+          <span style="font-size:12px;color:var(--dim)">/ <span id="tabTraeTotal" style="color:var(--fg);font-weight:600">0</span> 账号 · <span id="tabTraeModels" style="color:var(--fg);font-weight:600">0</span> 模型 · <span id="tabTraeCredits" style="color:var(--fg);font-weight:600">—</span> 积分</span>
+        </div>
+        <span id="tabTraeKeyBadge" class="badge s mini" style="font-weight:600">0 个 Key</span>
+      </div>
+    </div>
+
     <!-- 卡片 5: 网关出口控制 -->
     <div id="cardGatewayCtrl" class="realm-card gateway-ctrl" style="cursor:default">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
@@ -6255,6 +6277,10 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
   <!-- AStudio 视图的统计条 -->
   <div id="astudioSummary" style="display:none;margin-bottom:18px">
     <div class="cards" id="astudioCards"></div>
+  </div>
+  <!-- Trae 视图的统计条 -->
+  <div id="traeSummary" style="display:none;margin-bottom:18px">
+    <div class="cards" id="traeCards"></div>
   </div>
 
   <div class="console-insights" id="consoleInsights">
@@ -6320,6 +6346,7 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
           <button type="button" data-realm="lingxi" id="nextGatewayRealmLingxi" onclick="switchViewRealm('lingxi')">灵犀</button>
           <button type="button" data-realm="loomy" id="nextGatewayRealmLoomy" onclick="switchViewRealm('loomy')">Loomy</button>
           <button type="button" data-realm="astudio" id="nextGatewayRealmAstudio" onclick="switchViewRealm('astudio')">AStudio</button>
+          <button type="button" data-realm="trae" id="nextGatewayRealmTrae" onclick="switchViewRealm('trae')">Trae</button>
         </div>
       </div>
     </div>
@@ -6387,6 +6414,7 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       <button type="button" id="accountsRealmLingxi" onclick="switchViewRealm('lingxi')" aria-pressed="false" style="display:none">灵犀</button>
       <button type="button" id="accountsRealmLoomy" onclick="switchViewRealm('loomy')" aria-pressed="false" style="display:none">Loomy</button>
       <button type="button" id="accountsRealmAstudio" onclick="switchViewRealm('astudio')" aria-pressed="false" style="display:none">AStudio</button>
+      <button type="button" id="accountsRealmTrae" onclick="switchViewRealm('trae')" aria-pressed="false" style="display:none">Trae</button>
     </div>
     <div id="accountsSubTabs" class="accounts-subtabs" role="tablist" aria-label="账号子页面">
       <button type="button" id="acctSubTabAccounts" role="tab" onclick="switchAccountsSubTab('accounts')" aria-selected="true">账号列表</button>
@@ -6396,6 +6424,7 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       <button type="button" id="acctSubTabLxAccounts" role="tab" onclick="switchAccountsSubTab('accounts')" aria-selected="true" style="display:none">账号</button>
       <button type="button" id="acctSubTabLmAccounts" role="tab" onclick="switchAccountsSubTab('accounts')" aria-selected="true" style="display:none">账号</button>
       <button type="button" id="acctSubTabAsAccounts" role="tab" onclick="switchAccountsSubTab('accounts')" aria-selected="true" style="display:none">账号</button>
+      <button type="button" id="acctSubTabTrAccounts" role="tab" onclick="switchAccountsSubTab('accounts')" aria-selected="true" style="display:none">账号</button>
       <button type="button" id="acctSubTabLxActivity" role="tab" onclick="switchAccountsSubTab('activity')" aria-selected="false" style="display:none">签到记录</button>
       <button type="button" id="acctSubTabRequests" role="tab" onclick="switchAccountsSubTab('requests')" aria-selected="false">使用记录</button>
     </div>
@@ -6523,6 +6552,39 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
       </div>
     </div>
     <div id="astudioAccounts"></div>
+  </section>
+  <!-- Trae 视图：Trae CN (SOLO) 账号池由本进程直接管理（强制 Go uTLS TTNet 指纹桥）。 -->
+  <section id="traeAccountsSection" style="display:none">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px">
+      <h2 style="margin:0">Trae 账号<em id="traeAcctCount"></em></h2>
+      <div class="legend" style="margin:0">直连 Trae CN SOLO 网关（强制 TTNet/aha uTLS 桥、P-256 DeviceProof 自动续期、每号 RPM 限速与每日签到）。</div>
+    </div>
+    <div class="console-filterbar acct-filterbar" aria-label="Trae 账号筛选">
+      <input id="traeSearchFilter" class="console-search" type="search" placeholder="搜索手机号、备注或 UID" aria-label="搜索 Trae 账号" oninput="TRAE_FILTERS.query=this.value;if(window.TRAE_OVERVIEW)renderTraeAccounts(window.TRAE_OVERVIEW)">
+      <button type="button" class="sec mini" id="btnTraeRefresh" onclick="loadTraeOverview(true)" title="立即刷新 Trae 账号列表">刷新</button>
+      <select id="traeStatusFilter" aria-label="Trae 账号状态" onchange="TRAE_FILTERS.status=this.value;if(window.TRAE_OVERVIEW)renderTraeAccounts(window.TRAE_OVERVIEW)">
+        <option value="">全部状态</option><option value="ready">可用</option><option value="cooling">冷却中</option><option value="disabled">已停用</option>
+      </select>
+      <span class="console-filter-count" id="traeFilterCount">全部账号</span>
+      <button type="button" class="sec mini" onclick="clearTraeFilters()">清除筛选</button>
+    </div>
+    <div class="toolbar">
+      <button onclick="openTraeImportModal()">+ 导入账号 JSON</button>
+      <button class="sec" id="btnTraeExport" onclick="exportTraeAccounts(this)" title="有勾选时导出勾选账号，未勾选时导出当前筛选结果">导出 JSON</button>
+      <button class="sec" onclick="traeCheckinAll(this)">一键签到</button>
+      <button class="sec" onclick="refreshTraeCredits(this)">刷新积分</button>
+      <button class="sec" onclick="traeKeepalive(this)">巡检保活</button>
+      <div class="tb-group tb-bulk">
+        <span class="console-filter-count" id="traeSelectedCount" style="display:none"></span>
+        <span class="tb-bulk-trio">
+          <button class="sec" onclick="traeBatchAction('enable', this)">批量启用</button>
+          <button class="sec" onclick="traeBatchAction('disable', this)">批量停用</button>
+          <button class="sec" onclick="traeBatchAction('clear-cooldown', this)">批量清冷却</button>
+          <button class="danger" onclick="traeBatchAction('delete', this)">批量删除</button>
+        </span>
+      </div>
+    </div>
+    <div id="traeAccounts"></div>
   </section>
   <section id="workbuddyAccountsSection">
     <h2 title="多个账号按会话粘性 + 轮询使用；某个账号被上游拒绝时自动切到下一个">
@@ -7602,6 +7664,79 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
         <button onclick="saveAstudioSettings(this)">保存 AStudio 设置</button>
         <button class="sec" onclick="testAstudioConnection(this)">测试连接</button>
         <span id="setAstudioHint" style="font-size:12px;color:var(--dim)"></span>
+      </div>
+    </section>
+
+    <section data-cat="keys">
+      <h2>Trae 接入 <em id="setTraeState"></em></h2>
+      <p class="hint" style="margin-top:-6px">
+        启用后将在顶部和账号页显示「Trae (国内版)」出口；支持 <code>deepseek-v4.1-flash</code> / <code>DeepSeek-V4-Pro-Official</code> / <code>glm-5.4</code> / <code>kimi-k3.1-pro-highspeed</code> / <code>Doubao-Seed-2.1-Pro</code>。<b>强烈建议保持「强制 TTNet uTLS 桥」开启</b>，避免裸 TLS 触发账号风控。
+      </p>
+      <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:13px">
+          <input id="setTraeEnabled" type="checkbox" style="margin:0">
+          启用 Trae 出口
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:13px">
+          <input id="setTraeRequireTlsBridge" type="checkbox" style="margin:0">
+          强制 TTNet uTLS 指纹桥（不可用时拒绝回退裸 TLS）
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:13px">
+          <input id="setTraeAutoCheckin" type="checkbox" style="margin:0">
+          每日自动签到 (UG growth)
+        </label>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px">
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">SOLO 推理网关 Host</div>
+          <input id="setTraeAgentHost" type="text" placeholder="https://api5-normal.mchost.guru"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">Function 模式</div>
+          <input id="setTraeFunction" type="text" placeholder="solo_work_lite"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">单号最大并发（默认 2）</div>
+          <input id="setTraeMaxConcurrent" type="number" min="1" max="16"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">单号每分钟上限 RPM（默认 6）</div>
+          <input id="setTraeMaxRpm" type="number" min="0" max="60"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">低余额保留积分</div>
+          <input id="setTraeReservePoints" type="number" min="0" step="10"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">核心池大小（默认 10，0=关闭）</div>
+          <input id="setTraeCorePoolSize" type="number" min="0" max="200"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">单号会话上限（默认 3，0=不限）</div>
+          <input id="setTraeCoreMaxSessions" type="number" min="0" max="100"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">会话租约 TTL（分，默认 30）</div>
+          <input id="setTraeCoreSessionTtl" type="number" min="1" max="1440"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">首包前 SSE 保活秒数（默认 1.5）</div>
+          <input id="setTraeHeadKeepalive" type="number" min="0.5" max="15" step="0.5"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px">
+        <button onclick="saveTraeSettings(this)">保存 Trae 设置</button>
+        <button class="sec" onclick="testTraeConnection(this)">测试连接</button>
+        <span id="setTraeHint" style="font-size:12px;color:var(--dim)"></span>
       </div>
     </section>
 
@@ -9049,6 +9184,51 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
   </div>
 </div>
 
+<div class="modal-mask" id="traeImportModal">
+  <div class="modal" role="dialog" aria-modal="true" style="width:min(720px,100%)">
+    <div class="modal-hd">
+      <h2>批量导入 Trae 账号 (JSON)</h2>
+      <button class="modal-x" onclick="closeTraeImportModal()" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-bd">
+      <p class="hint" style="margin-top:0">
+        支持多选号商 <b>AG 格式</b>（含 <code>access_token</code> / <code>refresh_token</code> / <code>device_key_pair.private_key_pem</code>）、<b>Cockpit 格式</b>（<code>.cockpit.json</code>）或 JSON 数组，导入后按 <code>uid</code> 自动去重并保留 P-256 设备私钥用于自动续期。
+      </p>
+      <div class="realm-switch" role="tablist" aria-label="Trae 导入方式" style="margin-bottom:12px">
+        <button type="button" id="trImportModeFile" class="active" role="tab" aria-selected="true"
+                aria-controls="trImportFilePane" onclick="setTraeImportMode('file')">选择 JSON 文件</button>
+        <button type="button" id="trImportModePaste" role="tab" aria-selected="false"
+                aria-controls="trImportPastePane" onclick="setTraeImportMode('paste')">粘贴 JSON</button>
+      </div>
+      <div id="trImportFilePane" role="tabpanel">
+        <div style="margin-bottom:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="sec" id="btnTraeImportPick" onclick="pickTraeImportFiles()">选择 JSON 文件（可多选）…</button>
+          <span class="hint" style="margin:0">选好后自动校验并生成预览</span>
+        </div>
+      </div>
+      <div id="trImportPastePane" role="tabpanel" style="display:none">
+        <textarea id="trImportPasteInput" rows="6" spellcheck="false" autocomplete="off"
+                  placeholder='粘贴号商 AG 格式 JSON、Cockpit 格式 JSON 或 JSON 数组'
+                  style="width:100%;box-sizing:border-box;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px 12px;color:var(--fg);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.6;resize:vertical"></textarea>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px">
+          <button class="sec" onclick="parseTraeImportPaste()">解析并预览</button>
+        </div>
+      </div>
+      <div id="traeImportBody"><p class="hint">尚未选择文件或粘贴内容。</p></div>
+    </div>
+    <div class="modal-ft" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+      <label class="sec" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+        <input type="checkbox" id="trImportOverwrite" style="margin:0" onchange="revalidateTraeImport()">
+        覆盖同 UID 账号
+      </label>
+      <div style="display:flex;gap:8px">
+        <button class="sec" onclick="closeTraeImportModal()">取消</button>
+        <button id="btnTraeImportCommit" onclick="commitTraeImport(this)" disabled>确认导入</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="modal-mask" id="loginModal">
   <div class="modal" role="dialog" aria-modal="true">
     <div class="modal-hd">
@@ -9517,13 +9697,14 @@ window.MODEL_ALIASES = {};
    请求；默认关，与后端缺省口径一致。 */
 window.MODEL_ALIASES_ENABLED = false;
 
-let ACCOUNTS_SUB_TAB = { wb: 'accounts', codearts: 'accounts', lingxi: 'accounts', loomy: 'accounts', astudio: 'accounts' };
+let ACCOUNTS_SUB_TAB = { wb: 'accounts', codearts: 'accounts', lingxi: 'accounts', loomy: 'accounts', astudio: 'accounts', trae: 'accounts' };
 
 function accountsCurrentSubTab(){
   if(window.VIEW_REALM === 'codearts') return ACCOUNTS_SUB_TAB.codearts || 'accounts';
   if(window.VIEW_REALM === 'lingxi') return ACCOUNTS_SUB_TAB.lingxi || 'accounts';
   if(window.VIEW_REALM === 'loomy') return ACCOUNTS_SUB_TAB.loomy || 'accounts';
   if(window.VIEW_REALM === 'astudio') return ACCOUNTS_SUB_TAB.astudio || 'accounts';
+  if(window.VIEW_REALM === 'trae') return ACCOUNTS_SUB_TAB.trae || 'accounts';
   return ACCOUNTS_SUB_TAB.wb || 'accounts';
 }
 
@@ -9532,15 +9713,17 @@ function syncAccountsSubTabs(){
   const isLx = (window.VIEW_REALM === 'lingxi');
   const isLm = (window.VIEW_REALM === 'loomy');
   const isAs = (window.VIEW_REALM === 'astudio');
-  const isExt = isCa || isLx || isLm || isAs;
-  let sub = isCa ? ACCOUNTS_SUB_TAB.codearts : (isLx ? ACCOUNTS_SUB_TAB.lingxi : (isLm ? ACCOUNTS_SUB_TAB.loomy : (isAs ? ACCOUNTS_SUB_TAB.astudio : ACCOUNTS_SUB_TAB.wb)));
-  if((isCa || isLm || isAs) && sub !== 'accounts' && sub !== 'requests') sub = 'accounts';
+  const isTr = (window.VIEW_REALM === 'trae');
+  const isExt = isCa || isLx || isLm || isAs || isTr;
+  let sub = isCa ? ACCOUNTS_SUB_TAB.codearts : (isLx ? ACCOUNTS_SUB_TAB.lingxi : (isLm ? ACCOUNTS_SUB_TAB.loomy : (isAs ? ACCOUNTS_SUB_TAB.astudio : (isTr ? ACCOUNTS_SUB_TAB.trae : ACCOUNTS_SUB_TAB.wb))));
+  if((isCa || isLm || isAs || isTr) && sub !== 'accounts' && sub !== 'requests') sub = 'accounts';
   if(isLx && !['accounts', 'activity', 'requests'].includes(sub)) sub = 'accounts';
   if(!isExt && !['accounts', 'disabled', 'activity', 'requests'].includes(sub)) sub = 'accounts';
   if(isCa) ACCOUNTS_SUB_TAB.codearts = sub;
   else if(isLx) ACCOUNTS_SUB_TAB.lingxi = sub;
   else if(isLm) ACCOUNTS_SUB_TAB.loomy = sub;
   else if(isAs) ACCOUNTS_SUB_TAB.astudio = sub;
+  else if(isTr) ACCOUNTS_SUB_TAB.trae = sub;
   else ACCOUNTS_SUB_TAB.wb = sub;
 
   const setTabBtn = (id, show, active) => {
@@ -9558,6 +9741,7 @@ function syncAccountsSubTabs(){
   setTabBtn('acctSubTabLxActivity', isLx, isLx && sub === 'activity');
   setTabBtn('acctSubTabLmAccounts', isLm, isLm && sub === 'accounts');
   setTabBtn('acctSubTabAsAccounts', isAs, isAs && sub === 'accounts');
+  setTabBtn('acctSubTabTrAccounts', isTr, isTr && sub === 'accounts');
   setTabBtn('acctSubTabRequests', true, sub === 'requests');
 
   const setVis = (id, show) => {
@@ -9580,6 +9764,8 @@ function syncAccountsSubTabs(){
   setVis('loomyAccountsSection', isLm && sub === 'accounts');
   setVis('astudioSummary', isAs);
   setVis('astudioAccountsSection', isAs && sub === 'accounts');
+  setVis('traeSummary', isTr);
+  setVis('traeAccountsSection', isTr && sub === 'accounts');
 
   const recentHost = document.getElementById('accountsRecentHost');
   const recentSec = document.getElementById('recentRequestsSection');
@@ -9601,6 +9787,7 @@ function switchAccountsSubTab(sub){
   const isLx = (window.VIEW_REALM === 'lingxi');
   const isLm = (window.VIEW_REALM === 'loomy');
   const isAs = (window.VIEW_REALM === 'astudio');
+  const isTr = (window.VIEW_REALM === 'trae');
   if(isCa){
     ACCOUNTS_SUB_TAB.codearts = (sub === 'requests') ? 'requests' : 'accounts';
   } else if(isLx){
@@ -9609,6 +9796,8 @@ function switchAccountsSubTab(sub){
     ACCOUNTS_SUB_TAB.loomy = (sub === 'requests') ? 'requests' : 'accounts';
   } else if(isAs){
     ACCOUNTS_SUB_TAB.astudio = (sub === 'requests') ? 'requests' : 'accounts';
+  } else if(isTr){
+    ACCOUNTS_SUB_TAB.trae = (sub === 'requests') ? 'requests' : 'accounts';
   } else {
     ACCOUNTS_SUB_TAB.wb = ['accounts', 'disabled', 'activity', 'requests'].includes(sub) ? sub : 'accounts';
   }
@@ -9622,6 +9811,7 @@ function switchAccountsSubTab(sub){
       else if(isLx) loadLingxiOverview(true);
       else if(isLm) loadLoomyOverview(true);
       else if(isAs) loadAstudioOverview(true);
+      else if(isTr) loadTraeOverview(true);
       else loadAccounts(false);
     }
   }
@@ -9634,17 +9824,20 @@ function updateUI(){
   const isLingxiView = (window.VIEW_REALM === "lingxi");
   const isLoomyView = (window.VIEW_REALM === "loomy");
   const isAstudioView = (window.VIEW_REALM === "astudio");
-  const isExtView = isCodeartsView || isLingxiView || isLoomyView || isAstudioView;
+  const isTraeView = (window.VIEW_REALM === "trae");
+  const isExtView = isCodeartsView || isLingxiView || isLoomyView || isAstudioView || isTraeView;
   const caEnabled = (window.REALM_OPTIONS || []).includes("codearts");
   const lxEnabled = (window.REALM_OPTIONS || []).includes("lingxi");
   const lmEnabled = (window.REALM_OPTIONS || []).includes("loomy");
   const asEnabled = (window.REALM_OPTIONS || []).includes("astudio");
+  const trEnabled = (window.REALM_OPTIONS || []).includes("trae");
   const tIntl = document.getElementById("tabIntl");
   const tCn = document.getElementById("tabCn");
   const tCa = document.getElementById("tabCodearts");
   const tLx = document.getElementById("tabLingxi");
   const tLm = document.getElementById("tabLoomy");
   const tAs = document.getElementById("tabAstudio");
+  const tTr = document.getElementById("tabTrae");
   if(tIntl) tIntl.className = "realm-card" + (isIntlView ? " active" : "");
   if(tCn) tCn.className = "realm-card" + (isCnView ? " active" : "");
   if(tCa){
@@ -9663,6 +9856,10 @@ function updateUI(){
     tAs.style.display = asEnabled ? "" : "none";
     tAs.className = "realm-card" + (isAstudioView ? " active" : "");
   }
+  if(tTr){
+    tTr.style.display = trEnabled ? "" : "none";
+    tTr.className = "realm-card" + (isTraeView ? " active" : "");
+  }
   const vbIntl = document.getElementById("tabIntlViewBadge");
   if(vbIntl) vbIntl.style.display = isIntlView ? "inline-block" : "none";
   const vbCn = document.getElementById("tabCnViewBadge");
@@ -9675,6 +9872,8 @@ function updateUI(){
   if(vbLm) vbLm.style.display = isLoomyView ? "inline-block" : "none";
   const vbAs = document.getElementById("tabAstudioViewBadge");
   if(vbAs) vbAs.style.display = isAstudioView ? "inline-block" : "none";
+  const vbTr = document.getElementById("tabTraeViewBadge");
+  if(vbTr) vbTr.style.display = isTraeView ? "inline-block" : "none";
 
   // 账号页页头的版本切换与上面两张卡片同一份状态（VIEW_REALM），所以两边永远
   // 一起亮：在账号页切过去，回网关页看到的就是刚切的那一版，反之亦然。
@@ -9712,12 +9911,18 @@ function updateUI(){
     rsAs.classList.toggle("active", isAstudioView);
     rsAs.setAttribute("aria-pressed", isAstudioView ? "true" : "false");
   }
+  const rsTr = document.getElementById("accountsRealmTrae");
+  if(rsTr){
+    rsTr.style.display = trEnabled ? "" : "none";
+    rsTr.classList.toggle("active", isTraeView);
+    rsTr.setAttribute("aria-pressed", isTraeView ? "true" : "false");
+  }
 
   // 区块标题上的出口标签：这几个区块的内容都按当前视图区域取（账号、禁用汇总、
   // 最近请求、模型清单），标出来免得把国际版的数字看成全局的。用 <em> 承载：
   // 侧栏导航由 h2 生成时会剥掉 <em>，所以标签不会串进导航项。
   const sectionRealm = isIntlView ? "（国际版）"
-    : (isCnView ? "（国内版）" : (isCodeartsView ? "（CodeArts）" : (isLingxiView ? "（灵犀）" : (isLoomyView ? "（Loomy）" : "（AStudio）"))));
+    : (isCnView ? "（国内版）" : (isCodeartsView ? "（CodeArts）" : (isLingxiView ? "（灵犀）" : (isLoomyView ? "（Loomy）" : (isAstudioView ? "（AStudio）" : "（Trae）")))));
   ["disabledRealmTag", "recentRealmTag", "modelsRealmTag"].forEach(function(id){
     const el = document.getElementById(id);
     if(el) el.textContent = sectionRealm;
@@ -9734,6 +9939,7 @@ function updateUI(){
   const isLxGw = (gwRealm === "lingxi");
   const isLmGw = (gwRealm === "loomy");
   const isAsGw = (gwRealm === "astudio");
+  const isTrGw = (gwRealm === "trae");
   const dbIntl = document.getElementById("tabIntlDefaultBadge");
   if(dbIntl) dbIntl.style.display = isIntlGw ? "inline-block" : "none";
   const dbCn = document.getElementById("tabCnDefaultBadge");
@@ -9746,13 +9952,15 @@ function updateUI(){
   if(dbLm) dbLm.style.display = isLmGw ? "inline-block" : "none";
   const dbAs = document.getElementById("tabAstudioDefaultBadge");
   if(dbAs) dbAs.style.display = isAsGw ? "inline-block" : "none";
+  const dbTr = document.getElementById("tabTraeDefaultBadge");
+  if(dbTr) dbTr.style.display = isTrGw ? "inline-block" : "none";
 
   const gwName = document.getElementById("activeGatewayName");
   if(gwName) {
     gwName.textContent = isIntlGw ? "国际版 (Global)"
-      : (isCnGw ? "国内版 (China)" : (isCaGw ? "CodeArts (华为云)" : (isLxGw ? "灵犀 (WPS)" : (isLmGw ? "Loomy (讯飞)" : "AStudio (讯飞星辰)"))));
+      : (isCnGw ? "国内版 (China)" : (isCaGw ? "CodeArts (华为云)" : (isLxGw ? "灵犀 (WPS)" : (isLmGw ? "Loomy (讯飞)" : (isAsGw ? "AStudio (讯飞星辰)" : "Trae (国内版)")))));
     gwName.style.color = isIntlGw ? "var(--accent)"
-      : (isCnGw ? "var(--bad)" : (isCaGw ? "#5b3fa0" : (isLxGw ? "#0f766e" : (isLmGw ? "#b45309" : "#0369a1"))));
+      : (isCnGw ? "var(--bad)" : (isCaGw ? "#5b3fa0" : (isLxGw ? "#0f766e" : (isLmGw ? "#b45309" : (isAsGw ? "#0369a1" : "#047857")))));
   }
   const ep = document.getElementById("activeEndpoint");
   if(ep) ep.textContent = isIntlGw ? "https://www.workbuddy.ai/v2"
@@ -9760,7 +9968,8 @@ function updateUI(){
       : (isCaGw ? ((window.CODEARTS_OVERVIEW || {}).base_url || "华为云 CodeArts")
         : (isLxGw ? ((window.LINGXI_OVERVIEW || {}).base_url || "https://lingxi.wps.cn")
           : (isLmGw ? ((window.LOOMY_OVERVIEW || {}).base_url || "https://loomyad.xunfei.cn/api/v1")
-                    : ((window.ASTUDIO_OVERVIEW || {}).responses_base || "https://astronstudio-api-volces-prod.xf-yun.com/model-gateway/v1")))));
+            : (isAsGw ? ((window.ASTUDIO_OVERVIEW || {}).responses_base || "https://astronstudio-api-volces-prod.xf-yun.com/model-gateway/v1")
+                      : ((window.TRAE_OVERVIEW || {}).agent_host || "https://api5-normal.mchost.guru"))))));
 
   const gwOptions = (window.REALM_OPTIONS && window.REALM_OPTIONS.length)
     ? window.REALM_OPTIONS : ["intl", "cn"];
@@ -9771,15 +9980,15 @@ function updateUI(){
   const btnToggle = document.getElementById("btnToggleRealm");
   if(btnToggle) {
     btnToggle.textContent = "切换默认出口为【" + nextGwName + "】";
-    btnToggle.style.borderColor = isIntlGw ? "var(--accent)" : (isCnGw ? "var(--bad)" : (isCaGw ? "#5b3fa0" : (isLxGw ? "#0f766e" : (isLmGw ? "#b45309" : "#0369a1"))));
-    btnToggle.style.color = isIntlGw ? "var(--accent)" : (isCnGw ? "var(--bad)" : (isCaGw ? "#5b3fa0" : (isLxGw ? "#0f766e" : (isLmGw ? "#b45309" : "#0369a1"))));
+    btnToggle.style.borderColor = isIntlGw ? "var(--accent)" : (isCnGw ? "var(--bad)" : (isCaGw ? "#5b3fa0" : (isLxGw ? "#0f766e" : (isLmGw ? "#b45309" : (isAsGw ? "#0369a1" : "#047857")))));
+    btnToggle.style.color = isIntlGw ? "var(--accent)" : (isCnGw ? "var(--bad)" : (isCaGw ? "#5b3fa0" : (isLxGw ? "#0f766e" : (isLmGw ? "#b45309" : (isAsGw ? "#0369a1" : "#047857")))));
   }
   const cardGw = document.getElementById("cardGatewayCtrl");
   if(cardGw){
     cardGw.style.borderColor = isIntlGw ? "rgba(37,99,235,.28)"
-      : (isCnGw ? "rgba(220,38,38,.28)" : (isCaGw ? "rgba(124,92,214,.30)" : (isAsGw ? "rgba(2,132,199,.30)" : "rgba(13,148,136,.30)")));
+      : (isCnGw ? "rgba(220,38,38,.28)" : (isCaGw ? "rgba(124,92,214,.30)" : (isAsGw ? "rgba(2,132,199,.30)" : (isTrGw ? "rgba(16,185,129,.30)" : "rgba(13,148,136,.30)"))));
     cardGw.style.background = isIntlGw ? "rgba(37,99,235,.03)"
-      : (isCnGw ? "rgba(220,38,38,.03)" : (isCaGw ? "rgba(124,92,214,.04)" : (isAsGw ? "rgba(2,132,199,.04)" : "rgba(13,148,136,.04)")));
+      : (isCnGw ? "rgba(220,38,38,.03)" : (isCaGw ? "rgba(124,92,214,.04)" : (isAsGw ? "rgba(2,132,199,.04)" : (isTrGw ? "rgba(16,185,129,.04)" : "rgba(13,148,136,.04)"))));
   }
 
   const btnCheckin = document.getElementById("btnCheckin");
@@ -9796,9 +10005,10 @@ function updateUI(){
   const lxKeys = keys.filter(k => k.enabled !== false && k.realm === 'lingxi').length;
   const lmKeys = keys.filter(k => k.enabled !== false && k.realm === 'loomy').length;
   const asKeys = keys.filter(k => k.enabled !== false && k.realm === 'astudio').length;
+  const trKeys = keys.filter(k => k.enabled !== false && k.realm === 'trae').length;
   const followKeys = keys.filter(k => k.enabled !== false && !k.realm).length;
   const activeKeysTotal = isIntlGw ? (intlKeys + followKeys)
-    : (isCnGw ? (cnKeys + followKeys) : ((isCaGw ? caKeys : (isLxGw ? lxKeys : (isLmGw ? lmKeys : asKeys))) + followKeys));
+    : (isCnGw ? (cnKeys + followKeys) : ((isCaGw ? caKeys : (isLxGw ? lxKeys : (isLmGw ? lmKeys : (isAsGw ? asKeys : trKeys)))) + followKeys));
 
   const elGwKeyBadge = document.getElementById("activeGatewayKeyCount");
   if(elGwKeyBadge) elGwKeyBadge.textContent = activeKeysTotal + ' 个 Key 生效';
@@ -9816,6 +10026,8 @@ function updateUI(){
   if(elLmKey) elLmKey.textContent = lmKeys + ' 个 Key';
   const elAsKey = document.getElementById("tabAstudioKeyBadge");
   if(elAsKey) elAsKey.textContent = asKeys + ' 个 Key';
+  const elTrKey = document.getElementById("tabTraeKeyBadge");
+  if(elTrKey) elTrKey.textContent = trKeys + ' 个 Key';
 
   // 左侧卡片账号数与积分统计：大数字是「总剩余」（含停用账号），副行的
   // 「可用」只算 isAcctActive（启用且未触发保留/限额护栏）的账号——与旁边
@@ -9944,6 +10156,25 @@ function updateUI(){
     catch(e) { elAsHost.textContent = asOv.responses_base; }
   }
 
+  // Trae 卡片
+  const trOv = window.TRAE_OVERVIEW || {};
+  const trSum = trOv.summary || {};
+  const elTrHealthy = document.getElementById("tabTraeHealthy");
+  if(elTrHealthy) elTrHealthy.textContent = (trSum.ready != null) ? trSum.ready : "—";
+  const elTrTotal = document.getElementById("tabTraeTotal");
+  if(elTrTotal) elTrTotal.textContent = (trSum.total != null) ? trSum.total : 0;
+  const elTrModels = document.getElementById("tabTraeModels");
+  if(elTrModels) elTrModels.textContent = (trOv.models && trOv.models.count != null) ? trOv.models.count : 0;
+  const elTrCredits = document.getElementById("tabTraeCredits");
+  if(elTrCredits) elTrCredits.textContent = fmtCredits(trSum.total_points);
+  const elTrOffline = document.getElementById("tabTraeOffline");
+  if(elTrOffline) elTrOffline.style.display = (trOv.online === false) ? "inline-block" : "none";
+  const elTrHost = document.getElementById("tabTraeHost");
+  if(elTrHost && trOv.agent_host){
+    try { elTrHost.textContent = new URL(trOv.agent_host).host; }
+    catch(e) { elTrHost.textContent = trOv.agent_host; }
+  }
+
   // 账号子页面互斥显示：第一层切换版本（国际版 / 国内版 / CodeArts / 灵犀），第二层切分互斥子页面。
   syncAccountsSubTabs();
   const wbCards = document.getElementById("cards");
@@ -9982,6 +10213,9 @@ function loadRealmViewTasks(r){
   if(r === "astudio"){
     return [loadAstudioOverview(true), loadModels(), analytics, refresh()];
   }
+  if(r === "trae"){
+    return [loadTraeOverview(true), loadModels(), analytics, refresh()];
+  }
   // 成长任务只服务「任务与福利」页，上游耗时约 2 秒；切视图时后台刷新，不拖慢账号页切换。
   if(typeof loadGrowthTasks === 'function') loadGrowthTasks().catch(() => {});
   const acctTask = loadAccounts().then(() => {
@@ -10014,7 +10248,7 @@ async function switchViewRealm(r){
   // 重取一次，否则切到国际版后它还在列上一次（国内版）的目录。不 await——
   // 它要 import wb_agents 并探测本机客户端，比其它接口慢得多。
   if(typeof loadAgents === 'function') loadAgents();
-  if(r === "codearts" || r === "lingxi" || r === "loomy" || r === "astudio"){
+  if(r === "codearts" || r === "lingxi" || r === "loomy" || r === "astudio" || r === "trae"){
     await Promise.all(loadRealmViewTasks(r));
     return;
   }
@@ -10027,6 +10261,7 @@ function realmLabel(r){
   if(r === "lingxi") return "灵犀";
   if(r === "loomy") return "Loomy";
   if(r === "astudio") return "AStudio";
+  if(r === "trae") return "Trae";
   return "CodeArts";
 }
 
@@ -12771,6 +13006,521 @@ async function testAstudioConnection(btn){
   }
 }
 
+/* ==================== Trae (国内版 SOLO) 管理逻辑 ==================== */
+window.TRAE_OVERVIEW = null;
+const TRAE_FILTERS = { query: '', status: '' };
+const TRAE_SELECTED = new Set();
+const TRAE_TESTING = new Set();
+let _traeImportPayload = null;
+let _traeImportMode = 'file';
+
+function clearTraeFilters(){
+  TRAE_FILTERS.query = '';
+  TRAE_FILTERS.status = '';
+  const q = document.getElementById('traeSearchFilter');
+  const s = document.getElementById('traeStatusFilter');
+  if(q) q.value = '';
+  if(s) s.value = '';
+  if(window.TRAE_OVERVIEW) renderTraeAccounts(window.TRAE_OVERVIEW);
+}
+
+function traeFilteredAccounts(data){
+  const list = (data && Array.isArray(data.accounts)) ? data.accounts : [];
+  const q = String(TRAE_FILTERS.query || '').trim().toLowerCase();
+  const st = String(TRAE_FILTERS.status || '').trim();
+  return list.filter(a => {
+    if(st && a.status !== st) return false;
+    if(q){
+      const hay = [a.uid, a.phone, a.nickname, a.note].map(x => String(x || '').toLowerCase()).join(' ');
+      if(hay.indexOf(q) < 0) return false;
+    }
+    return true;
+  });
+}
+
+function renderTraeSummary(data){
+  const box = document.getElementById('traeCards');
+  if(!box) return;
+  const sum = (data && data.summary) || {};
+  const byUsage = typeof USAGE_BY_ACCOUNT !== 'undefined' ? USAGE_BY_ACCOUNT : {};
+  let sumReq = 0, sumTokens = 0, sumCached = 0;
+  ((data && data.accounts) || []).forEach(a => {
+    const uidKey = String(a && a.uid || '');
+    const u = Object.prototype.hasOwnProperty.call(byUsage, uidKey) ? byUsage[uidKey] : null;
+    if(u){
+      sumReq += Number(u.requests || 0);
+      sumTokens += Number(u.total_tokens || 0);
+      sumCached += Number(u.cached_tokens || 0);
+    }
+  });
+  const trafficSub = sumReq
+    ? (fmt(sumReq) + '次请求 · 缓存 ' + fmtCompact(sumCached))
+    : '暂无网关调用统计';
+  const sessTotal = Number(sum.active_sessions || 0);
+  const concTotal = Number(sum.active_concurrent || 0);
+  const coreSize = Number(sum.core_pool_size || 0);
+  const coreInUse = Number(sum.core_in_use || 0);
+  const healthSub = (coreSize > 0 ? ('核心 ' + coreInUse + '/' + coreSize + ' · ') : '')
+    + '活跃会话 ' + sessTotal + ' · 并发 ' + concTotal;
+  const tlsTag = sum.require_tls_bridge !== false ? 'TTNet uTLS 强制开启' : '⚠ 允许裸 TLS 回退';
+  const rpmCap = Number(sum.max_rpm_per_account || 0);
+  const capSub = '单号 ' + (sum.max_concurrent || 2) + ' 并发 · '
+    + (rpmCap > 0 ? (rpmCap + ' RPM') : '不限 RPM')
+    + ' · IDE ' + esc(sum.ide_version || '3.4.25');
+  box.innerHTML = ''
+    + '<div class="card"><div class="k">可用 / 总账号</div><div class="v">' + (sum.ready || 0) + ' / ' + (sum.total || 0) + '</div><div class="s">' + healthSub + '</div></div>'
+    + '<div class="card"><div class="k">总剩余积分</div><div class="v">' + fmtCredits(sum.total_points) + '</div><div class="s">今日已签到 ' + (sum.checked_in_today || 0) + ' 个 · 冷却 ' + (sum.cooling || 0) + '</div></div>'
+    + '<div class="card"><div class="k">防风控与目录</div><div class="v">' + (((data && data.models && data.models.count) || 0)) + ' 模型</div><div class="s">' + tlsTag + ' · ' + capSub + '</div></div>'
+    + '<div class="card"><div class="k">已用流量</div><div class="v">' + (sumReq ? fmtCompact(sumTokens) : '—') + '</div><div class="s">' + trafficSub + '</div></div>';
+}
+
+function traeSlotSelectHtml(a){
+  const slots = (typeof PROXY_SLOTS !== 'undefined' && Array.isArray(PROXY_SLOTS)) ? PROXY_SLOTS : [];
+  const opts = ['<option value="">直连</option>'];
+  slots.forEach(s => {
+    const sel = (a.proxy_slot && a.proxy_slot === s.id) ? ' selected' : '';
+    opts.push('<option value="' + esc(s.id) + '"' + sel + '>' + esc(s.label || s.name || s.id) + '</option>');
+  });
+  return '<select style="max-width:120px;font-size:12px" onchange="traeSetProxySlot(\'' + esc(a.uid) + '\', this.value, this)">' + opts.join('') + '</select>';
+}
+
+function renderTraeAccounts(data){
+  const box = document.getElementById('traeAccounts');
+  if(!box) return;
+  renderTraeSummary(data);
+  const all = (data && Array.isArray(data.accounts)) ? data.accounts : [];
+  const rows = traeFilteredAccounts(data);
+  const cntEl = document.getElementById('traeAcctCount');
+  if(cntEl) cntEl.textContent = '（共 ' + all.length + ' 个，可用 ' + ((data && data.summary && data.summary.ready) || 0) + ' 个）';
+  const fEl = document.getElementById('traeFilterCount');
+  if(fEl) fEl.textContent = (rows.length === all.length) ? ('全部 ' + all.length + ' 个') : ('匹配 ' + rows.length + ' / ' + all.length + ' 个');
+  const validUids = new Set(all.map(a => a.uid));
+  for(const u of Array.from(TRAE_SELECTED)){ if(!validUids.has(u)) TRAE_SELECTED.delete(u); }
+  const selEl = document.getElementById('traeSelectedCount');
+  if(selEl){
+    selEl.style.display = TRAE_SELECTED.size ? '' : 'none';
+    selEl.textContent = '已选 ' + TRAE_SELECTED.size + ' 个';
+  }
+  if(!rows.length){
+    box.innerHTML = '<div class="empty" style="padding:28px 0">暂无 Trae 账号，点击上方「+ 导入账号 JSON」导入号商 AG / Cockpit 凭证。</div>';
+    return;
+  }
+  const byUsage = typeof USAGE_BY_ACCOUNT !== 'undefined' ? USAGE_BY_ACCOUNT : {};
+  const allChecked = rows.length > 0 && rows.every(a => TRAE_SELECTED.has(a.uid));
+  const bodyRows = rows.map(a => {
+    const rawUid = String(a.uid || '');
+    const uidEsc = esc(rawUid);
+    const checked = TRAE_SELECTED.has(rawUid) ? ' checked' : '';
+    const testing = TRAE_TESTING.has(rawUid);
+    const usage = Object.prototype.hasOwnProperty.call(byUsage, rawUid) ? (byUsage[rawUid] || {}) : {};
+    const badge = a.status === 'ready'
+      ? '<span class="badge ok">可用</span>'
+      : (a.status === 'cooling'
+        ? '<span class="badge warn">冷却 ' + (a.cooling_seconds || 0) + 's</span>'
+        : '<span class="badge bad">停用</span>');
+    const expText = (a.days_left != null)
+      ? (a.days_left <= 3 ? ('<span style="color:var(--bad)">' + a.days_left + ' 天</span>') : (a.days_left + ' 天'))
+      : '—';
+    const checkinBadge = a.checked_in_today
+      ? '<span class="badge ok mini">已签</span>'
+      : '<span class="badge s mini">未签</span>';
+    const pemBadge = a.has_pem
+      ? '<span class="badge ok mini" title="含 P-256 设备私钥，支持自动 DeviceProof 续期">PEM</span>'
+      : '<span class="badge warn mini" title="无设备私钥，AT 到期后无法自动续期">无PEM</span>';
+    const sessCell = formatPoolSessionCell(a);
+    const rpmText = a.max_rpm > 0 ? ((a.rpm_current || 0) + '/' + a.max_rpm) : String(a.rpm_current || 0);
+    const toggleBtn = a.disabled
+      ? '<button class="sec mini" onclick="traeAccountAction(\'enable\',\'' + uidEsc + '\',this)">启用</button>'
+      : '<button class="sec mini" onclick="traeAccountAction(\'disable\',\'' + uidEsc + '\',this)">停用</button>';
+    const errLine = a.last_error
+      ? '<div style="font-size:11px;color:var(--bad);margin-top:2px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(a.last_error) + '">' + esc(a.last_error) + '</div>'
+      : '';
+    return '<tr>'
+      + '<td class="sel-col"><input type="checkbox"' + checked + ' onchange="traeToggleSelect(\'' + uidEsc + '\',this.checked)"></td>'
+      + '<td><div style="font-weight:600">' + esc(a.note || a.nickname || a.uid) + '</div>'
+      + '<div class="mono" style="font-size:11px;color:var(--dim)">' + uidEsc + (a.phone ? (' · ' + esc(a.phone)) : '') + ' · #' + (a.device_seed || 0) + '</div>' + errLine + '</td>'
+      + '<td>' + badge + ' ' + checkinBadge + ' ' + pemBadge + '</td>'
+      + '<td class="mono">' + expText + '</td>'
+      + '<td>' + traeSlotSelectHtml(a) + '</td>'
+      + '<td class="mono" style="text-align:right"><div><b>' + fmtCredits(a.total_balance) + '</b></div>'
+      + (a.total_amount != null ? ('<div style="font-size:11px;color:var(--dim)">总额 ' + fmtCredits(a.total_amount) + '</div>') : '') + '</td>'
+      + '<td style="text-align:right" data-label="请求">' + fmt(usage.requests) + '</td>'
+      + '<td style="text-align:right" data-label="Token">' + fmtCompact(usage.total_tokens) + '</td>'
+      + '<td style="text-align:right" data-label="缓存">' + fmtCompact(usage.cached_tokens) + '</td>'
+      + '<td class="mono" style="text-align:center" data-label="并发/RPM"><div>' + (a.in_flight || 0) + '/' + (a.max_concurrent || 2) + '</div><div style="font-size:11px;color:var(--dim)">' + rpmText + ' rpm</div></td>'
+      + '<td style="text-align:center" data-label="会话" data-sort="' + sessCell.sortVal + '" data-tip="' + esc(sessCell.tip) + '">' + sessCell.html + '</td>'
+      + '<td style="white-space:nowrap">' + toggleBtn
+      + ' <button class="sec mini" onclick="traeAccountAction(\'checkin\',\'' + uidEsc + '\',this)">签到</button>'
+      + ' <button class="sec mini" ' + (testing ? 'disabled' : '') + ' onclick="traeAccountAction(\'test\',\'' + uidEsc + '\',this)">' + (testing ? '测试中…' : '测试') + '</button>'
+      + ' <button class="sec mini" onclick="traeAccountAction(\'clear-cooldown\',\'' + uidEsc + '\',this)">清冷却</button>'
+      + ' <button class="sec mini" onclick="traeAccountAction(\'rotate-fingerprint\',\'' + uidEsc + '\',this)" title="轮换该号 UG 设备指纹种子（用于 9074 恢复）">换指纹</button>'
+      + ' <button class="sec mini" onclick="traeEditNote(\'' + uidEsc + '\',' + JSON.stringify(a.note || '') + ')">备注</button>'
+      + ' <button class="danger mini" onclick="traeAccountAction(\'delete\',\'' + uidEsc + '\',this)">删除</button>'
+      + '</td></tr>';
+  }).join('');
+  box.innerHTML = '<div class="next-table-scroll"><table class="data-cards"><thead><tr>'
+    + '<th style="width:28px"><input type="checkbox"' + (allChecked ? ' checked' : '') + ' onchange="traeToggleSelectAll(this.checked)"></th>'
+    + '<th>账号 / 备注</th><th>状态 / 签到</th><th>积分到期</th><th>代理出口</th><th style="text-align:right">可用积分</th>'
+    + '<th style="text-align:right">请求</th><th style="text-align:right" title="总 token">Token</th><th style="text-align:right">缓存</th>'
+    + '<th style="text-align:center">并发 / RPM</th><th style="text-align:center" title="当前活跃绑定会话数 / 单号会话上限">会话</th><th>操作</th>'
+    + '</tr></thead><tbody>' + bodyRows + '</tbody></table></div>';
+  if(typeof ensureHoverTip === 'function') ensureHoverTip();
+  if(typeof applyAllTableSorts === 'function') applyAllTableSorts();
+}
+
+function traeToggleSelect(uid, on){
+  if(on) TRAE_SELECTED.add(uid); else TRAE_SELECTED.delete(uid);
+  if(window.TRAE_OVERVIEW) renderTraeAccounts(window.TRAE_OVERVIEW);
+}
+
+function traeToggleSelectAll(on){
+  const rows = traeFilteredAccounts(window.TRAE_OVERVIEW);
+  rows.forEach(a => { if(on) TRAE_SELECTED.add(a.uid); else TRAE_SELECTED.delete(a.uid); });
+  if(window.TRAE_OVERVIEW) renderTraeAccounts(window.TRAE_OVERVIEW);
+}
+
+async function loadTraeOverview(force){
+  try{
+    const [data, byAcct] = await Promise.all([
+      getJSON('/trae/overview', force ? undefined : POLL_READ),
+      getJSON('/usage/by-account', POLL_READ).catch(() => null),
+    ]);
+    if(byAcct && Array.isArray(byAcct.accounts)){
+      USAGE_BY_ACCOUNT = {};
+      byAcct.accounts.forEach(a => { USAGE_BY_ACCOUNT[a.account] = a; });
+    }
+    window.TRAE_OVERVIEW = data;
+    await loadProxySlots();
+    renderTraeAccounts(data);
+    updateUI();
+    return data;
+  }catch(e){
+    if(force) toast('加载 Trae 概览失败：' + e.message, 'bad');
+    return null;
+  }
+}
+
+async function traeAccountAction(action, uid, btn){
+  if(action === 'delete' && !confirm('确认删除 Trae 账号 ' + uid + ' 吗？')) return;
+  if(action === 'test'){
+    TRAE_TESTING.add(uid);
+    if(window.TRAE_OVERVIEW) renderTraeAccounts(window.TRAE_OVERVIEW);
+  }
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/trae/accounts/' + action, { uid });
+    if(action === 'test'){
+      toast(r.ok ? ('[Trae] ' + (r.message || '测试通过')) : ('[Trae] 测试失败：' + (r.message || '未知错误')), r.ok ? 'ok' : 'bad');
+    } else if(action === 'checkin'){
+      toast('[Trae] ' + (r.already_checked_in ? '今日已签到' : ('签到完成' + (r.reward_points ? (' (+' + r.reward_points + ')') : ''))), 'ok');
+    } else if(action === 'rotate-fingerprint'){
+      toast('[Trae] 已轮换指纹种子至 #' + (r.device_seed || 0), 'ok');
+    } else {
+      toast('操作成功', 'ok');
+    }
+    await loadTraeOverview(true);
+  }catch(e){
+    toast('操作失败：' + e.message, 'bad');
+  }finally{
+    if(action === 'test') TRAE_TESTING.delete(uid);
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function traeSetProxySlot(uid, slotId, sel){
+  if(sel) sel.disabled = true;
+  try{
+    await postJSON('/trae/accounts/proxy', { uid, slot_id: slotId || '' });
+    toast('代理出口已更新', 'ok');
+    await loadTraeOverview(true);
+  }catch(e){
+    toast('更新代理失败：' + e.message, 'bad');
+  }finally{
+    if(sel) sel.disabled = false;
+  }
+}
+
+async function traeEditNote(uid, current){
+  const next = prompt('设置 Trae 账号备注（' + uid + '）：', current || '');
+  if(next === null) return;
+  try{
+    await postJSON('/trae/accounts/note', { uid, note: next });
+    toast('备注已保存', 'ok');
+    await loadTraeOverview(true);
+  }catch(e){
+    toast('保存备注失败：' + e.message, 'bad');
+  }
+}
+
+async function traeCheckinAll(btn){
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/trae/accounts/checkin', {});
+    toast('Trae 批量签到完成：' + (r.checked_in || 0) + ' / ' + (r.total || 0), 'ok');
+    await loadTraeOverview(true);
+  }catch(e){
+    toast('Trae 批量签到失败：' + e.message, 'bad');
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function traeBatchAction(action, btn){
+  const uids = TRAE_SELECTED.size
+    ? Array.from(TRAE_SELECTED)
+    : traeFilteredAccounts(window.TRAE_OVERVIEW).map(a => a.uid);
+  if(!uids.length){ toast('没有可操作的 Trae 账号', 'warn'); return; }
+  if(action === 'delete' && !confirm('确认批量删除 ' + uids.length + ' 个 Trae 账号？此操作不可恢复！')) return;
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/trae/accounts/batch', { action, uids });
+    toast('批量操作完成：处理 ' + (r.count || 0) + ' 个', 'ok');
+    TRAE_SELECTED.clear();
+    await loadTraeOverview(true);
+  }catch(e){
+    toast('批量操作失败：' + e.message, 'bad');
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function refreshTraeCredits(btn){
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/trae/credits/refresh', {});
+    toast('已刷新 ' + (r.refreshed || 0) + ' / ' + (r.total || 0) + ' 个 Trae 账号积分', 'ok');
+    await loadTraeOverview(true);
+  }catch(e){
+    toast('刷新积分失败：' + e.message, 'bad');
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function traeKeepalive(btn){
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/trae/keepalive', {});
+    toast('Trae 保活/签到巡检完成：' + (r.refreshed || 0) + ' / ' + (r.total || 0), 'ok');
+    await loadTraeOverview(true);
+  }catch(e){
+    toast('巡检失败：' + e.message, 'bad');
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+
+function exportTraeAccounts(){
+  const uids = TRAE_SELECTED.size
+    ? Array.from(TRAE_SELECTED)
+    : traeFilteredAccounts(window.TRAE_OVERVIEW).map(a => a.uid);
+  const qs = uids.length ? ('&uid=' + encodeURIComponent(uids.join(','))) : '';
+  window.open('/trae/accounts/export?download=1&secrets=1' + qs, '_blank');
+}
+
+function openTraeImportModal(){
+  _traeImportPayload = null;
+  const body = document.getElementById('traeImportBody');
+  if(body) body.innerHTML = '<p class="hint">尚未选择文件或粘贴内容。</p>';
+  const btn = document.getElementById('btnTraeImportCommit');
+  if(btn) btn.disabled = true;
+  const ta = document.getElementById('trImportPasteInput');
+  if(ta) ta.value = '';
+  setTraeImportMode('file');
+  const m = document.getElementById('traeImportModal');
+  if(m) m.classList.add('open');
+}
+
+function closeTraeImportModal(){
+  const m = document.getElementById('traeImportModal');
+  if(m) m.classList.remove('open');
+}
+
+function setTraeImportMode(mode){
+  _traeImportMode = mode;
+  const isFile = mode === 'file';
+  const bf = document.getElementById('trImportModeFile');
+  const bp = document.getElementById('trImportModePaste');
+  const pf = document.getElementById('trImportFilePane');
+  const pp = document.getElementById('trImportPastePane');
+  if(bf){ bf.classList.toggle('active', isFile); bf.setAttribute('aria-selected', isFile ? 'true' : 'false'); }
+  if(bp){ bp.classList.toggle('active', !isFile); bp.setAttribute('aria-selected', !isFile ? 'true' : 'false'); }
+  if(pf) pf.style.display = isFile ? '' : 'none';
+  if(pp) pp.style.display = isFile ? 'none' : '';
+}
+
+function pickTraeImportFiles(){
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.multiple = true;
+  inp.accept = '.json,application/json,.txt';
+  inp.onchange = async () => {
+    const files = Array.from(inp.files || []);
+    if(!files.length) return;
+    const items = [];
+    for(const f of files){
+      const text = await f.text();
+      const baseNote = f.name.replace(/\.cockpit\.json$/i, '').replace(/\.json$/i, '');
+      try{
+        const parsed = JSON.parse(text);
+        if(Array.isArray(parsed)){
+          parsed.forEach(x => items.push(x));
+        } else if(parsed && Array.isArray(parsed.accounts)){
+          parsed.accounts.forEach(x => items.push(x));
+        } else if(parsed && typeof parsed === 'object'){
+          if(!parsed.note) parsed.note = baseNote;
+          items.push(parsed);
+        }
+      }catch(e){
+        items.push(text);
+      }
+    }
+    _traeImportPayload = items;
+    await revalidateTraeImport();
+  };
+  inp.click();
+}
+
+async function parseTraeImportPaste(){
+  const ta = document.getElementById('trImportPasteInput');
+  const raw = (ta ? ta.value : '').trim();
+  if(!raw){ toast('请先粘贴 JSON 内容', 'warn'); return; }
+  try{
+    _traeImportPayload = JSON.parse(raw);
+  }catch(e){
+    _traeImportPayload = raw;
+  }
+  await revalidateTraeImport();
+}
+
+async function revalidateTraeImport(){
+  const body = document.getElementById('traeImportBody');
+  const btn = document.getElementById('btnTraeImportCommit');
+  if(_traeImportPayload == null){
+    if(btn) btn.disabled = true;
+    return;
+  }
+  const overwrite = !!(document.getElementById('trImportOverwrite') || {}).checked;
+  if(body) body.innerHTML = '<p class="hint">正在校验…</p>';
+  try{
+    const r = await postJSON('/trae/accounts/import', { items: _traeImportPayload, dryRun: true, overwrite });
+    const addN = (r.added || []).length;
+    const updN = (r.updated || []).length;
+    const skipN = (r.skipped || []).length;
+    const invN = (r.invalid || []).length;
+    let html = '<div style="font-size:13px;margin-bottom:8px">共解析 <b>' + (r.total || 0) + '</b> 条：新增 <b style="color:var(--ok)">' + addN + '</b> · 覆盖 <b>' + updN + '</b> · 跳过 <b>' + skipN + '</b> · 无效 <b style="color:var(--bad)">' + invN + '</b></div>';
+    if(invN){
+      html += '<div style="font-size:12px;color:var(--bad)">' + (r.invalid || []).slice(0, 5).map(x => esc(x.uid + ': ' + x.reason)).join('<br>') + '</div>';
+    }
+    if(body) body.innerHTML = html;
+    if(btn) btn.disabled = (addN + updN) <= 0;
+  }catch(e){
+    if(body) body.innerHTML = '<p style="color:var(--bad)">校验失败：' + esc(e.message) + '</p>';
+    if(btn) btn.disabled = true;
+  }
+}
+
+async function commitTraeImport(btn){
+  if(_traeImportPayload == null) return;
+  const overwrite = !!(document.getElementById('trImportOverwrite') || {}).checked;
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/trae/accounts/import', { items: _traeImportPayload, dryRun: false, overwrite });
+    toast('Trae 导入完成：新增 ' + ((r.added || []).length) + '，更新 ' + ((r.updated || []).length), 'ok');
+    closeTraeImportModal();
+    await loadTraeOverview(true);
+  }catch(e){
+    toast('导入失败：' + e.message, 'bad');
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+
+function renderTraeSettings(cfg){
+  if(!cfg) return;
+  const en = document.getElementById('setTraeEnabled');
+  if(en) en.checked = !!cfg.enabled;
+  const tls = document.getElementById('setTraeRequireTlsBridge');
+  if(tls) tls.checked = (cfg.require_tls_bridge !== false);
+  const ac = document.getElementById('setTraeAutoCheckin');
+  if(ac) ac.checked = (cfg.auto_checkin !== false);
+  const host = document.getElementById('setTraeAgentHost');
+  if(host) host.value = cfg.agent_host || 'https://api5-normal.mchost.guru';
+  const fn = document.getElementById('setTraeFunction');
+  if(fn) fn.value = cfg.function || 'solo_work_lite';
+  const conc = document.getElementById('setTraeMaxConcurrent');
+  if(conc) conc.value = cfg.max_concurrent != null ? cfg.max_concurrent : 2;
+  const rpm = document.getElementById('setTraeMaxRpm');
+  if(rpm) rpm.value = cfg.max_rpm_per_account != null ? cfg.max_rpm_per_account : 6;
+  const res = document.getElementById('setTraeReservePoints');
+  if(res) res.value = cfg.reserve_points != null ? cfg.reserve_points : 0;
+  const core = document.getElementById('setTraeCorePoolSize');
+  if(core) core.value = cfg.core_pool_size != null ? cfg.core_pool_size : 10;
+  const coreMax = document.getElementById('setTraeCoreMaxSessions');
+  if(coreMax) coreMax.value = cfg.core_max_sessions != null ? cfg.core_max_sessions : 3;
+  const coreTtl = document.getElementById('setTraeCoreSessionTtl');
+  if(coreTtl) coreTtl.value = cfg.core_session_ttl_minutes != null ? cfg.core_session_ttl_minutes : 30;
+  const ka = document.getElementById('setTraeHeadKeepalive');
+  if(ka) ka.value = cfg.head_keepalive_seconds != null ? cfg.head_keepalive_seconds : 1.5;
+  const st = document.getElementById('setTraeState');
+  if(st){
+    st.textContent = cfg.enabled ? '（已启用）' : '（未启用）';
+    st.style.color = cfg.enabled ? 'var(--ok)' : 'var(--dim)';
+  }
+}
+
+async function saveTraeSettings(btn){
+  const val = id => (document.getElementById(id) || {}).value || '';
+  const intVal = (id, def) => {
+    const n = parseInt(val(id), 10);
+    return Number.isFinite(n) ? n : def;
+  };
+  const floatVal = (id, def) => {
+    const n = parseFloat(val(id));
+    return Number.isFinite(n) ? n : def;
+  };
+  const payload = {
+    enabled: !!(document.getElementById('setTraeEnabled') || {}).checked,
+    require_tls_bridge: !!(document.getElementById('setTraeRequireTlsBridge') || {}).checked,
+    auto_checkin: !!(document.getElementById('setTraeAutoCheckin') || {}).checked,
+    agent_host: val('setTraeAgentHost').trim() || 'https://api5-normal.mchost.guru',
+    function: val('setTraeFunction').trim() || 'solo_work_lite',
+    max_concurrent: intVal('setTraeMaxConcurrent', 2),
+    max_rpm_per_account: intVal('setTraeMaxRpm', 6),
+    reserve_points: floatVal('setTraeReservePoints', 0),
+    core_pool_size: intVal('setTraeCorePoolSize', 10),
+    core_max_sessions: intVal('setTraeCoreMaxSessions', 3),
+    core_session_ttl_minutes: intVal('setTraeCoreSessionTtl', 30),
+    head_keepalive_seconds: floatVal('setTraeHeadKeepalive', 1.5),
+  };
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/settings/save', { trae: payload });
+    if(r && r.warning) toast(r.warning, 'warn');
+    else toast('Trae 设置已保存', 'ok');
+    if(r && r.trae) renderTraeSettings(r.trae);
+    await refreshActiveRealm();
+    updateUI();
+    if(payload.enabled) loadTraeOverview(false);
+  }catch(e){
+    toast('保存 Trae 设置失败：' + e.message, 'bad');
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function testTraeConnection(btn){
+  if(btn) btn.disabled = true;
+  try{
+    const r = await postJSON('/trae/test', {});
+    toast(r.message || 'Trae 连接正常', 'ok');
+  }catch(e){
+    toast('Trae 连接失败：' + e.message, 'bad');
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+}
+
 async function testCodeartsConnection(btn){
   if(btn) btn.disabled = true;
   try{
@@ -12803,7 +13553,7 @@ async function initRealm(){
   await refreshActiveRealm();
   window.VIEW_REALM = window.ACTIVE_GATEWAY_REALM;
   const viewFromUrl = new URLSearchParams(window.location.search).get('view');
-  if(viewFromUrl && ['intl', 'cn', 'codearts', 'lingxi', 'loomy', 'astudio'].includes(viewFromUrl)) window.VIEW_REALM = viewFromUrl;
+  if(viewFromUrl && ['intl', 'cn', 'codearts', 'lingxi', 'loomy', 'astudio', 'trae'].includes(viewFromUrl)) window.VIEW_REALM = viewFromUrl;
   const limitFromUrl = new URLSearchParams(window.location.search).get('limit');
   if(limitFromUrl && [10, 20, 50, 100].includes(parseInt(limitFromUrl, 10))) RECENT_LIMIT = parseInt(limitFromUrl, 10);
   window.updateUI();
@@ -12813,6 +13563,8 @@ async function initRealm(){
   else if((window.REALM_OPTIONS || []).includes('loomy')) loadLoomyOverview(false);
   if(window.VIEW_REALM === 'astudio') loadAstudioOverview(true);
   else if((window.REALM_OPTIONS || []).includes('astudio')) loadAstudioOverview(false);
+  if(window.VIEW_REALM === 'trae') loadTraeOverview(true);
+  else if((window.REALM_OPTIONS || []).includes('trae')) loadTraeOverview(false);
 }
 
 async function refreshModelCatalog(btn){
@@ -12867,6 +13619,11 @@ async function refreshModelCatalog(btn){
   if(window.VIEW_REALM === 'astudio'){
     await loadModels();
     toast('AStudio 模型目录已刷新', 'ok');
+    return;
+  }
+  if(window.VIEW_REALM === 'trae'){
+    await loadModels();
+    toast('Trae 模型目录已刷新', 'ok');
     return;
   }
   const realm = window.VIEW_REALM === 'cn' ? 'cn' : 'intl';
@@ -18520,7 +19277,8 @@ function renderConsoleAccountHealth(accts){
   const isLingxi = window.VIEW_REALM === 'lingxi';
   const isLoomy = window.VIEW_REALM === 'loomy';
   const isAstudio = window.VIEW_REALM === 'astudio';
-  const isExt = isCodearts || isLingxi || isLoomy || isAstudio;
+  const isTrae = window.VIEW_REALM === 'trae';
+  const isExt = isCodearts || isLingxi || isLoomy || isAstudio || isTrae;
   const all = isExt ? [] : accountsInView();
   const groups = isCodearts ? (() => {
     const st = (window.CODEARTS_OVERVIEW || {}).stats || {};
@@ -18542,10 +19300,15 @@ function renderConsoleAccountHealth(accts){
     return [
       {label: 'AStudio', total: Number(st.total || 0), ok: Number(st.ready || 0)}
     ];
+  })() : (isTrae ? (() => {
+    const st = (window.TRAE_OVERVIEW || {}).summary || {};
+    return [
+      {label: 'Trae', total: Number(st.total || 0), ok: Number(st.ready || 0)}
+    ];
   })() : [
     {label: '国际版', total: (accts || []).filter(a => a.realm === 'intl').length, ok: (accts || []).filter(a => a.realm === 'intl' && accountIsHealthy(a)).length},
     {label: '国内版', total: (accts || []).filter(a => a.realm === 'cn').length, ok: (accts || []).filter(a => a.realm === 'cn' && accountIsHealthy(a)).length}
-  ])));
+  ]))));
   const total = groups.reduce((n, g) => n + g.total, 0);
   const healthy = groups.reduce((n, g) => n + g.ok, 0);
   const summary = document.getElementById('consoleHealthSummary');
@@ -18655,6 +19418,8 @@ function refreshOverview(){
     loadLoomyOverview(true);
   } else if(window.VIEW_REALM === 'astudio' && typeof loadAstudioOverview === 'function'){
     loadAstudioOverview(true);
+  } else if(window.VIEW_REALM === 'trae' && typeof loadTraeOverview === 'function'){
+    loadTraeOverview(true);
   }
 }
 
@@ -21050,6 +21815,7 @@ async function loadSettings(showToast, opts){
     renderLingxiSettings(data.lingxi);
     renderLoomySettings(data.loomy);
     renderAstudioSettings(data.astudio);
+    renderTraeSettings(data.trae);
     updateUI();
     const set = (id, value) => { const el = document.getElementById(id); if(el) el.textContent = value || '-'; };
     set('setProject', data.project);
@@ -23040,7 +23806,8 @@ function renderDeletedKeyRows(){
         : ((k.realm === 'codearts') ? '固定 CodeArts 出口'
           : ((k.realm === 'lingxi') ? '固定灵犀出口'
             : ((k.realm === 'loomy') ? '固定 Loomy 出口'
-              : ((k.realm === 'astudio') ? '固定 AStudio 出口' : '跟随面板切换')))));
+              : ((k.realm === 'astudio') ? '固定 AStudio 出口'
+                : ((k.realm === 'trae') ? '固定 Trae 出口' : '跟随面板切换'))))));
     return '<div style="font-size:12px;color:var(--dim);display:flex;gap:14px;flex-wrap:wrap;padding:7px 0;border-top:1px solid var(--line)">'
       + '<span style="color:var(--fg);font-weight:600">' + esc(k.name || '未命名') + '</span>'
       + '<span>' + esc(realmLbl) + '</span>'
@@ -23068,6 +23835,7 @@ function keyRealmBadge(realm, px){
   if(realm === 'lingxi') return '<span class="realm-badge-lingxi" style="' + size + '">固定灵犀出口</span>';
   if(realm === 'loomy') return '<span class="realm-badge-loomy" style="' + size + '">固定 Loomy 出口</span>';
   if(realm === 'astudio') return '<span class="realm-badge-astudio" style="' + size + '">固定 AStudio 出口</span>';
+  if(realm === 'trae') return '<span class="realm-badge-trae" style="' + size + '">固定 Trae 出口</span>';
   return '<span class="badge s" style="' + size + '">跟随面板切换</span>';
 }
 
@@ -23087,7 +23855,8 @@ function renderKeyRows(){
         opts.includes('codearts') ? [['codearts', '固定 CodeArts 出口']] : [],
         opts.includes('lingxi') ? [['lingxi', '固定灵犀出口']] : [],
         opts.includes('loomy') ? [['loomy', '固定 Loomy 出口']] : [],
-        opts.includes('astudio') ? [['astudio', '固定 AStudio 出口']] : []);
+        opts.includes('astudio') ? [['astudio', '固定 AStudio 出口']] : [],
+        opts.includes('trae') ? [['trae', '固定 Trae 出口']] : []);
       const options = realmChoices.map(([val, lbl]) =>
         '<option value="' + val + '"' + ((row.realm || '') === val ? ' selected' : '') + '>' + lbl + '</option>'
       ).join('');
@@ -23317,11 +24086,14 @@ async function loadKeyModelCatalog(row){
     || (window.REALM_OPTIONS || []).indexOf('loomy') >= 0;
   const astudioOn = bound === 'astudio'
     || (window.REALM_OPTIONS || []).indexOf('astudio') >= 0;
+  const traeOn = bound === 'trae'
+    || (window.REALM_OPTIONS || []).indexOf('trae') >= 0;
   const realms = bound ? [bound] : ['intl', 'cn'];
   if(!bound && codeartsOn) realms.push('codearts');
   if(!bound && lingxiOn) realms.push('lingxi');
   if(!bound && loomyOn) realms.push('loomy');
   if(!bound && astudioOn) realms.push('astudio');
+  if(!bound && traeOn) realms.push('trae');
   // 分区目录是主口径；单个分区失败只丢它自己，不把整个 picker 弄空。
   for(const realm of realms){
     try {
@@ -24312,6 +25084,7 @@ function switchMainTab(tab){
       else if(window.VIEW_REALM === 'lingxi') loadLingxiOverview(true);
       else if(window.VIEW_REALM === 'loomy') loadLoomyOverview(true);
       else if(window.VIEW_REALM === 'astudio') loadAstudioOverview(true);
+      else if(window.VIEW_REALM === 'trae') loadTraeOverview(true);
       else loadAccounts(true);
       if(typeof accountsCurrentSubTab === 'function' && accountsCurrentSubTab() === 'requests') refresh();
     }
@@ -27993,6 +28766,7 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
     if(realm === 'lingxi') return '灵犀';
     if(realm === 'loomy') return 'Loomy';
     if(realm === 'astudio') return 'AStudio';
+    if(realm === 'trae') return 'Trae';
     if(realm === 'cn') return '国内版';
     return '国际版';
   }
@@ -28000,7 +28774,7 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
   var NEXT_META = {
     overview: { title: '总览', desc: '出口与账号健康一屏看完。' },
     gateway: { title: '网关', desc: '模型目录、能力、思考档位与在售倍率。' },
-    accounts: { title: '账号', desc: 'WorkBuddy、CodeArts、灵犀、Loomy 与 AStudio 账号、积分和签到记录。' },
+    accounts: { title: '账号', desc: 'WorkBuddy、CodeArts、灵犀、Loomy、AStudio 与 Trae 账号、积分和签到记录。' },
     analytics: { title: '用量', desc: 'Token、请求、缓存、成本和剩余额度。' },
     tasks: { title: '自动化', desc: '后台调度器、一次性 / 活动福利和每日任务。' },
     agents: { title: '智能体', desc: '把本机 AI 客户端一键指向当前网关。' },
@@ -28115,6 +28889,12 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
       var asVisible = !!(asCard && getComputedStyle(asCard).display !== 'none');
       asBtn.hidden = !asVisible;
     }
+    var trBtn = document.getElementById('nextGatewayRealmTrae');
+    var trCard = document.getElementById('tabTrae');
+    if(trBtn){
+      var trVisible = !!(trCard && getComputedStyle(trCard).display !== 'none');
+      trBtn.hidden = !trVisible;
+    }
     var agentsOff = false;
     try { agentsOff = (typeof AGENTS_AVAILABLE !== 'undefined' && !AGENTS_AVAILABLE); } catch(e){}
     Array.prototype.forEach.call(document.querySelectorAll('[data-next-tab="agents"]'), function(el){
@@ -28178,8 +28958,8 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
     },
     api: {
       title: 'API 与出口',
-      desc: 'API Key、CodeArts、灵犀、Loomy、AStudio、代理槽、账号限额和出站身份。',
-      items: ['API Key', 'CodeArts 接入', '灵犀接入', 'Loomy 接入', 'AStudio 接入', '出站 TLS 状态', '账号代理槽', '账号限额', '自动切换出站身份', '出站身份版本号', '设备 Token 文件', '桌面 chat 兼容头', '跨出口回退']
+      desc: 'API Key、CodeArts、灵犀、Loomy、AStudio、Trae、代理槽、账号限额和出站身份。',
+      items: ['API Key', 'CodeArts 接入', '灵犀接入', 'Loomy 接入', 'AStudio 接入', 'Trae 接入', '出站 TLS 状态', '账号代理槽', '账号限额', '自动切换出站身份', '出站身份版本号', '设备 Token 文件', '桌面 chat 兼容头', '跨出口回退']
     },
     model: {
       title: '模型与定价',
