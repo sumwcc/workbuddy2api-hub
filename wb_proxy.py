@@ -21025,9 +21025,15 @@ class SSEHeartbeat:
     request's writes, so comments can never split a JSON/SSE frame.
     """
 
-    def __init__(self, write, interval=SSE_HEARTBEAT_SECONDS):
+    def __init__(self, write, interval=SSE_HEARTBEAT_SECONDS, head_interval=None):
         self._write = write
         self._interval = max(0.05, float(interval))
+        self._head_interval = (
+            max(0.05, float(head_interval))
+            if head_interval is not None and float(head_interval) > 0
+            else None
+        )
+        self._wrote_data = False
         self._lock = threading.RLock()
         self._last_write_at = time.monotonic()
         self._stop = threading.Event()
@@ -21043,16 +21049,23 @@ class SSEHeartbeat:
             if self._closed:
                 return
             self._write(data)
+            self._wrote_data = True
             self._last_write_at = time.monotonic()
 
     def _run(self):
-        tick = min(0.1, self._interval / 4.0)
+        base = min(self._interval, self._head_interval) if self._head_interval else self._interval
+        tick = min(0.1, base / 4.0)
         while not self._stop.wait(tick):
             with self._lock:
                 if self._closed:
                     return
+                cur_interval = (
+                    self._head_interval
+                    if (not self._wrote_data and self._head_interval is not None)
+                    else self._interval
+                )
                 idle = time.monotonic() - self._last_write_at
-                if idle < self._interval:
+                if idle < cur_interval:
                     continue
                 try:
                     self._write(b": keepalive\n\n")
@@ -30700,7 +30713,8 @@ class Handler(BaseHTTPRequestHandler):
                   "realm": realm}
         first_ms = None
         heartbeat = SSEHeartbeat(
-            lambda data: (self.wfile.write(data), self.wfile.flush()))
+            lambda data: (self.wfile.write(data), self.wfile.flush()),
+            head_interval=getattr(upstream, "head_keepalive_seconds", None) or None)
         total_usage = None
         pre_credit = 0.0
         round_accumulated = False
@@ -31099,7 +31113,8 @@ class Handler(BaseHTTPRequestHandler):
         holder = {"usage": None}
         first_ms = None
         heartbeat = SSEHeartbeat(
-            lambda data: (self.wfile.write(data), self.wfile.flush()))
+            lambda data: (self.wfile.write(data), self.wfile.flush()),
+            head_interval=getattr(upstream, "head_keepalive_seconds", None) or None)
         try:
             with heartbeat:
                 for frame in stream_messages_events(upstream, model, holder):
@@ -32277,7 +32292,8 @@ class Handler(BaseHTTPRequestHandler):
             # socket 里当前已经有的全部字节（见 iter_sse_lines 的 before_read）。
             out_buf = []
             heartbeat = SSEHeartbeat(
-                lambda data: (self.wfile.write(data), self.wfile.flush()))
+                lambda data: (self.wfile.write(data), self.wfile.flush()),
+                head_interval=getattr(upstream, "head_keepalive_seconds", None) or None)
             # Egress accounting is settled when the read finishes, not when the
             # headers arrive: a stream that dies mid-body must leave a streak
             # behind (issue #522). retried means this request already had a

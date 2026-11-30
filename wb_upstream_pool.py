@@ -656,6 +656,10 @@ def _resolve_tls_route(scheme, host, proxy_info=None, require_bridge=False):
         address, secret = external
         with _TLS_BRIDGE_LOCK:
             if _TLS_BRIDGE_STATE == "disabled":
+                if require_bridge:
+                    raise TlsBridgeUnavailable(
+                        _TLS_BRIDGE_DISABLED_REASON or "unavailable",
+                        "External TLS bridge is disabled, refusing raw Python TLS")
                 return _python_route(
                     mode, _TLS_BRIDGE_DISABLED_REASON or "unavailable",
                     fallback=mode == "auto")
@@ -1675,7 +1679,8 @@ def _request_headers(req, scheme, proxy_info, ordered_headers=None):
         auth = _proxy_auth_header(proxy_info)
         if auth:
             headers["Proxy-authorization"] = auth
-    headers["Connection"] = "keep-alive"
+    if ordered_names is None or "connection" not in ordered_names:
+        headers["Connection"] = "keep-alive"
     if ordered_headers is not None:
         return headers
     return {name.title(): value for name, value in headers.items()}

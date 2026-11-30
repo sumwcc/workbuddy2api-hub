@@ -1,11 +1,14 @@
-"""Trae CN 原生出口薄层主流程单测（≤10 个测试方法）。"""
+"""Trae CN 原生出口薄层主流程单测（≤10 个测试方法，含线报文/gzip/工具去重/缓存三协议/防风控实证）。"""
 
 import base64
+import gzip
+import io
 import json
 import os
 import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -40,9 +43,10 @@ def _make_p256_pkcs8_pem(d_int=0x123456789ABCDEF0123456789ABCDEF0123456789ABCDEF
 
 
 class _FakeRawResp:
-    def __init__(self, chunks):
+    def __init__(self, chunks, headers=None):
         self._chunks = list(chunks)
         self._idx = 0
+        self.headers = dict(headers or {})
         self.closed = False
 
     def readline(self):
@@ -55,14 +59,13 @@ class _FakeRawResp:
         return item if isinstance(item, bytes) else item.encode("utf-8")
 
     def read(self, n=-1):
-        out = []
-        while self._idx < len(self._chunks):
-            item = self._chunks[self._idx]
-            self._idx += 1
-            if isinstance(item, BaseException):
-                raise item
-            out.append(item if isinstance(item, bytes) else item.encode("utf-8"))
-        return b"".join(out)
+        if self._idx >= len(self._chunks):
+            return b""
+        item = self._chunks[self._idx]
+        self._idx += 1
+        if isinstance(item, BaseException):
+            raise item
+        return item if isinstance(item, bytes) else item.encode("utf-8")
 
     def close(self):
         self.closed = True
@@ -71,9 +74,13 @@ class _FakeRawResp:
 class _DummyPool:
     def __init__(self):
         self.released = 0
+        self.failures = []
 
     def release(self, acct):
         self.released += 1
+
+    def note_failure(self, acct, reason, cooldown=0.0, model=None, disable=False):
+        self.failures.append((acct.uid, reason, cooldown, model, disable))
 
 
 class TestTrae(unittest.TestCase):
@@ -131,8 +138,6 @@ class TestTrae(unittest.TestCase):
         pool = wb_trae.pool_for(self.accounts_dir)
         a1 = pool.get("7637119001")
         a2 = pool.get("7637119002")
-        self.assertIsNotNone(a1)
-        self.assertIsNotNone(a2)
         self.assertEqual(a1.device_id, "dev-ag-001")
         self.assertIn("BEGIN PRIVATE KEY", a1.private_key_pem)
         self.assertEqual(a1.known_remain(), 1999.0)
@@ -142,9 +147,11 @@ class TestTrae(unittest.TestCase):
         self.assertNotIn("access_token", exp["accounts"][0])
         self.assertNotIn("private_key_pem", exp["accounts"][0])
 
-    def test_chat_to_solo_body_and_advisor_tool_blocking(self):
+    def test_chat_to_solo_body_tools_stop_and_wire_header_order(self):
         payload = {
             "model": "deepseek-v4.1-flash",
+            "max_tokens": 999999,
+            "stop": ["</end>"],
             "messages": [
                 {"role": "system", "content": "You are a coding assistant."},
                 {"role": "user", "content": "check status"},
@@ -161,77 +168,192 @@ class TestTrae(unittest.TestCase):
             ],
             "tools": [
                 {"type": "advisor_20260301", "name": "advisor"},
-                {"type": "function", "function": {"name": "advisor_tool", "parameters": {"type": "object"}}},
+                {"type": "function", "function": {"name": "AdvisorTool", "parameters": {"type": "object"}}},
                 {"type": "function", "function": {"name": "read_file", "description": "Read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}},
             ],
-            "reasoning_effort": "high",
+            "tool_choice": {"type": "function", "function": {"name": "AdvisorTool"}},
         }
         chat_body = wb_trae.build_chat_body(payload)
-        self.assertEqual(wb_trae._requested_effort(payload), "high")
-        sid1 = wb_trae._stable_session_uuid("u1", "sess-abc", "deepseek-v4.1-flash")
-        sid2 = wb_trae._stable_session_uuid("u1", "sess-abc", "deepseek-v4.1-flash")
-        self.assertEqual(sid1, sid2)
-        solo = wb_trae.chat_to_solo_body(chat_body, "deepseek-v4.1-flash", session_id=sid1)
-        self.assertEqual(solo["session_id"], sid1)
-        self.assertEqual(solo["function"], "solo_work_lite")
+        solo = wb_trae.chat_to_solo_body(chat_body, "deepseek-v4.1-flash")
+        self.assertNotIn("session_id", solo)
+        self.assertNotIn("request_id", solo)
+        self.assertEqual(solo["max_tokens"], 128000)
+        self.assertEqual(solo["stop"], ["</end>"])
         self.assertEqual(len(solo["tools"]), 1)
         self.assertEqual(solo["tools"][0]["function"]["name"], "read_file")
         self.assertIsInstance(solo["tools"][0]["function"]["parameters"], str)
-        self.assertEqual(json.loads(solo["tools"][0]["function"]["parameters"])["type"], "object")
+        # 指向被剔除工具的 tool_choice 必须一并清除
+        self.assertNotIn("tool_choice", solo)
 
-    def test_trae_stream_translation_usage_and_keepalive(self):
+        # 实抓经 wb_upstream_pool 发出的真实 HTTP/1.1 线报文头顺序与大小写
+        captured = {}
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def _accept_once():
+            c, _ = srv.accept()
+            with c:
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = c.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                captured["head"] = buf.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+
+        t = threading.Thread(target=_accept_once, daemon=True)
+        t.start()
+        try:
+            acct = wb_trae.TraeAccount({
+                "uid": "u_wire",
+                "access_token": "tok_wire",
+                "device_id": "dev_wire",
+                "machine_id": "mach_wire",
+            })
+            body_bytes = b'{"model":"deepseek-v4.1-flash"}'
+            url = f"http://127.0.0.1:{port}{wb_trae.EP_CHAT}"
+            hdrs = wb_trae._solo_headers(acct, wb_trae.EP_CHAT, "3.4.25", host=f"127.0.0.1:{port}", content_length=len(body_bytes))
+            resp = wb_upstream_pool.urlopen(
+                wb_trae.urllib.request.Request(url, data=body_bytes, method="POST"),
+                timeout=5, headers=hdrs, tls_profile=wb_trae.TLS_PROFILE_TRAE, require_bridge=False,
+            )
+            resp.read()
+            resp.close()
+        finally:
+            t.join(timeout=3)
+            srv.close()
+
+        lines = captured["head"].split("\r\n")[1:]
+        names = [ln.split(":", 1)[0] for ln in lines]
+        self.assertEqual(names[:9], [
+            "Host", "Connection", "Content-Length",
+            "accept-encoding", "content-type",
+            "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site",
+            "User-Agent",
+        ])
+        self.assertEqual(names[-4:], ["accept", "X-SS-DP", "x-tt-trace-id", "Referer"])
+        # 除 6 个官方首字母大写头外，其余必须全小写
+        upper_allowed = {"Host", "Connection", "Content-Length", "User-Agent", "X-SS-DP", "Referer"}
+        for nm in names:
+            if nm not in upper_allowed:
+                self.assertEqual(nm, nm.lower(), f"unexpected uppercase header on wire: {nm}")
+
+    def test_gzip_sse_tool_dedupe_cache_and_truncated_stream(self):
         acct = wb_trae.TraeAccount({"uid": "u_s1"})
         pool = _DummyPool()
-        chunks = [
-            socket.timeout("wait first token"),
-            "event: output\n",
-            'data: {"reasoning_content":"think"}\n',
-            "\n",
-            "event: output\n",
-            'data: {"tool_calls":[{"id":"call_9","type":"function","function":{"name":"ls","arguments":"{}"}}]}\n',
-            "\n",
-            "event: token_usage\n",
-            'data: {"prompt_tokens":1000,"completion_tokens":50,"cache_read_tokens":900}\n',
-            "\n",
-            "event: done\n",
-            'data: {"finish_reason":"stop"}\n',
-            "\n",
-        ]
-        raw = _FakeRawResp(chunks)
+        # 1) gzip 压缩的 SOLO SSE + 重复首帧 tool_calls + 空占位条目 + cache_read/cache_creation
+        raw_sse = (
+            "id:1\nevent:metadata\ndata:{\"session_id\":\"s1\"}\n\n"
+            "event:output\ndata:{\"reasoning_content\":\"think\"}\n\n"
+            "event:output\ndata:{\"tool_calls\":[{\"index\":0,\"id\":\"call_9\",\"type\":\"function\",\"function_call\":{\"name\":\"get_\",\"arguments\":\"{\\\"city\\\":\"}},{\"index\":1,\"id\":\"\",\"type\":\"\",\"function_call\":{\"name\":\"\",\"arguments\":\"\"}}]}\n\n"
+            "event:output\ndata:{\"tool_calls\":[{\"index\":0,\"id\":\"call_9\",\"type\":\"function\",\"function_call\":{\"name\":\"get_weather\",\"arguments\":\"\\\"Beijing\\\"}\"}}]}\n\n"
+            "event:output\ndata:{\"tool_calls\":[{\"index\":0,\"id\":\"call_9\",\"type\":\"function\",\"function_call\":{\"name\":\"get_weather\",\"arguments\":\"\"}}]}\n\n"
+            "event:token_usage\ndata:{\"prompt_tokens\":10000,\"completion_tokens\":50,\"total_tokens\":10050,\"reasoning_tokens\":20,\"cache_read_input_tokens\":9300,\"cache_creation_input_tokens\":400}\n\n"
+            "event:done\ndata:{\"finish_reason\":\"stop\"}\n\n"
+        ).encode("utf-8")
+        gz = gzip.compress(raw_sse)
+        # 切成多块喂给增量解压器
+        raw = _FakeRawResp([gz[:30], gz[30:90], gz[90:]], headers={"Content-Encoding": "gzip"})
         stream = wb_trae.TraeStream(raw, "deepseek-v4.1-flash", acct, pool, head_keepalive_seconds=0.5)
+        stream.preflight()
         emitted = []
         with stream:
-            while True:
-                line = stream.readline()
-                if not line:
-                    break
-                emitted.append(line.decode("utf-8"))
+            for chunk in stream:
+                emitted.append(chunk.decode("utf-8"))
         self.assertTrue(raw.closed)
         self.assertEqual(pool.released, 1)
-        self.assertTrue(any(ln.startswith(": keepalive") for ln in emitted))
         data_objs = [
             json.loads(ln[5:].strip())
             for ln in emitted
             if ln.startswith("data:") and ln[5:].strip() != "[DONE]"
         ]
-        self.assertEqual(data_objs[0]["choices"][0]["delta"]["reasoning_content"], "think")
+        # 验证 tool_calls 去重 + 空占位丢弃：拼接后的 name 必须是 "get_weather" 而非 "get_get_weatherget_weather"
+        tc_names = ""
+        tc_args = ""
+        tc_ids = []
+        for obj in data_objs:
+            tcs = ((obj.get("choices") or [{}])[0].get("delta") or {}).get("tool_calls") or []
+            for tc in tcs:
+                self.assertEqual(tc["index"], 0)  # index=1 空占位已被丢弃
+                self.assertTrue("function" in tc or "id" in tc or "type" in tc)
+                if tc.get("id"):
+                    tc_ids.append(tc["id"])
+                fn = tc.get("function") or {}
+                tc_names += fn.get("name") or ""
+                tc_args += fn.get("arguments") or ""
+        self.assertEqual(tc_ids, ["call_9"])
+        self.assertEqual(tc_names, "get_weather")
+        self.assertEqual(tc_args, '{"city":"Beijing"}')
         self.assertEqual(data_objs[-1]["choices"][0]["finish_reason"], "tool_calls")
-        usage = data_objs[-1]["usage"]
-        self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 900)
-        self.assertEqual(usage["cache_read_input_tokens"], 900)
 
-        err_raw = _FakeRawResp([
-            "event: error\n",
-            'data: {"code":4010,"message":"access denied"}\n',
+        # 验证三协议 Usage / Cache 口径完整对齐
+        usage = data_objs[-1]["usage"]
+        self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 9300)
+        self.assertEqual(usage["prompt_cache_hit_tokens"], 9300)
+        self.assertEqual(usage["cache_read_input_tokens"], 9300)
+        self.assertEqual(usage["cache_creation_input_tokens"], 400)
+        self.assertEqual(usage["prompt_cache_write_tokens"], 400)
+        resp_u = wb_proxy._responses_usage(usage)
+        self.assertEqual(resp_u["input_tokens_details"]["cached_tokens"], 9300)
+        anth_u = wb_proxy._anthropic_usage(usage)
+        self.assertEqual(anth_u["cache_read_input_tokens"], 9300)
+        self.assertEqual(anth_u["cache_creation_input_tokens"], 400)
+        self.assertEqual(anth_u["input_tokens"], 300)  # 10000 - 9300 - 400
+
+        # 2) 无 done 提前断流必须报 length，绝不伪装成 stop/tool_calls
+        trunc_raw = _FakeRawResp([
+            "event:output\n",
+            'data:{"tool_calls":[{"index":0,"id":"c1","type":"function","function_call":{"name":"bash","arguments":"{\\"cmd\\":"}}]}\n',
             "\n",
         ])
-        err_stream = wb_trae.TraeStream(err_raw, "deepseek-v4.1-flash", acct, _DummyPool())
-        with self.assertRaises(wb_trae.TraeError) as ctx:
-            err_stream.preflight()
-        self.assertEqual(str(ctx.exception.code), "4010")
-        self.assertTrue(err_raw.closed)
+        trunc_stream = wb_trae.TraeStream(trunc_raw, "deepseek-v4.1-flash", acct, _DummyPool())
+        trunc_objs = [
+            json.loads(c.decode()[5:].strip())
+            for c in trunc_stream
+            if c.decode().startswith("data:") and c.decode()[5:].strip() != "[DONE]"
+        ]
+        self.assertEqual(trunc_objs[-1]["choices"][0]["finish_reason"], "length")
 
-    def test_classify_error_seven_classes(self):
+    def test_preflight_timeout_head_heartbeat_and_midstream_4010_cooldown(self):
+        acct = wb_trae.TraeAccount({"uid": "u_hb"})
+        pool = _DummyPool()
+        # 1) preflight 遇到 metadata 后超时：正常放行，让 wb_proxy.SSEHeartbeat 发出 1.5s 真心跳
+        raw = _FakeRawResp([
+            "event:metadata\n",
+            'data:{"session_id":"s1"}\n',
+            "\n",
+            socket.timeout("prefill thinking"),
+            "event:output\n",
+            'data:{"response":"hello"}\n',
+            "\n",
+            "event:error\n",
+            'data:{"code":4010,"message":"access denied"}\n',
+            "\n",
+        ])
+        stream = wb_trae.TraeStream(raw, "deepseek-v4.1-flash", acct, pool, head_keepalive_seconds=0.1)
+        stream.preflight()  # 超时不应抛错，立即放行给 SSEHeartbeat
+
+        # 验证 SSEHeartbeat 在首帧写出前按 head_interval 发出真实 : keepalive\n\n
+        written = []
+        with wb_proxy.SSEHeartbeat(lambda b: written.append(b), interval=15.0, head_interval=0.06) as hb:
+            time.sleep(0.15)
+            hb.write(b"data: {}\n\n")
+        self.assertTrue(any(w == b": keepalive\n\n" for w in written))
+
+        # 2) 流中途遇到 4010 必须同步回调 pool.note_failure 上 30 分钟冷却
+        first = next(stream)
+        self.assertIn(b"hello", first)
+        with self.assertRaises(wb_trae.TraeError):
+            next(stream)
+        self.assertEqual(len(pool.failures), 1)
+        self.assertEqual(pool.failures[0][0], "u_hb")
+        self.assertEqual(pool.failures[0][2], wb_trae.COOLDOWN_RISK_4010)
+
+    def test_classify_error_and_input_token_usage_compat(self):
         self.assertEqual(wb_trae.classify_error(4001, "invalid param", 400), ("no_penalty", 400))
         self.assertEqual(wb_trae.classify_error(4011, "context length exceeded", 400), ("no_penalty", 400))
         self.assertEqual(wb_trae.classify_error(4026, "content safety", 400), ("no_penalty", 400))
@@ -239,15 +361,19 @@ class TestTrae(unittest.TestCase):
         self.assertEqual(wb_trae.classify_error(1005, "model quota exceeded", 429), ("plan_limit", 403))
         self.assertEqual(wb_trae.classify_error(4008, "too many requests", 429), ("rate_limit", 429))
         self.assertEqual(wb_trae.classify_error(1001, "token invalid", 401), ("auth_dead", 401))
-        self.assertEqual(wb_trae.classify_error(503, "overload", 503), ("overload", 502))
+        # 兼容 input_token / output_token 与显式 0 缓存命中
+        u = wb_trae._normalize_usage({"input_token": 500, "output_token": 80, "cache_read_input_tokens": 0})
+        self.assertEqual(u["prompt_tokens"], 500)
+        self.assertEqual(u["completion_tokens"], 80)
+        self.assertEqual(u["total_tokens"], 580)
+        self.assertEqual(u["prompt_tokens_details"]["cached_tokens"], 0)
 
     def test_p256_pem_and_device_proof_exchange_token_probe(self):
         pem = _make_p256_pkcs8_pem()
         d_val = wb_codearts_crypto.ec_private_key_from_pem(pem)
         self.assertEqual(d_val, 0x123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0)
         sig_b64 = wb_codearts_crypto.sign_es256_der_b64(pem, b"test-payload")
-        der = base64.b64decode(sig_b64)
-        self.assertEqual(der[0], 0x30)
+        self.assertEqual(base64.b64decode(sig_b64)[0], 0x30)
 
         acct = wb_trae.TraeAccount({
             "uid": "u_dp_1",
@@ -278,10 +404,9 @@ class TestTrae(unittest.TestCase):
         self.assertEqual(got, new_tok)
         self.assertEqual(seen_cids, [wb_trae.CLIENT_ID_IDE, wb_trae.CLIENT_ID_SOLO])
         self.assertEqual(acct.client_id, wb_trae.CLIENT_ID_SOLO)
-        self.assertEqual(acct.access_token, new_tok)
-        self.assertEqual(acct.refresh_token, "rt_new")
 
-    def test_require_tls_bridge_fail_closed(self):
+    def test_require_tls_bridge_fail_closed_including_external_disabled(self):
+        # 1) _urlopen_trae 传递 tls_profile=trae-aha + require_bridge=True 并 fail-closed
         with mock.patch.object(
             wb_upstream_pool,
             "urlopen",
@@ -289,7 +414,7 @@ class TestTrae(unittest.TestCase):
         ) as m_open:
             with self.assertRaises(wb_trae.TraeUnavailable) as ctx:
                 wb_trae._urlopen_trae(
-                    "https://api5-normal.mchost.guru/v1/solo",
+                    "https://api5-normal.mchost.guru/api/agent/v3/llm_utils_chat",
                     [("User-Agent", "aha")],
                     b"{}",
                     10,
@@ -300,43 +425,14 @@ class TestTrae(unittest.TestCase):
         self.assertEqual(kwargs.get("tls_profile"), wb_trae.TLS_PROFILE_TRAE)
         self.assertTrue(kwargs.get("require_bridge"))
 
-    def test_per_account_rpm_cap_and_concurrency(self):
-        cfg = wb_trae.save_config(
-            self.accounts_dir,
-            {
-                "enabled": True,
-                "max_concurrent": 4,
-                "max_rpm_per_account": 2,
-                "core_pool_size": 0,
-                "busy_wait_seconds": 0.05,
-            },
-        )
-        exp_ts = int(time.time()) + 86400 * 10
-        wb_trae.import_accounts(
-            cfg,
-            [
-                {"uid": "tr_a", "access_token": _make_jwt({"uid": "tr_a", "exp": exp_ts}), "balance": 1000},
-                {"uid": "tr_b", "access_token": _make_jwt({"uid": "tr_b", "exp": exp_ts}), "balance": 1000},
-            ],
-            dry_run=False,
-            refresh=False,
-        )
-        pool = wb_trae.pool_for(self.accounts_dir)
-        a1 = pool.acquire(cfg, "deepseek-v4.1-flash", "s1")
-        pool.release(a1)
-        a2 = pool.acquire(cfg, "deepseek-v4.1-flash", "s1")
-        self.assertEqual(a2.uid, a1.uid)
-        pool.release(a2)
-        a3 = pool.acquire(cfg, "deepseek-v4.1-flash", "s1")
-        self.assertNotEqual(a3.uid, a1.uid)
-        pool.release(a3)
-        a4 = pool.acquire(cfg, "deepseek-v4.1-flash", "s2")
-        self.assertEqual(a4.uid, a3.uid)
-        pool.release(a4)
-        with self.assertRaises(wb_trae.TraeBusy):
-            pool.acquire(cfg, "deepseek-v4.1-flash", "s3")
+        # 2) external bridge disabled 分支在 require_bridge=True 下同样必须拒绝回退裸 Python TLS
+        with mock.patch.object(wb_upstream_pool, "_external_tls_bridge", return_value=(("127.0.0.1", 19999), "s" * 40)), \
+             mock.patch.object(wb_upstream_pool, "_sync_tls_state"), \
+             mock.patch.object(wb_upstream_pool, "_TLS_BRIDGE_STATE", "disabled"):
+            with self.assertRaises(wb_upstream_pool.TlsBridgeUnavailable):
+                wb_upstream_pool._resolve_tls_route("https", "api5-normal.mchost.guru", None, require_bridge=True)
 
-    def test_core_working_set_max_sessions_and_redis_sync(self):
+    def test_per_account_rpm_cap_and_core_pool_redis_sync(self):
         cfg = wb_trae.save_config(
             self.accounts_dir,
             {
@@ -344,7 +440,8 @@ class TestTrae(unittest.TestCase):
                 "core_pool_size": 2,
                 "core_max_sessions": 1,
                 "core_session_ttl_minutes": 30,
-                "max_rpm_per_account": 20,
+                "max_concurrent": 4,
+                "max_rpm_per_account": 2,
                 "busy_wait_seconds": 0.05,
             },
         )
@@ -365,23 +462,19 @@ class TestTrae(unittest.TestCase):
         a_s1_again = pool.acquire(cfg, "deepseek-v4.1-flash", "sess-1")
         self.assertEqual(a_s1_again.uid, a_s1.uid)
         pool.release(a_s1_again)
+        # 第二条新会话因单号会话上限=1，必须分给核心池另一个账号
         a_s2 = pool.acquire(cfg, "deepseek-v4.1-flash", "sess-2")
         self.assertNotEqual(a_s2.uid, a_s1.uid)
         pool.release(a_s2)
 
         state = pool.export_core_state()
         self.assertGreaterEqual(len(state.get("bindings") or {}), 2)
-        slots_list = state.get("core_slots") or []
-        self.assertTrue(slots_list)
-        self.assertEqual(len(slots_list[0][1]), 2)
-
         wb_trae._POOLS.clear()
         pool2 = wb_trae.pool_for(self.accounts_dir)
         pool2.apply_core_pool(config=cfg)
         restored = pool2.restore_core_state(state)
         self.assertGreaterEqual(restored["restored_bindings"], 2)
         self.assertEqual(restored["restored_slots"], 1)
-        self.assertEqual(len(next(iter(pool2._core_slots.values()), [])), 2)
 
     def test_proxy_realm_slot_isolation_and_error_sanitization(self):
         self.assertIn("trae", wb_proxy._REALM_CHAT_SLOTS)

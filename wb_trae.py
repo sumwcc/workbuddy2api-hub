@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import socket
 import struct
 import tempfile
@@ -369,6 +370,52 @@ def _set_response_timeout(raw_resp, timeout):
                 continue
 
 
+def _wait_readable_without_poison(raw_resp, deadline):
+    """等待响应流可读且绝不触发 SocketIO._timeout_occurred 永久毒化。
+
+    Python 标准库 socket.SocketIO.readinto() 一旦捕获 socket.timeout 会永久置
+    _timeout_occurred=True，导致后续即使恢复 300s 超时也永远抛出
+    OSError('cannot read from timed out object')。
+    因此这里使用非阻塞 peek(1) 检查 BufferedReader 已缓冲字节，再配合 select 等待。
+    对单测假响应（无 fp/sock）直接返回 True，交由正常读取流程处理。
+    """
+    fp = getattr(raw_resp, "fp", None)
+    raw_io = getattr(fp, "raw", None) if fp is not None else None
+    sock = getattr(raw_io, "_sock", None) if raw_io is not None else None
+    if fp is None or sock is None or not hasattr(fp, "peek") or not hasattr(sock, "setblocking"):
+        return True
+    try:
+        if hasattr(sock, "pending") and sock.pending() > 0:
+            return True
+    except Exception:
+        pass
+    try:
+        old_timeout = sock.gettimeout()
+    except Exception:
+        return True
+    try:
+        sock.setblocking(False)
+        try:
+            peeked = fp.peek(1)
+            if peeked:
+                return True
+        except (BlockingIOError, InterruptedError):
+            pass
+    finally:
+        try:
+            sock.settimeout(old_timeout)
+        except Exception:
+            pass
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    try:
+        readable, _, _ = select.select([sock], [], [], remaining)
+        return bool(readable)
+    except Exception:
+        return True
+
+
 # ---------------------------------------------------------------------------
 # 配置读写
 # ---------------------------------------------------------------------------
@@ -536,102 +583,157 @@ def _get_ide_version(cfg):
     return ver
 
 
-def _solo_headers(acct, path, ide_ver):
-    """官方 Trae CN 36 项 SOLOHeaders（严格顺序 + 逻辑 Referer + 真实 TraeCN UA）。"""
+def _solo_headers(acct, path, ide_ver, host="", content_length=None):
+    """官方 Trae CN 抓包顺序 + 大小写 SOLOHeaders（6 项首字母大写 + 其余全小写）。
+
+    对照 traework2api-panel/internal/upstream/order.go & wire.go 真机抓包：
+      - 首字母大写仅限：Host / Connection / Content-Length / User-Agent / X-SS-DP / Referer；
+      - User-Agent 必须保持首字母大写（小写 user-agent 在国内通道实测触发 4011）；
+      - 其余头一律全小写，并严格按 aha/TTNet 抓包顺序排列。
+    """
     trace_id = uuid.uuid4().hex
     span_id = uuid.uuid4().hex[:16]
     tt_head = uuid.uuid4().hex[:28] + "ffff"
-    pairs = [
-        ("Content-Type", "application/json"),
-        ("Accept", "*/*"),
-        ("User-Agent", UA_SOLO_CN),
-        ("Authorization", "Cloud-IDE-JWT " + acct.access_token),
-        ("X-Ide-Token", acct.access_token),
-        ("X-App-Id", APP_ID),
-        ("X-App-Version", ide_ver),
-        ("X-App-Version-Code", IDE_VERSION_CODE),
-        ("X-Ide-Version", ide_ver),
-        ("X-Ide-Version-Code", IDE_VERSION_CODE),
-        ("X-Ide-Version-Type", "stable"),
-        ("X-Device-Type", "windows"),
-        ("X-Device-Cpu", "Intel"),
-        ("X-OS-Version", "Windows 11 Pro"),
-        ("X-Device-Brand", "83DG"),
-    ]
-    if acct.machine_id:
-        pairs.append(("X-Machine-Id", acct.machine_id))
-    if acct.device_id:
-        pairs.append(("X-Device-Id", acct.device_id))
+    pairs = []
+    if host:
+        pairs.append(("Host", str(host)))
+    pairs.append(("Connection", "keep-alive"))
+    if content_length is not None:
+        pairs.append(("Content-Length", str(int(content_length))))
     pairs.extend([
-        ("X-Harness", "1"),
-        ("X-Agent-Host-Type", "0"),
-        ("X-Bridge-Transport", "aha"),
-        ("X-Lgw-Req-Sdk-Type", "3"),
-        ("Package-Type", "stable_cn"),
-        ("X-User-Region", "CN"),
-        ("X-Lscbd-Aid", "787976"),
-        ("X-Lscbd-Platform", "windows"),
+        ("accept-encoding", "gzip, deflate"),
+        ("content-type", "application/json"),
+        ("sec-fetch-dest", "empty"),
+        ("sec-fetch-mode", "no-cors"),
+        ("sec-fetch-site", "none"),
+        ("User-Agent", UA_SOLO_CN),
+        ("app-version", ide_ver),
+        ("x-ahanet-timeout", "86400"),
+        ("x-custom-trace-id", trace_id),
+        ("authorization", "Cloud-IDE-JWT " + acct.access_token),
+        ("traceparent", "00-%s-%s-01" % (trace_id, span_id)),
+        ("x-agent-host-type", "0"),
+        ("x-app-id", APP_ID),
+        ("x-app-version", ide_ver),
+        ("x-app-version-code", IDE_VERSION_CODE),
+        ("x-bridge-transport", "aha"),
+        ("x-device-brand", "83DG"),
+        ("x-device-cpu", "Intel"),
+    ])
+    if acct.device_id:
+        pairs.append(("x-device-id", acct.device_id))
+    pairs.extend([
+        ("x-device-type", "windows"),
+        ("x-flow-traceparent", "04-%s-%s-01" % (trace_id, span_id)),
+        ("x-harness", "1"),
+        ("x-ide-token", acct.access_token),
+        ("x-ide-version", ide_ver),
+        ("x-ide-version-code", IDE_VERSION_CODE),
+        ("x-ide-version-type", "stable"),
+        ("x-lgw-req-sdk-type", "3"),
+    ])
+    if acct.machine_id:
+        pairs.append(("x-machine-id", acct.machine_id))
+    pairs.extend([
+        ("x-os-version", "Windows 11 Pro"),
+        ("package-type", "stable_cn"),
+        ("x-request-id", "req_" + str(uuid.uuid4())),
+        ("x-user-region", "CN"),
+        ("x-lscbd-aid", "787976"),
+        ("x-lscbd-platform", "windows"),
+        ("accept", "*/*"),
         ("X-SS-DP", "787976"),
-        ("X-Custom-Trace-Id", trace_id),
-        ("Traceparent", "00-%s-%s-01" % (trace_id, span_id)),
-        ("X-Flow-Traceparent", "04-%s-%s-01" % (trace_id, span_id)),
-        ("X-Request-Id", "req_" + str(uuid.uuid4())),
-        ("X-Ahanet-Timeout", "86400"),
+        ("x-tt-trace-id", "00-%s-%s-01" % (tt_head, tt_head[:16])),
         ("Referer", REFERER_BASE_CN + path),
-        ("Sec-Fetch-Dest", "empty"),
-        ("Sec-Fetch-Mode", "no-cors"),
-        ("Sec-Fetch-Site", "none"),
-        ("App-Version", ide_ver),
-        ("X-Tt-Trace-Id", "00-%s-%s-01" % (tt_head, tt_head[:16])),
-        ("Connection", "keep-alive"),
-        ("Accept-Encoding", "gzip, deflate"),
     ])
     return pairs
 
 
-def _ug_headers(acct, ide_ver):
-    """官方 Trae CN 签到/积分 UG 族请求头（按 uid + seed 确定性派生设备身份）。"""
+def _ug_headers(acct, ide_ver, host="", content_length=None):
+    """官方 Trae CN 签到/积分 UG 族请求头（客户端大小写与顺序对齐 + 确定性派生设备身份）。"""
     ug_dev, market_uid, sess_id = derive_ug_identity(acct.uid, acct.device_seed)
-    return [
-        ("Content-Type", "application/json"),
-        ("Accept", "*/*"),
+    pairs = []
+    if host:
+        pairs.append(("Host", str(host)))
+    pairs.append(("Connection", "keep-alive"))
+    if content_length is not None:
+        pairs.append(("Content-Length", str(int(content_length))))
+    pairs.extend([
+        ("accept-encoding", "gzip, deflate"),
+        ("content-type", "application/json"),
+        ("sec-fetch-dest", "empty"),
+        ("sec-fetch-mode", "no-cors"),
+        ("sec-fetch-site", "none"),
         ("User-Agent", UA_UG_CN),
-        ("Authorization", "Cloud-IDE-JWT " + acct.access_token),
-        ("X-Market-Client-Id", "VSCode 1.107.1"),
-        ("X-Market-User-Id", market_uid),
-        ("X-Device-Id", ug_dev),
-        ("X-Lgw-Req-Sdk-Type", "3"),
-        ("X-Tt-Trace-Id", "00-" + uuid.uuid4().hex[:16] + "-01"),
-        ("Vscode-Sessionid", sess_id),
-        ("Sec-Fetch-Dest", "empty"),
-        ("Sec-Fetch-Mode", "no-cors"),
-        ("Sec-Fetch-Site", "none"),
-        ("X-Request-Id", str(uuid.uuid4())),
-        ("Package-Type", "stable_cn"),
-        ("X-User-Region", "CN"),
-        ("X-Lscbd-Aid", "787976"),
-        ("X-Lscbd-Platform", "windows"),
-        ("App-Version", ide_ver),
-        ("Accept-Encoding", "gzip, deflate"),
-    ]
+        ("app-version", ide_ver),
+        ("authorization", "Cloud-IDE-JWT " + acct.access_token),
+        ("x-device-id", ug_dev),
+        ("x-lgw-req-sdk-type", "3"),
+        ("x-market-client-id", "VSCode 1.107.1"),
+        ("x-market-user-id", market_uid),
+        ("vscode-sessionid", sess_id),
+        ("package-type", "stable_cn"),
+        ("x-request-id", str(uuid.uuid4())),
+        ("x-user-region", "CN"),
+        ("x-lscbd-aid", "787976"),
+        ("x-lscbd-platform", "windows"),
+        ("accept", "*/*"),
+        ("x-tt-trace-id", "00-" + uuid.uuid4().hex[:16] + "-01"),
+    ])
+    return pairs
 
 
 def _oauth_headers():
     return [
-        ("Content-Type", "application/json"),
-        ("Accept", "application/json"),
+        ("Connection", "keep-alive"),
+        ("accept-encoding", "gzip, deflate"),
+        ("content-type", "application/json"),
+        ("accept", "application/json"),
         ("User-Agent", UA_SOLO_CN),
-        ("Accept-Encoding", "gzip, deflate"),
     ]
+
+
+def _with_wire_host_len(url, headers_pairs, body_bytes):
+    """确保 Host / Connection / Content-Length 按客户端位置就位（Host → Connection → Content-Length）。"""
+    host_val = None
+    conn_val = None
+    cl_val = None
+    rest = []
+    for k, v in headers_pairs:
+        lk = str(k).strip().lower()
+        if lk == "host":
+            host_val = (k, v)
+        elif lk == "connection":
+            conn_val = (k, v)
+        elif lk == "content-length":
+            cl_val = (k, v)
+        else:
+            rest.append((k, v))
+    prefix = []
+    if host_val is not None:
+        prefix.append(host_val)
+    else:
+        netloc = urllib.parse.urlsplit(url).netloc
+        if "@" in netloc:
+            netloc = netloc.rpartition("@")[2]
+        if netloc:
+            prefix.append(("Host", netloc))
+    prefix.append(conn_val if conn_val is not None else ("Connection", "keep-alive"))
+    if cl_val is not None:
+        prefix.append(cl_val)
+    elif body_bytes is not None:
+        prefix.append(("Content-Length", str(len(body_bytes))))
+    return prefix + rest
 
 
 def _post_json_trae(url, headers_pairs, payload, cfg, acct=None, timeout=API_TIMEOUT):
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    wire_headers = _with_wire_host_len(url, headers_pairs, body)
     proxy_url = acct.proxy_url if acct is not None else ""
     identity = ("trae:%s" % acct.uid) if acct is not None else "trae:anon"
     try:
         resp = _urlopen_trae(
-            url, headers_pairs, body, timeout=timeout, cfg=cfg,
+            url, wire_headers, body, timeout=timeout, cfg=cfg,
             proxy_url=proxy_url, identity=identity,
         )
         try:
@@ -948,24 +1050,28 @@ def chat_to_solo_body(chat_body, model_id, function="solo_work_lite", session_id
     if not out_msgs:
         out_msgs.append({"role": "user", "content": [{"type": "text", "text": " "}]})
 
-    sid = str(session_id or uuid.uuid4())
     body = {
         "function": str(function or "solo_work_lite"),
         "config_name": str(model_id),
         "model": str(model_id),
         "stream": True,
-        "session_id": sid,
-        "request_id": str(uuid.uuid4()),
         "messages": out_msgs,
     }
 
     max_tok = chat_body.get("max_completion_tokens") or chat_body.get("max_tokens")
     if isinstance(max_tok, int) and max_tok > 0:
-        body["max_tokens"] = max_tok
+        body["max_tokens"] = min(max_tok, 128000)
     if isinstance(chat_body.get("temperature"), (int, float)):
         body["temperature"] = chat_body["temperature"]
     if isinstance(chat_body.get("top_p"), (int, float)):
         body["top_p"] = chat_body["top_p"]
+    stop_val = chat_body.get("stop")
+    if isinstance(stop_val, str) and stop_val:
+        body["stop"] = [stop_val]
+    elif isinstance(stop_val, list):
+        stops = [str(x) for x in stop_val if isinstance(x, str) and x]
+        if stops:
+            body["stop"] = stops
 
     # tool_choice 归一化
     tc = chat_body.get("tool_choice")
@@ -988,14 +1094,25 @@ def chat_to_solo_body(chat_body, model_id, function="solo_work_lite", session_id
             nm = str(fn.get("name") or tc.get("name") or "").strip()
             norm_choice = nm or "auto"
 
-    # tools 归一化：剔除 AdvisorTool，parameters 对象序列化为 JSON 字符串
+    # tools 归一化：剔除 AdvisorTool，parameters 对象序列化为 JSON 字符串；
+    # 若 tool_choice 点名了被剔除的工具，一并清除以免上游 4001。
     if not suppress_tools and isinstance(chat_body.get("tools"), list):
         norm_tools = []
+        dropped_names = set()
         for t in chat_body["tools"]:
-            if not isinstance(t, dict) or _is_advisor_tool_decl(t):
+            if not isinstance(t, dict):
+                continue
+            if _is_advisor_tool_decl(t):
+                for cand in (t.get("name"), (t.get("function") or {}).get("name") if isinstance(t.get("function"), dict) else None, t.get("type")):
+                    if cand:
+                        dropped_names.add(str(cand).strip().lower())
+                dropped_names.add("advisortool")
                 continue
             fn = t.get("function")
             if not isinstance(fn, dict) or not str(fn.get("name") or "").strip():
+                for cand in (t.get("name"), t.get("type")):
+                    if cand:
+                        dropped_names.add(str(cand).strip().lower())
                 continue
             fn_copy = dict(fn)
             params = fn_copy.get("parameters")
@@ -1006,7 +1123,7 @@ def chat_to_solo_body(chat_body, model_id, function="solo_work_lite", session_id
             norm_tools.append(t_copy)
         if norm_tools:
             body["tools"] = norm_tools
-            if norm_choice:
+            if norm_choice and norm_choice.strip().lower() not in dropped_names:
                 body["tool_choice"] = norm_choice
     return body
 
@@ -2049,32 +2166,71 @@ def _normalize_usage(raw_usage):
     if not isinstance(raw_usage, dict):
         return None
     u = dict(raw_usage)
-    pt = int(u.get("prompt_tokens") or 0)
-    ct = int(u.get("completion_tokens") or 0)
-    tot = int(u.get("total_tokens") or (pt + ct))
-    cached = int(
-        u.get("cache_read_input_tokens")
-        or u.get("cache_read_tokens")
-        or u.get("cached_tokens")
-        or 0
-    )
-    reasoning = int(u.get("reasoning_tokens") or 0)
+
+    def _pick_int(keys):
+        for k in keys:
+            if k in u and u.get(k) is not None:
+                try:
+                    return int(u.get(k) or 0), True
+                except (TypeError, ValueError):
+                    return 0, True
+        return 0, False
+
+    pt, _ = _pick_int(("prompt_tokens", "input_token", "input_tokens"))
+    ct, _ = _pick_int(("completion_tokens", "output_token", "output_tokens"))
+    tot_v, has_tot = _pick_int(("total_tokens",))
+    tot = tot_v if (has_tot and tot_v > 0) else (pt + ct)
+    cached, has_cached = _pick_int((
+        "cache_read_input_tokens", "cache_read_tokens",
+        "cached_tokens", "prompt_cache_hit_tokens",
+    ))
+    if not has_cached and isinstance(u.get("prompt_tokens_details"), dict):
+        ptd = u["prompt_tokens_details"]
+        if "cached_tokens" in ptd and ptd.get("cached_tokens") is not None:
+            try:
+                cached, has_cached = int(ptd.get("cached_tokens") or 0), True
+            except (TypeError, ValueError):
+                cached, has_cached = 0, True
+    cache_create, has_cache_create = _pick_int((
+        "cache_creation_input_tokens", "cache_write_tokens",
+        "prompt_cache_write_tokens",
+    ))
+    reasoning, has_reasoning = _pick_int(("reasoning_tokens",))
+    if not has_reasoning and isinstance(u.get("completion_tokens_details"), dict):
+        ctd = u["completion_tokens_details"]
+        if "reasoning_tokens" in ctd and ctd.get("reasoning_tokens") is not None:
+            try:
+                reasoning, has_reasoning = int(ctd.get("reasoning_tokens") or 0), True
+            except (TypeError, ValueError):
+                reasoning, has_reasoning = 0, True
     out = {
         "prompt_tokens": pt,
         "completion_tokens": ct,
         "total_tokens": tot,
     }
-    if cached > 0 or "cache_read_input_tokens" in u or "cache_read_tokens" in u:
+    if has_cached or cached > 0:
         out["prompt_tokens_details"] = {"cached_tokens": cached}
+        out["cached_tokens"] = cached
         out["prompt_cache_hit_tokens"] = cached
         out["cache_read_input_tokens"] = cached
-    if reasoning > 0 or "reasoning_tokens" in u:
+    if has_cache_create or cache_create > 0:
+        out["cache_creation_input_tokens"] = cache_create
+        out["prompt_cache_write_tokens"] = cache_create
+    if has_reasoning or reasoning > 0:
         out["completion_tokens_details"] = {"reasoning_tokens": reasoning}
     return out
 
 
 class TraeStream:
-    """将 Trae SOLO SSE 实时翻译为标准 OpenAI Chat SSE 字节流，无缝复用 wb_proxy 三协议。"""
+    """将 Trae SOLO SSE 实时翻译为标准 OpenAI Chat SSE 字节流，无缝复用 wb_proxy 三协议。
+
+    特性：
+      - 支持 Content-Encoding: gzip / deflate 的零缓冲增量流式解压；
+      - tool_calls 增量去重（防首帧 id/name 重发拼接成双倍名）+ 剔除空占位条目；
+      - 无 event:done 提前 EOF 标 finish_reason="length"（不伪装 stop/tool_calls）；
+      - preflight 短窗拦截首帧 error，超时后放行给 wb_proxy SSEHeartbeat 发 1.5s 真心跳；
+      - 流中途遇 event:error 同步回调 pool.note_failure 给账号上冷却（如 4010 30m 熔断）。
+    """
 
     def __init__(self, raw_resp, model_id, acct, pool, requested_model=None,
                  head_keepalive_seconds=1.5):
@@ -2092,6 +2248,9 @@ class TraeStream:
         self._closed = False
         self._released = False
         self._preflight_done = False
+        self._in_preflight = False
+        self._penalized = False
+        self._saw_done = False
         self._saw_tool_calls = False
         self._emitted_first_data = False
         self._usage = None
@@ -2099,7 +2258,24 @@ class TraeStream:
         self._cur_event = ""
         self._data_lines = []
         self._tool_idx_map = {}
+        self._tc_seen = {}
         self._eof = False
+        # 增量流式解压状态（gzip / deflate）
+        enc = ""
+        try:
+            hdrs = getattr(raw_resp, "headers", None)
+            if hdrs is not None:
+                enc = str(hdrs.get("Content-Encoding") or "").strip().lower()
+        except Exception:
+            enc = ""
+        self._content_encoding = enc
+        self._decompressor = None
+        if enc == "gzip":
+            self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif enc == "deflate":
+            self._decompressor = zlib.decompressobj()
+        self._raw_line_buf = b""
+        self._raw_eof = False
 
     def _make_chunk(self, delta=None, finish_reason=None, usage=None):
         obj = {
@@ -2131,26 +2307,73 @@ class TraeStream:
             else:
                 tid = str(tc.get("id") or "")
                 idx = self._tool_idx_map.setdefault(tid or ("idx_%d" % len(self._tool_idx_map)), len(self._tool_idx_map))
+            seen = self._tc_seen.setdefault(idx, {"id": "", "name": ""})
             fn = tc.get("function") if isinstance(tc.get("function"), dict) else (
                 tc.get("function_call") if isinstance(tc.get("function_call"), dict) else {}
             )
             entry = {"index": idx}
-            if tc.get("id"):
-                entry["id"] = str(tc["id"])
-            if tc.get("type"):
-                entry["type"] = str(tc["type"])
-            elif entry.get("id"):
+            raw_id = str(tc.get("id") or "").strip()
+            if raw_id and raw_id != seen["id"]:
+                seen["id"] = raw_id
+                entry["id"] = raw_id
+            raw_type = str(tc.get("type") or "").strip()
+            if raw_type:
+                entry["type"] = raw_type
+            elif "id" in entry:
                 entry["type"] = "function"
             if fn:
                 fn_clean = {}
-                if fn.get("name"):
-                    fn_clean["name"] = str(fn["name"])
-                if "arguments" in fn and fn["arguments"] is not None:
-                    fn_clean["arguments"] = str(fn["arguments"])
+                raw_name = str(fn.get("name") or "")
+                if raw_name:
+                    prev_name = seen["name"]
+                    if not prev_name:
+                        seen["name"] = raw_name
+                        fn_clean["name"] = raw_name
+                    elif raw_name == prev_name:
+                        pass
+                    elif raw_name.startswith(prev_name):
+                        diff = raw_name[len(prev_name):]
+                        seen["name"] = raw_name
+                        if diff:
+                            fn_clean["name"] = diff
+                    else:
+                        seen["name"] = prev_name + raw_name
+                        fn_clean["name"] = raw_name
+                raw_args = fn.get("arguments")
+                if isinstance(raw_args, str) and raw_args:
+                    fn_clean["arguments"] = raw_args
+                elif raw_args is not None and not isinstance(raw_args, str):
+                    s_args = str(raw_args)
+                    if s_args:
+                        fn_clean["arguments"] = s_args
                 if fn_clean:
                     entry["function"] = fn_clean
-            out.append(entry)
+            # 丢弃空占位条目（只剩 index 无 function/id/type）：严格客户端见无 function 会判整帧非法
+            if "function" in entry or "id" in entry or "type" in entry:
+                out.append(entry)
         return out or None
+
+    def _note_midstream_error(self, code, msg):
+        """流中途收到 event:error 时同步给账号池上冷却（preflight 阶段交由 open_chat 处理，不重复罚）。"""
+        if self._in_preflight or self._penalized or self.pool is None or self.acct is None:
+            return
+        self._penalized = True
+        if not hasattr(self.pool, "note_failure"):
+            return
+        kind, http_st = classify_error(code, msg, status=502)
+        if kind == "no_penalty":
+            return
+        if kind == "auth_dead":
+            fatal = str(code) in ("20101", "20403", "no_refresh_token", "token_expired")
+            self.pool.note_failure(self.acct, msg, cooldown=COOLDOWN_AUTH, disable=fatal)
+        elif kind == "risk_4010":
+            self.pool.note_failure(self.acct, "流中触发 4010 频控，已长冷却 30m: %s" % msg, cooldown=COOLDOWN_RISK_4010)
+        elif kind == "plan_limit":
+            self.pool.note_failure(self.acct, msg, cooldown=COOLDOWN_PLAN, model=self.upstream_model)
+        elif kind == "rate_limit":
+            self.pool.note_failure(self.acct, msg, cooldown=COOLDOWN_RATE)
+        else:
+            self.pool.note_failure(self.acct, msg, cooldown=COOLDOWN_OVERLOAD, model=self.upstream_model)
 
     def _dispatch_event(self, ev_name, data_str):
         if not ev_name:
@@ -2165,6 +2388,7 @@ class TraeStream:
         if ev_name == "error":
             code = str(obj.get("code") or "")
             msg = str(obj.get("message") or obj.get("msg") or "Trae stream error")
+            self._note_midstream_error(code, msg)
             kind, http_st = classify_error(code, msg, status=502)
             if kind == "no_penalty":
                 raise TraeBadRequest(msg, code=code)
@@ -2192,6 +2416,7 @@ class TraeStream:
             return
 
         if ev_name == "done":
+            self._saw_done = True
             fr = str(obj.get("finish_reason") or "").strip()
             if fr:
                 self._finish_reason = fr
@@ -2201,8 +2426,48 @@ class TraeStream:
             self._buf.append(b"data: [DONE]\n\n")
             self._eof = True
 
+    def _read_compressed_line(self):
+        """零缓冲增量解压 gzip / deflate SSE 流并逐行切分。"""
+        while True:
+            nl = self._raw_line_buf.find(b"\n")
+            if nl >= 0:
+                line = self._raw_line_buf[:nl + 1]
+                self._raw_line_buf = self._raw_line_buf[nl + 1:]
+                return line
+            if self._raw_eof:
+                if self._raw_line_buf:
+                    line = self._raw_line_buf
+                    self._raw_line_buf = b""
+                    return line
+                return b""
+            reader = getattr(self.raw, "read1", None) or self.raw.read
+            chunk = reader(8192)
+            if not chunk:
+                self._raw_eof = True
+                try:
+                    tail = self._decompressor.flush()
+                    if tail:
+                        self._raw_line_buf += tail
+                except Exception:
+                    pass
+                continue
+            try:
+                dec = self._decompressor.decompress(chunk)
+            except zlib.error:
+                if self._content_encoding == "deflate":
+                    # 兼容无 zlib 头部的 raw deflate
+                    self._decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                    dec = self._decompressor.decompress(chunk)
+                else:
+                    raise
+            if dec:
+                self._raw_line_buf += dec
+
     def _read_next_line(self):
-        raw_ln = self.raw.readline()
+        if self._decompressor is not None:
+            raw_ln = self._read_compressed_line()
+        else:
+            raw_ln = self.raw.readline()
         if not raw_ln:
             self._eof = True
             return None
@@ -2218,11 +2483,11 @@ class TraeStream:
                     self._cur_event = ""
                     self._data_lines = []
                     self._dispatch_event(ev, ds)
-                if not self._buf:
-                    if self._saw_tool_calls and self._finish_reason in ("", "stop"):
-                        self._finish_reason = "tool_calls"
-                    self._buf.append(self._make_chunk(delta={}, finish_reason=self._finish_reason, usage=self._usage))
-                    self._buf.append(b"data: [DONE]\n\n")
+                if not self._buf and not self._saw_done:
+                    if self._emitted_first_data:
+                        # 提前断流（未见 event:done）：诚实报 length 截断，绝不伪装成正常 stop/tool_calls
+                        self._buf.append(self._make_chunk(delta={}, finish_reason="length", usage=self._usage))
+                        self._buf.append(b"data: [DONE]\n\n")
                 break
             if ln == "":
                 if self._cur_event:
@@ -2237,16 +2502,29 @@ class TraeStream:
             elif ln.startswith("data:"):
                 self._data_lines.append(ln[5:].strip())
 
+    def _wait_preflight_readable(self, deadline):
+        if b"\n" in self._raw_line_buf or self._raw_eof:
+            return True
+        return _wait_readable_without_poison(self.raw, deadline)
+
     def preflight(self):
-        """预检首帧：拦截 HTTP 200 内嵌的 event:error，未收到有效事件前绝不放行。"""
+        """预检首帧：短窗拦截 HTTP 200 内嵌的 event:error；大上下文思考期超时后立即放行给 SSEHeartbeat。"""
         if self._preflight_done:
             return
         self._preflight_done = True
+        self._in_preflight = True
+        preflight_wait = min(max(0.5, self.head_keepalive_seconds), 5.0) if self.head_keepalive_seconds > 0 else 0.0
+        deadline = (time.monotonic() + preflight_wait) if preflight_wait > 0 else None
         try:
-            # 读到首个 output / done / 或 metadata 之后遇到 error 立刻抛出
             seen_meta = False
             while not self._eof and not self._buf:
-                ln = self._read_next_line()
+                if deadline is not None and not self._wait_preflight_readable(deadline):
+                    # 首帧预填充等待超过 head_keepalive_seconds：零毒化放行，让 wb_proxy 立刻提交 200 并启动 1.5s 真心跳
+                    return
+                try:
+                    ln = self._read_next_line()
+                except (socket.timeout, TimeoutError):
+                    return
                 if ln is None:
                     raise TraeUnavailable("Trae 上游返回空流", status=502, code="EMPTY_STREAM")
                 if ln == "":
@@ -2266,11 +2544,15 @@ class TraeStream:
                     self._cur_event = ln[6:].strip()
                 elif ln.startswith("data:"):
                     self._data_lines.append(ln[5:].strip())
+            if not self._buf and not seen_meta:
+                raise TraeUnavailable("Trae 上游返回空流", status=502, code="EMPTY_STREAM")
         except Exception:
             self.close()
             raise
-        if not self._buf and not seen_meta:
-            raise TraeUnavailable("Trae 上游返回空流", status=502, code="EMPTY_STREAM")
+        finally:
+            self._in_preflight = False
+            if not self._closed:
+                _set_response_timeout(self.raw, CHAT_TIMEOUT)
 
     def __iter__(self):
         return self
@@ -2279,18 +2561,7 @@ class TraeStream:
         if self._closed:
             raise StopIteration
         if not self._buf and not self._eof:
-            # 首帧数据尚未到达前，若开启 head_keepalive_seconds，按短超时轮询并在等待期发 SSE 注释心跳
-            if not self._emitted_first_data and self.head_keepalive_seconds > 0:
-                _set_response_timeout(self.raw, self.head_keepalive_seconds)
-                try:
-                    self._pump_one_event()
-                except (socket.timeout, TimeoutError):
-                    return b": keepalive\n\n"
-                finally:
-                    if self._emitted_first_data:
-                        _set_response_timeout(self.raw, CHAT_TIMEOUT)
-            else:
-                self._pump_one_event()
+            self._pump_one_event()
         if self._buf:
             return self._buf.popleft()
         self.close()
@@ -2335,11 +2606,13 @@ class TraeStream:
 def _open_solo_http(acct, cfg, solo_body, timeout=FIRST_BYTE_TIMEOUT):
     agent_host = (cfg.get("agent_host") or AGENT_HOST_DEFAULT).rstrip("/")
     ide_ver = _get_ide_version(cfg)
-    headers = _solo_headers(acct, EP_CHAT, ide_ver)
     raw_bytes = json.dumps(solo_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    url = agent_host + EP_CHAT
+    netloc = urllib.parse.urlsplit(url).netloc
+    headers = _solo_headers(acct, EP_CHAT, ide_ver, host=netloc, content_length=len(raw_bytes))
     try:
         return _urlopen_trae(
-            agent_host + EP_CHAT,
+            url,
             headers,
             raw_bytes,
             timeout=timeout,
@@ -2551,7 +2824,21 @@ def checkin_account(cfg, uid, force=False):
                 acct.checkin_cool_until = time.time() + backoff
             pool.save_state()
             return {"ok": False, "uid": uid, "rate_limited": True, "message": "签到 9074 限流，退避 %ds（可点「换指纹」脱钩）" % int(backoff)}
-        if cl_code != 0 and "already" not in str(cl_doc.get("message") or "").lower():
+        if cl_code == 9095:
+            # 9095 为设备维度「今日已签到」：复核账号真实 status，避免把别的号签过误记为本号已签
+            re_doc = _post_json_trae(
+                ug_host + EP_CHECKIN_STATUS, _ug_headers(acct, ide_ver),
+                {"req_source": 1}, cfg, acct=acct, timeout=API_TIMEOUT,
+            )
+            if not bool(re_doc.get("checked_in")):
+                return {
+                    "ok": False,
+                    "uid": uid,
+                    "device_already_checked_in": True,
+                    "message": "签到返回 9095（当前设备指纹今日已签，但该账号未签，可点「换指纹」后重试）",
+                }
+            already = True
+        elif cl_code != 0 and "already" not in str(cl_doc.get("message") or "").lower():
             raise TraeError(str(cl_doc.get("message") or ("code=%d" % cl_code)), status=502, code=str(cl_code))
 
     with acct._lock:
