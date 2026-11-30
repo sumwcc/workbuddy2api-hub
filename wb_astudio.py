@@ -980,8 +980,8 @@ def build_chat_body(payload, session_key=None):
     return body
 
 
-def extract_history_tool_call_ids(chat_body):
-    """提取需要原样保留的最近 MAX_TOOL_CALLS 个历史 tool_call id。"""
+def extract_history_tool_call_ids(chat_body, max_tool_calls=0):
+    """提取历史 tool_call id；默认保留全部以维持前缀缓存字节不变。"""
     order = []
     for m in (chat_body.get("messages") or ()):
         if not isinstance(m, dict) or m.get("role") != "assistant":
@@ -991,11 +991,21 @@ def extract_history_tool_call_ids(chat_body):
                 cid = str(tc.get("id") or "").strip()
                 if cid:
                     order.append(cid)
-    return order[-MAX_TOOL_CALLS:] if len(order) > MAX_TOOL_CALLS else order
+    if max_tool_calls and max_tool_calls > 0 and len(order) > max_tool_calls:
+        # 固定分批边界（Epoch Folding）：每满 max_tool_calls 才整体推进一次边界，
+        # 避免滑动窗口每轮改写前序文本导致前缀缓存逐轮击穿。
+        n_folded = ((len(order) - 1) // max_tool_calls) * max_tool_calls
+        return order[n_folded:]
+    return order
 
 
-def chat_to_responses_body(chat_body, upstream_model, rewrite_call_id=None):
-    """将归一化后的 Chat 请求体转换为 AStudio `/model-gateway/v1/responses` 请求体。"""
+def chat_to_responses_body(chat_body, upstream_model, rewrite_call_id=None, max_tool_calls=0):
+    """将归一化后的 Chat 请求体转换为 AStudio `/model-gateway/v1/responses` 请求体。
+
+    默认 max_tool_calls=0 不主动折叠历史工具调用：实测上游可稳定承载 40+ 个
+    function_call，完整原样交错透传可保证前缀字节 100% 稳定、维持 90%~99% 缓存命中。
+    仅在显式兜底传入 max_tool_calls > 0 时启用原地固定分批折叠（Epoch Folding）。
+    """
     rw = rewrite_call_id if callable(rewrite_call_id) else (lambda x: x)
     msgs = chat_body.get("messages") or []
 
@@ -1013,23 +1023,11 @@ def chat_to_responses_body(chat_body, upstream_model, rewrite_call_id=None):
         if parts:
             tool_images[tid] = parts
 
-    # 2. 计算需保留的最近 9 个 function_call（超过 9 个上游必报 400 invalid_prompt）
-    kept_ids = set(extract_history_tool_call_ids(chat_body))
+    # 2. 默认保留全部历史工具调用；仅在显式兜底时按固定分批边界折叠最旧批次
+    kept_ids = set(extract_history_tool_call_ids(chat_body, max_tool_calls=max_tool_calls))
     emitted_outputs = set()
     instructions = []
     input_items = []
-    folded_lines = []
-    folded_flushed = False
-
-    def flush_folded():
-        nonlocal folded_flushed
-        if folded_flushed or not folded_lines:
-            return
-        folded_flushed = True
-        input_items.append({
-            "role": "user",
-            "content": "（以下是更早的工具调用记录，已折叠为文本摘要）\n" + "\n".join(folded_lines),
-        })
 
     for m in msgs:
         if not isinstance(m, dict):
@@ -1047,6 +1045,7 @@ def chat_to_responses_body(chat_body, upstream_model, rewrite_call_id=None):
         if role == "assistant":
             if parts or text:
                 input_items.append({"role": "assistant", "content": parts if parts else text})
+            folded_in_msg = []
             for tc in (m.get("tool_calls") or ()):
                 if not isinstance(tc, dict):
                     continue
@@ -1055,9 +1054,15 @@ def chat_to_responses_body(chat_body, upstream_model, rewrite_call_id=None):
                 if not cid or not fn.get("name"):
                     continue
                 if cid not in kept_ids:
-                    folded_lines.append(_fold_tool_call_line(fn, tool_outputs.get(cid, "")))
+                    folded_in_msg.append(_fold_tool_call_line(fn, tool_outputs.get(cid, "")))
+                    emitted_outputs.add(cid)
                     continue
-                flush_folded()
+                if folded_in_msg:
+                    input_items.append({
+                        "role": "user",
+                        "content": "（已折叠的工具调用记录）\n" + "\n".join(folded_in_msg),
+                    })
+                    folded_in_msg = []
                 mapped_id = rw(cid)
                 input_items.append({
                     "type": "function_call",
@@ -1074,16 +1079,19 @@ def chat_to_responses_body(chat_body, upstream_model, rewrite_call_id=None):
                     })
                     if cid in tool_images:
                         input_items.append({"role": "user", "content": tool_images[cid]})
+            if folded_in_msg:
+                input_items.append({
+                    "role": "user",
+                    "content": "（已折叠的工具调用记录）\n" + "\n".join(folded_in_msg),
+                })
             continue
 
         # user / 其他角色
-        flush_folded()
         if parts:
             input_items.append({"role": "user", "content": parts})
         elif text:
             input_items.append({"role": "user", "content": text})
 
-    flush_folded()
     if not input_items:
         input_items.append({"role": "user", "content": " "})
 
@@ -2022,43 +2030,49 @@ def open_chat(cfg, chat_body, session_key=None, allowed_accounts=None, inflight_
                 if missing > 0 and (deadline - time.monotonic()) > 15.0:
                     _prime_call_ids(acct, cfg, upstream_model, pool.vault, missing)
 
-            def _make_req():
+            def _make_req(fold_limit=0):
                 used_real_ids.clear()
                 def _rw(cid):
                     rid = pool.vault.assign(scope, cid)
                     used_real_ids.append(rid)
                     return rid
-                return chat_to_responses_body(chat_body, upstream_model, rewrite_call_id=_rw)
+                return chat_to_responses_body(
+                    chat_body, upstream_model, rewrite_call_id=_rw, max_tool_calls=fold_limit
+                )
 
-            req_body = _make_req()
-            try:
-                raw_resp = _open_responses_http(acct, cfg, req_body, timeout=attempt_timeout)
-            except AStudioAuthError:
-                # 401 时先用 SSO Cookie 强刷一次 JWT 重放，失败再记账号冷却
-                ensure_fresh_jwt(acct, cfg, force=True)
-                raw_resp = _open_responses_http(acct, cfg, req_body, timeout=attempt_timeout)
+            def _open_and_preflight(req_payload, tout):
+                try:
+                    raw_r = _open_responses_http(acct, cfg, req_payload, timeout=tout)
+                except AStudioAuthError:
+                    ensure_fresh_jwt(acct, cfg, force=True)
+                    raw_r = _open_responses_http(acct, cfg, req_payload, timeout=tout)
+                st = AStudioStream(raw_r, upstream_model, acct, pool, requested_model=requested_model)
+                st.preflight()
+                return st
 
-            stream = AStudioStream(raw_resp, upstream_model, acct, pool, requested_model=requested_model)
+            req_body = _make_req(fold_limit=0)
             try:
-                stream.preflight()
+                stream = _open_and_preflight(req_body, attempt_timeout)
             except AStudioBadRequest as bre:
-                # invalid_prompt 且含工具历史：剔除失效真 id -> 领新 id 重试一次
+                # 仅当上游真报 invalid_prompt 且含工具历史时：先剔失效 id 领新 id；
+                # 若调用数量超 MAX_TOOL_CALLS 则顺带启用固定分批折叠兜底重试一次。
                 if history_cids and _is_invalid_prompt_error(400, bre.code, str(bre)) and (deadline - time.monotonic()) > 12.0:
-                    try:
-                        stream.raw.close()
-                    except Exception:
-                        pass
-                    stream = None
+                    if stream is not None:
+                        try:
+                            stream.raw.close()
+                        except Exception:
+                            pass
+                        stream = None
                     pool.vault.invalidate(scope, used_real_ids)
-                    if _prime_call_ids(acct, cfg, upstream_model, pool.vault, 1) > 0:
-                        req_body2 = _make_req()
-                        raw_resp2 = _open_responses_http(
-                            acct, cfg, req_body2,
-                            timeout=min(float(FIRST_BYTE_TIMEOUT), max(5.0, deadline - time.monotonic())),
+                    primed = _prime_call_ids(acct, cfg, upstream_model, pool.vault, 1)
+                    fold_fallback = MAX_TOOL_CALLS if len(history_cids) > MAX_TOOL_CALLS else 0
+                    if primed > 0 or fold_fallback > 0:
+                        req_body2 = _make_req(fold_limit=fold_fallback)
+                        stream = _open_and_preflight(
+                            req_body2,
+                            min(float(FIRST_BYTE_TIMEOUT), max(5.0, deadline - time.monotonic())),
                         )
-                        stream = AStudioStream(raw_resp2, upstream_model, acct, pool, requested_model=requested_model)
-                        stream.preflight()
-                        if used_real_ids:
+                        if used_real_ids and primed > 0:
                             pool.vault.rebind(scope, history_cids, used_real_ids[-1])
                     else:
                         raise

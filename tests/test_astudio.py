@@ -71,53 +71,68 @@ class TestAStudio(unittest.TestCase):
         self.assertEqual(exp["count"], 1)
         self.assertNotIn("modelBearerToken", exp["accounts"][0])
 
-    def test_chat_to_responses_folds_over_9_tools_and_interleaves(self):
-        msgs = [{"role": "system", "content": "You are helpful."}]
-        # 构造 11 轮工具调用，验证超过 9 个时最旧 2 个被折叠、最近 9 个交错配对
-        tool_calls = []
-        for i in range(11):
-            tool_calls.append({
-                "id": f"call_ext_{i}",
-                "type": "function",
-                "function": {"name": "read_file", "arguments": json.dumps({"idx": i})},
-            })
-        msgs.append({"role": "assistant", "content": "", "tool_calls": tool_calls})
-        for i in range(11):
-            content = [{"type": "text", "text": f"out_{i}"}]
-            if i == 10:
-                content.append({"type": "image_url", "image_url": {"url": "https://img.test/a.png"}})
-            msgs.append({"role": "tool", "tool_call_id": f"call_ext_{i}", "content": content})
-        msgs.append({"role": "user", "content": "continue"})
+    def test_chat_to_responses_preserves_prefix_and_supports_epoch_fallback(self):
+        def _build_msgs(n_calls):
+            msgs = [{"role": "system", "content": "You are helpful."}]
+            for i in range(n_calls):
+                msgs.append({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": f"call_ext_{i}",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": json.dumps({"idx": i})},
+                    }],
+                })
+                content = [{"type": "text", "text": f"out_{i}"}]
+                if i == n_calls - 1:
+                    content.append({"type": "image_url", "image_url": {"url": "https://img.test/a.png"}})
+                msgs.append({"role": "tool", "tool_call_id": f"call_ext_{i}", "content": content})
+            msgs.append({"role": "user", "content": "continue"})
+            return msgs
 
-        req = wb_astudio.chat_to_responses_body(
+        rw = lambda cid: "real_" + cid
+        # 1) 默认模式：12 轮与 13 轮都不主动折叠，前 12 轮的 input 前缀字节级 100% 一致（不破坏 KV-Cache）
+        req12 = wb_astudio.chat_to_responses_body(
             {
                 "model": "deepseek-v4.1-flash",
-                "messages": msgs,
+                "messages": _build_msgs(12),
                 "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
                 "tool_choice": "required",
                 "reasoning_effort": "high",
             },
             "xdeepseek-flash-in",
-            rewrite_call_id=lambda cid: "real_" + cid,
+            rewrite_call_id=rw,
         )
-        self.assertEqual(req["instructions"], "You are helpful.")
-        self.assertEqual(req["reasoning"], {"effort": "high"})
-        # tool_choice="required" 不在白名单内，不应透传
-        self.assertNotIn("tool_choice", req)
-        items = req["input"]
-        fn_calls = [x for x in items if x.get("type") == "function_call"]
-        self.assertEqual(len(fn_calls), 9)
-        self.assertEqual(fn_calls[0]["call_id"], "real_call_ext_2")
-        # 每个 function_call 紧跟同 call_id 的 function_call_output
-        for idx, it in enumerate(items):
-            if it.get("type") == "function_call":
-                nxt = items[idx + 1]
-                self.assertEqual(nxt.get("type"), "function_call_output")
-                self.assertEqual(nxt.get("call_id"), it["call_id"])
+        req13 = wb_astudio.chat_to_responses_body(
+            {"model": "deepseek-v4.1-flash", "messages": _build_msgs(13)},
+            "xdeepseek-flash-in",
+            rewrite_call_id=rw,
+        )
+        self.assertEqual(req12["instructions"], "You are helpful.")
+        self.assertEqual(req12["reasoning"], {"effort": "high"})
+        self.assertNotIn("tool_choice", req12)
+        fn12 = [x for x in req12["input"] if x.get("type") == "function_call"]
+        self.assertEqual(len(fn12), 12)
+        # 前 11 轮的 22 个交错项（function_call + function_call_output）前缀字节完全一致
+        self.assertEqual(req12["input"][:22], req13["input"][:22])
         # 工具结果中的图片被提取为独立 user 多模态消息
-        img_msgs = [x for x in items if x.get("role") == "user" and isinstance(x.get("content"), list)]
+        img_msgs = [x for x in req12["input"] if x.get("role") == "user" and isinstance(x.get("content"), list)]
         self.assertEqual(len(img_msgs), 1)
         self.assertTrue(any(p.get("type") == "input_image" for p in img_msgs[0]["content"]))
+
+        # 2) 显式兜底分批折叠（max_tool_calls=9）：12 轮和 13 轮都在同一批次（前 9 个折，保留 3/4 个），前缀仍稳定！
+        fb12 = wb_astudio.chat_to_responses_body(
+            {"model": "deepseek-v4.1-flash", "messages": _build_msgs(12)},
+            "xdeepseek-flash-in", rewrite_call_id=rw, max_tool_calls=9,
+        )
+        fb13 = wb_astudio.chat_to_responses_body(
+            {"model": "deepseek-v4.1-flash", "messages": _build_msgs(13)},
+            "xdeepseek-flash-in", rewrite_call_id=rw, max_tool_calls=9,
+        )
+        self.assertEqual(len([x for x in fb12["input"] if x.get("type") == "function_call"]), 3)
+        self.assertEqual(len([x for x in fb13["input"] if x.get("type") == "function_call"]), 4)
+        self.assertEqual(fb12["input"][:9], fb13["input"][:9])
 
     def test_idvault_sticky_assign_invalidate_and_rebind(self):
         vault = wb_astudio.AStudioIDVault(os.path.join(self.accounts_dir, "astudio", "idvault.json"))
