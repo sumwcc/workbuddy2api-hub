@@ -195,6 +195,7 @@ class Scheduler:
         self._last_codearts_keepalive = 0.0
         self._last_lingxi_keepalive = 0.0
         self._last_loomy_keepalive = 0.0
+        self._last_astudio_keepalive = 0.0
         # WorkBuddy 独立随机周期保活与当日整点随机偏移/去重表
         self._last_wb_keepalive = 0.0
         self._hourly_done = {}
@@ -369,6 +370,7 @@ class Scheduler:
         self._run_codearts_keepalive(True)
         self._run_lingxi_keepalive(True)
         self._run_loomy_keepalive(True)
+        self._run_astudio_keepalive(True)
 
     def _run_loop(self, stop_event=None):
         stop_event = stop_event if stop_event is not None else self._stop_event
@@ -452,6 +454,12 @@ class Scheduler:
                     self._spawn_background(
                         "loomy-keepalive",
                         self._run_loomy_keepalive, True,
+                    )
+                if time.time() - self._last_astudio_keepalive >= 1800:
+                    self._last_astudio_keepalive = time.time()
+                    self._spawn_background(
+                        "astudio-keepalive",
+                        self._run_astudio_keepalive, True,
                     )
                 if time.time() - self._last_wb_keepalive >= self._wb_keepalive_interval:
                     self._last_wb_keepalive = time.time()
@@ -966,7 +974,8 @@ class Scheduler:
                 or self._codearts_keepalive_pending(run_keepalive)
                 or self._lingxi_checkin_pending(codearts_checkin)
                 or self._lingxi_keepalive_pending(run_keepalive)
-                or self._loomy_keepalive_pending(run_keepalive)):
+                or self._loomy_keepalive_pending(run_keepalive)
+                or self._astudio_keepalive_pending(run_keepalive)):
             self.log("暂无可用的活跃账号，跳过本次巡检")
             return bool(cn_rewards)
         # 时段永远存在（面板留空时是「今天随机抽的两个」），所以国际版活跃只按
@@ -1182,6 +1191,7 @@ class Scheduler:
             lingxi_checkin_count = self._run_lingxi_checkin(codearts_checkin)
             lingxi_keepalive_count = self._run_lingxi_keepalive(run_keepalive)
             loomy_keepalive_count = self._run_loomy_keepalive(run_keepalive)
+            astudio_keepalive_count = self._run_astudio_keepalive(run_keepalive)
         finally:
             self._ext_checkin_async = prev_ext_async
             self._ext_checkin_stop_event = prev_ext_stop
@@ -1189,7 +1199,7 @@ class Scheduler:
             f"巡检完成：Token保活 {refreshed_count} 个，国内签到 {checkin_count} 个，"
             f"CodeArts 签到 {codearts_checkin_count} 个，CodeArts 保活 {codearts_keepalive_count} 个，"
             f"灵犀签到 {lingxi_checkin_count} 个，灵犀保活 {lingxi_keepalive_count} 个，"
-            f"Loomy 保活 {loomy_keepalive_count} 个，"
+            f"Loomy 保活 {loomy_keepalive_count} 个，AStudio 保活 {astudio_keepalive_count} 个，"
             f"活跃上报 {report_count} 个，猫猫日常 {travel_count} 个，国际活跃 {daily_chat_count} 个"
         )
         return True
@@ -1476,6 +1486,44 @@ class Scheduler:
         refreshed = int(res.get("refreshed") or 0)
         if refreshed:
             self.log(f"✓ Loomy 自动保活巡检 {refreshed} 个账号")
+        return refreshed
+
+    def _astudio_keepalive_pending(self, run_keepalive):
+        """Whether this cycle has enabled AStudio accounts to refresh/checkin."""
+        if not run_keepalive:
+            return False
+        directory = getattr(self.pool, "dir", "") or ""
+        if not directory:
+            return False
+        try:
+            import wb_astudio
+            cfg = wb_astudio.load_config(directory)
+            if not cfg.get("enabled"):
+                return False
+            pool = wb_astudio.pool_for(directory, trigger_auto=False)
+        except Exception:
+            return False
+        return any(not acct.disabled for acct in pool.accounts)
+
+    def _run_astudio_keepalive(self, run_keepalive):
+        """Refresh AStudio balances, auto-checkin daily, and keep JWT fresh."""
+        if not run_keepalive:
+            return 0
+        directory = getattr(self.pool, "dir", "") or ""
+        if not directory:
+            return 0
+        try:
+            import wb_astudio
+            cfg = wb_astudio.load_config(directory)
+            if not cfg.get("enabled"):
+                return 0
+            res = wb_astudio.keepalive(cfg)
+        except Exception as exc:
+            self.log(f"AStudio 自动保活失败: {exc}")
+            return 0
+        refreshed = int(res.get("refreshed") or 0)
+        if refreshed:
+            self.log(f"✓ AStudio 自动保活/签到巡检 {refreshed} 个账号")
         return refreshed
 
     def _lingxi_checkin_pending(self, run_checkin):

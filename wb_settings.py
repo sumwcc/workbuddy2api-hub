@@ -550,7 +550,7 @@ def ensure_launcher_key(accounts_dir):
 # Each key can be bound to one upstream realm, so several clients can hit
 # different exits at the same time instead of sharing the global switch.
 
-REALMS = ("", "intl", "cn", "codearts", "lingxi", "loomy")
+REALMS = ("", "intl", "cn", "codearts", "lingxi", "loomy", "astudio")
 
 
 def codearts_config(accounts_dir):
@@ -599,6 +599,22 @@ def set_loomy_config(accounts_dir, patch):
 def loomy_configured(accounts_dir):
     import wb_loomy
     return wb_loomy.configured(accounts_dir)
+
+
+def astudio_config(accounts_dir):
+    """AStudio 配置的薄包装，避免 wb_settings ↔ wb_astudio 的模块级循环。"""
+    import wb_astudio
+    return wb_astudio.load_config(accounts_dir)
+
+
+def set_astudio_config(accounts_dir, patch):
+    import wb_astudio
+    return wb_astudio.save_config(accounts_dir, patch)
+
+
+def astudio_configured(accounts_dir):
+    import wb_astudio
+    return wb_astudio.configured(accounts_dir)
 
 
 def _clean_model_patterns(value):
