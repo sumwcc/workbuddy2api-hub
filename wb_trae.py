@@ -84,6 +84,7 @@ TLS_PROFILE_TRAE = "trae-aha"
 
 EP_VERSION = "/icube/api/v1/native/version/trae/cn/latest"
 EP_CHAT = "/api/agent/v3/llm_utils_chat"
+EP_SESSION_USAGE = "/api/v1/commercial/get_session_usage"
 EP_MODELS = "/api/ide/v1/get_detail_param"
 EP_ENT_USAGE = "/trae/api/v2/pay/ide_user_ent_usage"
 EP_CHECKIN_STATUS = "/trae/api/v2/ug/checkin_credits/status"
@@ -138,6 +139,7 @@ DEFAULTS = {
     "core_max_sessions": CORE_MAX_SESSIONS_DEFAULT,
     "core_session_ttl_minutes": CORE_SESSION_TTL_DEFAULT,
     "head_keepalive_seconds": 1.5,
+    "cache_usage_lookup_timeout": 3.0,
 }
 
 # 2026-11-30 实测验证的 Trae CN 官方主力模型兜底表（动态拉取成功时会自动合入新模型）
@@ -452,6 +454,11 @@ def load_config(accounts_dir):
     except (TypeError, ValueError):
         hb = 1.5
     cfg["head_keepalive_seconds"] = max(0.0, min(15.0, hb))
+    try:
+        ct = float(cfg.get("cache_usage_lookup_timeout", 3.0))
+    except (TypeError, ValueError):
+        ct = 3.0
+    cfg["cache_usage_lookup_timeout"] = max(0.0, min(10.0, ct))
     return cfg
 
 
@@ -473,7 +480,8 @@ def save_config(accounts_dir, patch):
         elif k in ("max_concurrent", "max_rpm_per_account", "core_pool_size",
                    "core_max_sessions", "core_session_ttl_minutes"):
             out[k] = int(val)
-        elif k in ("busy_wait_seconds", "reserve_points", "head_keepalive_seconds"):
+        elif k in ("busy_wait_seconds", "reserve_points", "head_keepalive_seconds",
+                   "cache_usage_lookup_timeout"):
             out[k] = float(val)
     _atomic_write_json(_config_path(accounts_dir), out)
     invalidate_overview()
@@ -1057,6 +1065,9 @@ def chat_to_solo_body(chat_body, model_id, function="solo_work_lite", session_id
         "stream": True,
         "messages": out_msgs,
     }
+    sid_str = str(session_id or "").strip()
+    if sid_str:
+        body["session_id"] = sid_str
 
     max_tok = chat_body.get("max_completion_tokens") or chat_body.get("max_tokens")
     if isinstance(max_tok, int) and max_tok > 0:
@@ -2221,6 +2232,172 @@ def _normalize_usage(raw_usage):
     return out
 
 
+def _parse_session_usage_bill(payload):
+    """解析 /api/v1/commercial/get_session_usage 商业账单中的单轮 token 明细。
+
+    严格避免将总计与 usage_group_details 重复相加；优先读外层 extra_info，
+    缺失时才回退汇总 usage_group_details。
+    """
+    if not isinstance(payload, dict):
+        return None
+    code = payload.get("code")
+    if code not in (None, 0, "0"):
+        return None
+    root = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    group = root.get("user_usage_group_by_session")
+    if not isinstance(group, dict):
+        group = root if isinstance(root, dict) else {}
+
+    def _extract_counters(obj):
+        if not isinstance(obj, dict):
+            return None
+        src = obj.get("extra_info") if isinstance(obj.get("extra_info"), dict) else obj
+        if not isinstance(src, dict):
+            return None
+        key_map = {
+            "prompt_tokens": ("input_token", "input_tokens", "prompt_tokens", "inputToken", "promptTokens"),
+            "completion_tokens": ("output_token", "output_tokens", "completion_tokens", "outputToken", "completionTokens"),
+            "cached_tokens": ("cache_read_token", "cache_read_tokens", "cache_read_input_tokens", "cached_tokens", "cacheReadToken"),
+            "cache_write_tokens": ("cache_write_token", "cache_write_tokens", "cache_creation_input_tokens", "cacheWriteToken"),
+        }
+        parsed = {}
+        for dst, aliases in key_map.items():
+            for alias in aliases:
+                if alias in src and src.get(alias) is not None:
+                    try:
+                        val = int(src.get(alias))
+                    except (TypeError, ValueError):
+                        continue
+                    if val >= 0:
+                        parsed[dst] = val
+                        break
+        return parsed if parsed else None
+
+    direct = _extract_counters(group)
+    if direct and int(direct.get("prompt_tokens") or 0) > 0:
+        return direct
+    details = group.get("usage_group_details")
+    if isinstance(details, list) and details:
+        rows = [_extract_counters(item) for item in details]
+        rows = [r for r in rows if r]
+        if rows:
+            common = set(rows[0].keys())
+            for r in rows[1:]:
+                common &= set(r.keys())
+            if common:
+                merged = {k: sum(int(r[k]) for r in rows) for k in common}
+                if int(merged.get("prompt_tokens") or 0) > 0:
+                    return merged
+    return direct
+
+
+def fetch_session_usage(acct, cfg, turn_id, timeout=3.0):
+    """只读查询单轮商业账单（全程复用 _urlopen_trae / trae-aha uTLS 指纹桥 + Keep-Alive）。"""
+    sid = str(turn_id or "").strip()
+    if not sid or acct is None or not getattr(acct, "access_token", ""):
+        return None
+    agent_host = ((cfg or {}).get("agent_host") or AGENT_HOST_DEFAULT).rstrip("/")
+    ide_ver = _get_ide_version(cfg)
+    raw_bytes = json.dumps({"session_id": sid}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    url = agent_host + EP_SESSION_USAGE
+    netloc = urllib.parse.urlsplit(url).netloc
+    headers = _solo_headers(acct, EP_SESSION_USAGE, ide_ver, host=netloc, content_length=len(raw_bytes))
+    resp = _urlopen_trae(
+        url,
+        headers,
+        raw_bytes,
+        timeout=max(0.5, float(timeout or 3.0)),
+        cfg=cfg,
+        proxy_url=getattr(acct, "proxy_url", ""),
+        identity="trae:%s" % getattr(acct, "uid", ""),
+    )
+    try:
+        enc = resp.headers.get("Content-Encoding") if getattr(resp, "headers", None) else ""
+        data = _decode_http_body(resp.read(ERROR_BODY_MAX), enc)
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+    doc = json.loads(data.decode("utf-8", "replace")) if data else {}
+    return _parse_session_usage_bill(doc)
+
+
+def _enrich_usage_from_billing(usage, acct, cfg, turn_id):
+    """SSE 缓存字段缺失或全 0 时，按单轮隔离 turn_id 补查商业账单回填真实 cached_tokens。
+
+    守卫（对齐 Trae2api-cn v1.0.11）：
+      1) 已有非零缓存读/写时不查；
+      2) 必须精确校验 bill.prompt_tokens == usage.prompt_tokens 且 bill.completion_tokens == usage.completion_tokens；
+      3) 校验 cached + cache_write <= prompt_tokens；
+      4) 超时、异常或未匹配一律保留原 usage，绝不中断响应、绝不伪造计数。
+    """
+    if not isinstance(usage, dict) or not turn_id or acct is None or not isinstance(cfg, dict):
+        return usage
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    if prompt_tokens <= 0:
+        return usage
+    existing_cached = int(
+        usage.get("cached_tokens")
+        or usage.get("cache_read_input_tokens")
+        or (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        or 0
+    )
+    existing_write = int(
+        usage.get("cache_creation_input_tokens")
+        or usage.get("prompt_cache_write_tokens")
+        or 0
+    )
+    if existing_cached > 0 or existing_write > 0:
+        return usage
+    try:
+        timeout = float(cfg.get("cache_usage_lookup_timeout", 3.0))
+    except (TypeError, ValueError):
+        timeout = 3.0
+    timeout = max(0.0, min(10.0, timeout))
+    if timeout <= 0:
+        return usage
+
+    deadline = time.monotonic() + timeout
+    for delay in (0.0, 0.25, 0.75):
+        remaining = deadline - time.monotonic()
+        if remaining <= delay:
+            break
+        if delay > 0:
+            time.sleep(delay)
+        req_timeout = deadline - time.monotonic()
+        if req_timeout <= 0.05:
+            break
+        try:
+            bill = fetch_session_usage(acct, cfg, turn_id, timeout=req_timeout)
+        except Exception:
+            break
+        if not isinstance(bill, dict):
+            continue
+        if bill.get("prompt_tokens") != prompt_tokens:
+            continue
+        if "completion_tokens" not in bill or bill.get("completion_tokens") != completion_tokens:
+            continue
+        if "cached_tokens" not in bill and "cache_write_tokens" not in bill:
+            continue
+        b_cached = int(bill.get("cached_tokens") or 0)
+        b_write = int(bill.get("cache_write_tokens") or 0)
+        if b_cached < 0 or b_write < 0 or (b_cached + b_write) > prompt_tokens:
+            continue
+        merged = dict(usage)
+        if "cached_tokens" in bill:
+            merged["cache_read_input_tokens"] = b_cached
+            merged["cached_tokens"] = b_cached
+            merged["prompt_cache_hit_tokens"] = b_cached
+            merged["prompt_tokens_details"] = {"cached_tokens": b_cached}
+        if "cache_write_tokens" in bill and (b_write > 0 or "cache_creation_input_tokens" in merged):
+            merged["cache_creation_input_tokens"] = b_write
+            merged["prompt_cache_write_tokens"] = b_write
+        return merged
+    return usage
+
+
 class TraeStream:
     """将 Trae SOLO SSE 实时翻译为标准 OpenAI Chat SSE 字节流，无缝复用 wb_proxy 三协议。
 
@@ -2229,16 +2406,19 @@ class TraeStream:
       - tool_calls 增量去重（防首帧 id/name 重发拼接成双倍名）+ 剔除空占位条目；
       - 无 event:done 提前 EOF 标 finish_reason="length"（不伪装 stop/tool_calls）；
       - preflight 短窗拦截首帧 error，超时后放行给 wb_proxy SSEHeartbeat 发 1.5s 真心跳；
+      - event:done 时若 SSE 缓存明细缺失/为 0，按单轮 turn_id 补查商业账单回填真实 cached_tokens（零正文缓冲）；
       - 流中途遇 event:error 同步回调 pool.note_failure 给账号上冷却（如 4010 30m 熔断）。
     """
 
     def __init__(self, raw_resp, model_id, acct, pool, requested_model=None,
-                 head_keepalive_seconds=1.5):
+                 head_keepalive_seconds=1.5, cfg=None, usage_turn_id=""):
         self.raw = raw_resp
         self.model = str(requested_model or model_id)
         self.upstream_model = str(model_id)
         self.acct = acct
         self.pool = pool
+        self._cfg = cfg
+        self._usage_turn_id = str(usage_turn_id or "").strip()
         self.head_keepalive_seconds = max(0.0, float(head_keepalive_seconds or 0.0))
         self.chat_id = "chatcmpl-trae-" + uuid.uuid4().hex[:16]
         self.created = int(time.time())
@@ -2422,6 +2602,10 @@ class TraeStream:
                 self._finish_reason = fr
             if self._saw_tool_calls and self._finish_reason in ("", "stop"):
                 self._finish_reason = "tool_calls"
+            if self._usage and self._usage_turn_id:
+                self._usage = _enrich_usage_from_billing(
+                    self._usage, self.acct, self._cfg, self._usage_turn_id
+                )
             self._buf.append(self._make_chunk(delta={}, finish_reason=self._finish_reason, usage=self._usage))
             self._buf.append(b"data: [DONE]\n\n")
             self._eof = True
@@ -2666,8 +2850,10 @@ def open_chat(cfg, chat_body, session_key=None, allowed_accounts=None, inflight_
             stream = None
             try:
                 ensure_fresh_token(acct, cfg, force=False)
-                sid = _stable_session_uuid(acct.uid, session_key, requested_model)
-                solo_body = chat_to_solo_body(chat_body, requested_model, function=func_name, session_id=sid)
+                # llm_utils_chat 的商业账单按 session_id 汇总；每轮请求用独立 UUID 隔离账单，
+                # 账号级会话粘性仍由 pool.acquire(..., session_key=session_key) 保障。
+                turn_id = str(uuid.uuid4())
+                solo_body = chat_to_solo_body(chat_body, requested_model, function=func_name, session_id=turn_id)
 
                 try:
                     raw_r = _open_solo_http(acct, cfg, solo_body, timeout=attempt_timeout)
@@ -2679,6 +2865,8 @@ def open_chat(cfg, chat_body, session_key=None, allowed_accounts=None, inflight_
                     raw_r, requested_model, acct, pool,
                     requested_model=requested_model,
                     head_keepalive_seconds=head_hb,
+                    cfg=cfg,
+                    usage_turn_id=turn_id,
                 )
                 stream.preflight()
                 _set_response_timeout(stream.raw, CHAT_TIMEOUT)

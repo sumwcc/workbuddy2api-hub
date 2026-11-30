@@ -488,6 +488,62 @@ class TestTrae(unittest.TestCase):
         self.assertNotIn("Trae", cleaned)
         self.assertNotIn("字节", cleaned)
 
+    def test_billing_cache_usage_recovery_guards_and_zero_body_buffering(self):
+        acct = wb_trae.TraeAccount({"uid": "u_bill", "access_token": "tok_bill"})
+        cfg = wb_trae.save_config(self.accounts_dir, {"enabled": True, "cache_usage_lookup_timeout": 2.0})
+
+        # 1) chat_to_solo_body 仅在显式传入 session_id 时写入隔离账单 turn_id
+        s_with = wb_trae.chat_to_solo_body({"messages": [{"role": "user", "content": "hi"}]}, "deepseek-v4.1-flash", session_id="turn-uuid-1")
+        self.assertEqual(s_with["session_id"], "turn-uuid-1")
+
+        # 2) 商业账单解析（不重复相加总计与子项）
+        parsed = wb_trae._parse_session_usage_bill({
+            "user_usage_group_by_session": {
+                "extra_info": {"input_token": 7063, "output_token": 72, "cache_read_token": 7040, "cache_write_token": 0},
+                "usage_group_details": [{"extra_info": {"input_token": 7063, "output_token": 72, "cache_read_token": 7040}}],
+            }
+        })
+        self.assertEqual(parsed, {"prompt_tokens": 7063, "completion_tokens": 72, "cached_tokens": 7040, "cache_write_tokens": 0})
+
+        # 3) 正文实时透出（0 正文缓存），仅 done 时触发账单补查且精确校验 input/output 后补入三协议 cached_tokens
+        raw_sse = [
+            "event:output\n", 'data:{"response":"hello"}\n', "\n",
+            "event:token_usage\n", 'data:{"prompt_tokens":7063,"completion_tokens":72,"total_tokens":7135,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"reasoning_tokens":60}\n', "\n",
+            "event:done\n", 'data:{"finish_reason":"stop"}\n', "\n",
+        ]
+        calls = []
+        def fake_bill(a, c, tid, timeout=3.0):
+            calls.append(tid)
+            return {"prompt_tokens": 7063, "completion_tokens": 72, "cached_tokens": 7040, "cache_write_tokens": 0}
+
+        with mock.patch.object(wb_trae, "fetch_session_usage", side_effect=fake_bill):
+            stream = wb_trae.TraeStream(
+                _FakeRawResp(raw_sse), "deepseek-v4.1-flash", acct, _DummyPool(),
+                cfg=cfg, usage_turn_id="turn-uuid-1",
+            )
+            first_chunk = next(stream)
+            self.assertIn(b"hello", first_chunk)
+            self.assertEqual(calls, [])  # 正文吐出时绝不阻塞查账单
+            rest = list(stream)
+        self.assertEqual(calls, ["turn-uuid-1"])
+        final_obj = json.loads(rest[0].decode("utf-8")[5:].strip())
+        u = final_obj["usage"]
+        self.assertEqual(u["prompt_tokens_details"]["cached_tokens"], 7040)
+        self.assertEqual(u["cache_read_input_tokens"], 7040)
+        self.assertEqual(wb_proxy._responses_usage(u)["input_tokens_details"]["cached_tokens"], 7040)
+        anth = wb_proxy._anthropic_usage(u)
+        self.assertEqual(anth["cache_read_input_tokens"], 7040)
+        self.assertEqual(anth["input_tokens"], 23)  # 7063 - 7040
+
+        # 4) 账单 input/output 不匹配时拒绝覆盖，保持原始 0
+        with mock.patch.object(wb_trae, "fetch_session_usage", return_value={"prompt_tokens": 9999, "completion_tokens": 72, "cached_tokens": 9000}), \
+             mock.patch.object(wb_trae.time, "sleep"):
+            kept = wb_trae._enrich_usage_from_billing(
+                {"prompt_tokens": 7063, "completion_tokens": 72, "total_tokens": 7135, "cached_tokens": 0},
+                acct, cfg, "turn-mismatch",
+            )
+        self.assertEqual(kept["cached_tokens"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
