@@ -7583,8 +7583,18 @@ html[data-ui="next"] #nextContent .console-shell > main {padding:24px;max-width:
                  style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
         </div>
         <div>
-          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">核心池大小</div>
-          <input id="setAstudioCorePoolSize" type="number" min="1" max="200"
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">核心池大小（默认 10，0=关闭）</div>
+          <input id="setAstudioCorePoolSize" type="number" min="0" max="200"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">单号会话上限（默认 3，0=不限）</div>
+          <input id="setAstudioCoreMaxSessions" type="number" min="0" max="100"
+                 style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
+        </div>
+        <div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:4px">会话租约 TTL（分，默认 30）</div>
+          <input id="setAstudioCoreSessionTtl" type="number" min="1" max="1440"
                  style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--fg);font:inherit">
         </div>
       </div>
@@ -12291,14 +12301,35 @@ function renderAstudioSummary(data){
   const box = document.getElementById('astudioCards');
   if(!box) return;
   const sum = (data && data.summary) || {};
+  const byUsage = typeof USAGE_BY_ACCOUNT !== 'undefined' ? USAGE_BY_ACCOUNT : {};
+  let sumReq = 0, sumTokens = 0, sumCached = 0;
+  ((data && data.accounts) || []).forEach(a => {
+    const uidKey = String(a && a.uid || '');
+    const u = Object.prototype.hasOwnProperty.call(byUsage, uidKey) ? byUsage[uidKey] : null;
+    if(u){
+      sumReq += Number(u.requests || 0);
+      sumTokens += Number(u.total_tokens || 0);
+      sumCached += Number(u.cached_tokens || 0);
+    }
+  });
+  const trafficSub = sumReq
+    ? (fmt(sumReq) + '次请求 · 缓存 ' + fmtCompact(sumCached))
+    : '暂无网关调用统计';
+  const sessTotal = Number(sum.active_sessions || 0);
+  const concTotal = Number(sum.active_concurrent || 0);
+  const coreSize = Number(sum.core_pool_size || 0);
+  const coreInUse = Number(sum.core_in_use || 0);
+  const healthSub = (coreSize > 0 ? ('核心 ' + coreInUse + '/' + coreSize + ' · ') : '')
+    + '活跃会话 ' + sessTotal + ' · 并发 ' + concTotal;
   box.innerHTML = ''
-    + '<div class="card"><div class="k">可用 / 总账号</div><div class="v">' + (sum.ready || 0) + ' / ' + (sum.total || 0) + '</div><div class="s">冷却 ' + (sum.cooling || 0) + ' · 停用 ' + (sum.disabled || 0) + '</div></div>'
-    + '<div class="card"><div class="k">通用积分余额 (DS / GLM)</div><div class="v">' + fmtCredits(sum.total_general_points) + '</div><div class="s">今日已签到 ' + (sum.checked_in_today || 0) + ' 个</div></div>'
-    + '<div class="card"><div class="k">星火专属积分 (Spark)</div><div class="v">' + fmtCredits(sum.total_spark_points) + '</div><div class="s">单号上限 ' + (sum.max_concurrent || 5) + ' 并发 · ' + (((data && data.models && data.models.count) || 0)) + ' 模型</div></div>';
+    + '<div class="card"><div class="k">可用 / 总账号</div><div class="v">' + (sum.ready || 0) + ' / ' + (sum.total || 0) + '</div><div class="s">' + healthSub + '</div></div>'
+    + '<div class="card"><div class="k">通用积分余额 (DS / GLM)</div><div class="v">' + fmtCredits(sum.total_general_points) + '</div><div class="s">今日已签到 ' + (sum.checked_in_today || 0) + ' 个 · 冷却 ' + (sum.cooling || 0) + '</div></div>'
+    + '<div class="card"><div class="k">星火专属积分 (Spark)</div><div class="v">' + fmtCredits(sum.total_spark_points) + '</div><div class="s">单号上限 ' + (sum.max_concurrent || 5) + ' 并发 · ' + (((data && data.models && data.models.count) || 0)) + ' 模型</div></div>'
+    + '<div class="card"><div class="k">已用流量</div><div class="v">' + (sumReq ? fmtCompact(sumTokens) : '—') + '</div><div class="s">' + trafficSub + '</div></div>';
 }
 
 function astudioSlotSelectHtml(a){
-  const slots = window.PROXY_SLOTS || [];
+  const slots = (typeof PROXY_SLOTS !== 'undefined' && Array.isArray(PROXY_SLOTS)) ? PROXY_SLOTS : [];
   const opts = ['<option value="">直连</option>'];
   slots.forEach(s => {
     const sel = (a.proxy_slot && a.proxy_slot === s.id) ? ' selected' : '';
@@ -12328,11 +12359,14 @@ function renderAstudioAccounts(data){
     box.innerHTML = '<div class="empty" style="padding:28px 0">暂无 AStudio 账号，点击上方「+ 导入账号 JSON」导入。</div>';
     return;
   }
+  const byUsage = typeof USAGE_BY_ACCOUNT !== 'undefined' ? USAGE_BY_ACCOUNT : {};
   const allChecked = rows.length > 0 && rows.every(a => ASTUDIO_SELECTED.has(a.uid));
   const bodyRows = rows.map(a => {
-    const uidEsc = esc(a.uid);
-    const checked = ASTUDIO_SELECTED.has(a.uid) ? ' checked' : '';
-    const testing = ASTUDIO_TESTING.has(a.uid);
+    const rawUid = String(a.uid || '');
+    const uidEsc = esc(rawUid);
+    const checked = ASTUDIO_SELECTED.has(rawUid) ? ' checked' : '';
+    const testing = ASTUDIO_TESTING.has(rawUid);
+    const usage = Object.prototype.hasOwnProperty.call(byUsage, rawUid) ? (byUsage[rawUid] || {}) : {};
     const badge = a.status === 'ready'
       ? '<span class="badge ok">可用</span>'
       : (a.status === 'cooling'
@@ -12344,6 +12378,7 @@ function renderAstudioAccounts(data){
     const checkinBadge = a.checked_in_today
       ? '<span class="badge ok mini">已签</span>'
       : '<span class="badge s mini">未签</span>';
+    const sessCell = formatPoolSessionCell(a);
     const toggleBtn = a.disabled
       ? '<button class="sec mini" onclick="astudioAccountAction(\'enable\',\'' + uidEsc + '\',this)">启用</button>'
       : '<button class="sec mini" onclick="astudioAccountAction(\'disable\',\'' + uidEsc + '\',this)">停用</button>';
@@ -12358,7 +12393,11 @@ function renderAstudioAccounts(data){
       + '<td class="mono">' + expText + '</td>'
       + '<td>' + astudioSlotSelectHtml(a) + '</td>'
       + '<td class="mono" style="text-align:right"><div><b>' + fmtCredits(a.general_balance) + '</b> 通用</div><div style="font-size:11px;color:var(--dim)">星火 ' + fmtCredits(a.spark_balance) + '</div></td>'
-      + '<td class="mono" style="text-align:center">' + (a.in_flight || 0) + '/' + (a.max_concurrent || 5) + '</td>'
+      + '<td style="text-align:right" data-label="请求">' + fmt(usage.requests) + '</td>'
+      + '<td style="text-align:right" data-label="Token">' + fmtCompact(usage.total_tokens) + '</td>'
+      + '<td style="text-align:right" data-label="缓存">' + fmtCompact(usage.cached_tokens) + '</td>'
+      + '<td class="mono" style="text-align:center" data-label="并发">' + (a.in_flight || 0) + '/' + (a.max_concurrent || 5) + '</td>'
+      + '<td style="text-align:center" data-label="会话" data-sort="' + sessCell.sortVal + '" data-tip="' + esc(sessCell.tip) + '">' + sessCell.html + '</td>'
       + '<td style="white-space:nowrap">' + toggleBtn
       + ' <button class="sec mini" onclick="astudioAccountAction(\'checkin\',\'' + uidEsc + '\',this)">签到</button>'
       + ' <button class="sec mini" ' + (testing ? 'disabled' : '') + ' onclick="astudioAccountAction(\'test\',\'' + uidEsc + '\',this)">' + (testing ? '测试中…' : '测试') + '</button>'
@@ -12370,8 +12409,12 @@ function renderAstudioAccounts(data){
   }).join('');
   box.innerHTML = '<div class="next-table-scroll"><table class="data-cards"><thead><tr>'
     + '<th style="width:28px"><input type="checkbox"' + (allChecked ? ' checked' : '') + ' onchange="astudioToggleSelectAll(this.checked)"></th>'
-    + '<th>账号 / 备注</th><th>状态 / 签到</th><th>积分到期</th><th>代理出口</th><th style="text-align:right">可用积分</th><th style="text-align:center">并发</th><th>操作</th>'
+    + '<th>账号 / 备注</th><th>状态 / 签到</th><th>积分到期</th><th>代理出口</th><th style="text-align:right">可用积分</th>'
+    + '<th style="text-align:right">请求</th><th style="text-align:right" title="总 token">Token</th><th style="text-align:right">缓存</th>'
+    + '<th style="text-align:center">并发</th><th style="text-align:center" title="当前活跃绑定会话数 / 单号会话上限">会话</th><th>操作</th>'
     + '</tr></thead><tbody>' + bodyRows + '</tbody></table></div>';
+  if(typeof ensureHoverTip === 'function') ensureHoverTip();
+  if(typeof applyAllTableSorts === 'function') applyAllTableSorts();
 }
 
 function astudioToggleSelect(uid, on){
@@ -12387,8 +12430,16 @@ function astudioToggleSelectAll(on){
 
 async function loadAstudioOverview(force){
   try{
-    const data = await getJSON('/astudio/overview');
+    const [data, byAcct] = await Promise.all([
+      getJSON('/astudio/overview', force ? undefined : POLL_READ),
+      getJSON('/usage/by-account', POLL_READ).catch(() => null),
+    ]);
+    if(byAcct && Array.isArray(byAcct.accounts)){
+      USAGE_BY_ACCOUNT = {};
+      byAcct.accounts.forEach(a => { USAGE_BY_ACCOUNT[a.account] = a; });
+    }
     window.ASTUDIO_OVERVIEW = data;
+    await loadProxySlots();
     renderAstudioAccounts(data);
     updateUI();
     return data;
@@ -12664,6 +12715,10 @@ function renderAstudioSettings(cfg){
   if(res) res.value = cfg.reserve_points != null ? cfg.reserve_points : 0;
   const core = document.getElementById('setAstudioCorePoolSize');
   if(core) core.value = cfg.core_pool_size != null ? cfg.core_pool_size : 10;
+  const coreMax = document.getElementById('setAstudioCoreMaxSessions');
+  if(coreMax) coreMax.value = cfg.core_max_sessions != null ? cfg.core_max_sessions : 3;
+  const coreTtl = document.getElementById('setAstudioCoreSessionTtl');
+  if(coreTtl) coreTtl.value = cfg.core_session_ttl_minutes != null ? cfg.core_session_ttl_minutes : 30;
   const st = document.getElementById('setAstudioState');
   if(st){
     st.textContent = cfg.enabled ? '（已启用）' : '（未启用）';
@@ -12673,14 +12728,20 @@ function renderAstudioSettings(cfg){
 
 async function saveAstudioSettings(btn){
   const val = id => (document.getElementById(id) || {}).value || '';
+  const intVal = (id, def) => {
+    const n = parseInt(val(id), 10);
+    return Number.isFinite(n) ? n : def;
+  };
   const payload = {
     enabled: !!(document.getElementById('setAstudioEnabled') || {}).checked,
     auto_checkin: !!(document.getElementById('setAstudioAutoCheckin') || {}).checked,
     responses_base: val('setAstudioResponsesBase').trim() || 'https://astronstudio-api-volces-prod.xf-yun.com/model-gateway/v1',
     studio_version: val('setAstudioVersion').trim() || '3.6.4',
-    max_concurrent: parseInt(val('setAstudioMaxConcurrent'), 10) || 5,
+    max_concurrent: intVal('setAstudioMaxConcurrent', 5),
     reserve_points: parseFloat(val('setAstudioReservePoints')) || 0,
-    core_pool_size: parseInt(val('setAstudioCorePoolSize'), 10) || 10,
+    core_pool_size: intVal('setAstudioCorePoolSize', 10),
+    core_max_sessions: intVal('setAstudioCoreMaxSessions', 3),
+    core_session_ttl_minutes: intVal('setAstudioCoreSessionTtl', 30),
   };
   if(btn) btn.disabled = true;
   try{

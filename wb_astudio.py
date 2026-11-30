@@ -19,6 +19,7 @@
 """
 
 from collections import OrderedDict, deque
+from contextlib import contextmanager
 import base64
 import datetime
 import hashlib
@@ -35,6 +36,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import wb_accounts
 import wb_settings
 import wb_time
 import wb_upstream_pool
@@ -85,6 +87,7 @@ DEFAULT_MAX_OUTPUT_TOKENS = 65536
 CORE_POOL_SIZE_DEFAULT = 10
 CORE_MAX_SESSIONS_DEFAULT = 3
 CORE_SESSION_TTL_DEFAULT = 30
+EXPIRING_WINDOW_DAYS_DEFAULT = 7.0
 
 DEFAULT_MODEL = "deepseek-v4.1-flash"
 CHECKIN_TZ = datetime.timezone(datetime.timedelta(hours=8))
@@ -469,6 +472,16 @@ def _config_path(accounts_dir):
     return os.path.join(accounts_dir, CONFIG_FILE)
 
 
+def _clamped_int(val, default, lo, hi):
+    if val is None or val == "":
+        return default
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, num))
+
+
 def load_config(accounts_dir):
     cfg = dict(DEFAULTS)
     cfg["accounts_dir"] = os.path.abspath(accounts_dir)
@@ -481,13 +494,13 @@ def load_config(accounts_dir):
     cfg["studio_base"] = str(cfg.get("studio_base") or STUDIO_BASE).strip().rstrip("/") + "/"
     cfg["responses_base"] = str(cfg.get("responses_base") or RESPONSES_BASE).strip().rstrip("/")
     cfg["studio_version"] = str(cfg.get("studio_version") or DEFAULT_STUDIO_VERSION).strip() or DEFAULT_STUDIO_VERSION
-    cfg["max_concurrent"] = max(1, min(32, int(cfg.get("max_concurrent") or 5)))
+    cfg["max_concurrent"] = _clamped_int(cfg.get("max_concurrent"), 5, 1, 32)
     cfg["busy_wait_seconds"] = max(1.0, min(120.0, float(cfg.get("busy_wait_seconds") or BUSY_WAIT_SECONDS)))
     cfg["auto_checkin"] = bool(cfg.get("auto_checkin", True))
     cfg["reserve_points"] = max(0.0, float(cfg.get("reserve_points") or 0.0))
-    cfg["core_pool_size"] = max(1, min(200, int(cfg.get("core_pool_size") or CORE_POOL_SIZE_DEFAULT)))
-    cfg["core_max_sessions"] = max(1, min(50, int(cfg.get("core_max_sessions") or CORE_MAX_SESSIONS_DEFAULT)))
-    cfg["core_session_ttl_minutes"] = max(1, min(240, int(cfg.get("core_session_ttl_minutes") or CORE_SESSION_TTL_DEFAULT)))
+    cfg["core_pool_size"] = _clamped_int(cfg.get("core_pool_size"), CORE_POOL_SIZE_DEFAULT, 0, 200)
+    cfg["core_max_sessions"] = _clamped_int(cfg.get("core_max_sessions"), CORE_MAX_SESSIONS_DEFAULT, 0, 100)
+    cfg["core_session_ttl_minutes"] = _clamped_int(cfg.get("core_session_ttl_minutes"), CORE_SESSION_TTL_DEFAULT, 1, 1440)
     return cfg
 
 
@@ -1211,6 +1224,20 @@ class AStudioAccount:
         except (TypeError, ValueError):
             return None
 
+    def known_remain(self, spark=False):
+        pts = self.available_points(spark=spark)
+        if pts is None and not spark:
+            pts = self.available_points(spark=True)
+        return pts
+
+    def healthy(self, now=None):
+        t = time.time() if now is None else float(now)
+        if self.disabled:
+            return False
+        if not self.jwt and not (self.sso_session_id or self.token):
+            return False
+        return self.cool_until <= t
+
     def next_expire_ts(self):
         c = self.credits_cache or {}
         return _parse_iso_ts(c.get("expire_time"))
@@ -1236,7 +1263,8 @@ class AStudioAccount:
             if isinstance(cur, (int, float)):
                 self.credits_cache[key] = max(0.0, round(float(cur) - d, 2))
 
-    def to_public_dict(self, cfg=None):
+    def to_public_dict(self, cfg=None, active_sessions=0, max_sessions=0,
+                       in_core=False, core_draining=False):
         now = time.time()
         c = self.credits_cache or {}
         max_conc = int((cfg or {}).get("max_concurrent") or 5)
@@ -1263,7 +1291,13 @@ class AStudioAccount:
             "model_cooldowns": active_model_cools,
             "last_error": self.last_error,
             "in_flight": self.in_flight,
+            "active_concurrent": self.in_flight,
             "max_concurrent": max_conc,
+            "active_sessions": int(active_sessions or 0),
+            "max_sessions": int(max_sessions or 0),
+            "in_core": bool(in_core),
+            "core_draining": bool(core_draining),
+            "exclusive": False,
             "proxy_slot": self.proxy_slot,
             "general_balance": c.get("general_balance"),
             "general_total": c.get("general_total"),
@@ -1306,10 +1340,22 @@ class AStudioPool:
         self._lock = threading.Lock()
         self.accounts = []
         self._by_uid = {}
-        self._sessions = OrderedDict()
-        self._core_uids = []
+        cfg = load_config(self.accounts_dir)
+        self._core_size = int(cfg.get("core_pool_size", CORE_POOL_SIZE_DEFAULT))
+        self._core_max_sessions = int(cfg.get("core_max_sessions", CORE_MAX_SESSIONS_DEFAULT))
+        self._core_ttl_seconds = max(60, int(cfg.get("core_session_ttl_minutes", CORE_SESSION_TTL_DEFAULT)) * 60)
+        self._reserve_points = float(cfg.get("reserve_points", 0.0) or 0.0)
+        self.affinity = wb_accounts.SessionAffinity(
+            ttl=7200 if self._core_size <= 0 else self._core_ttl_seconds
+        )
+        self._core_slots = {}
+        self._core_draining = {}
+        self._core_cursor = 0
+        self._core_promotions = 0
+        self._core_evictions = 0
+        self._core_drops = deque(maxlen=50)
         self._core_dirty = False
-        self._rr = 0
+        self._core_budget = threading.local()
         self.vault = AStudioIDVault(os.path.join(self.store_dir, IDVAULT_FILE))
         self.reload()
 
@@ -1413,9 +1459,8 @@ class AStudioPool:
             if acct is None:
                 raise AStudioNotFound("找不到 AStudio 账号：%s" % uid)
             self.accounts = [a for a in self.accounts if a.uid != uid]
-            for sk in list(self._sessions.keys()):
-                if self._sessions[sk][0] == uid:
-                    self._sessions.pop(sk, None)
+            self._prune_core_uid_locked(uid, reason="removed")
+        self.affinity.drop_uid(uid)
         path = _auth_path(self.accounts_dir, uid)
         if os.path.exists(path):
             try:
@@ -1425,70 +1470,490 @@ class AStudioPool:
         self.save_state()
         return {"ok": True, "uid": uid}
 
-    def acquire(self, cfg, model=None, session_key=None, exclude_uids=None, allowed_accounts=None):
+    # ---- 核心工作集号池与单号会话上限（复用 wb_accounts 公共原语） ----
+
+    def apply_core_pool(self, size=None, max_sessions=None,
+                        ttl_minutes=None, reserve_points=None, config=None):
+        cfg = config if isinstance(config, dict) else load_config(self.accounts_dir)
+        if size is None:
+            size = cfg.get("core_pool_size", CORE_POOL_SIZE_DEFAULT)
+        if max_sessions is None:
+            max_sessions = cfg.get("core_max_sessions", CORE_MAX_SESSIONS_DEFAULT)
+        if ttl_minutes is None:
+            ttl_minutes = cfg.get("core_session_ttl_minutes", CORE_SESSION_TTL_DEFAULT)
+        if reserve_points is None:
+            reserve_points = cfg.get("reserve_points", 0.0)
+        size = max(0, int(size if size is not None else CORE_POOL_SIZE_DEFAULT))
+        max_sessions = max(0, int(max_sessions if max_sessions is not None else CORE_MAX_SESSIONS_DEFAULT))
+        ttl_seconds = max(60, int(ttl_minutes or CORE_SESSION_TTL_DEFAULT) * 60)
+        reserve = max(0.0, float(reserve_points or 0.0))
+        expected_ttl = 7200 if size <= 0 else ttl_seconds
+        with self._lock:
+            changed = (
+                self._core_size != size
+                or self._core_max_sessions != max_sessions
+                or self._core_ttl_seconds != ttl_seconds
+                or self._reserve_points != reserve
+            )
+            self._core_size = size
+            self._core_max_sessions = max_sessions
+            self._core_ttl_seconds = ttl_seconds
+            self._reserve_points = reserve
+            if getattr(self.affinity, "ttl", None) != expected_ttl:
+                self.affinity.set_ttl(expected_ttl)
+            if size <= 0:
+                self._core_slots.clear()
+                self._core_draining.clear()
+            elif changed:
+                self._core_dirty = True
+
+    @contextmanager
+    def promotion_budget(self, limit=2):
+        prev = getattr(self._core_budget, "remaining", None)
+        self._core_budget.remaining = [max(0, int(limit))]
+        try:
+            yield
+        finally:
+            self._core_budget.remaining = prev
+
+    def _append_core_event_locked(self, kind, detail):
+        self._core_drops.append({
+            "at": wb_time.iso_seconds(time.time()),
+            "kind": str(kind),
+            "detail": str(detail)[:80],
+        })
+
+    def _prune_core_uid_locked(self, uid, reason=""):
+        changed = False
+        for key, uids in list(self._core_slots.items()):
+            if uid in uids:
+                new_uids = [u for u in uids if u != uid]
+                if new_uids:
+                    self._core_slots[key] = new_uids
+                else:
+                    self._core_slots.pop(key, None)
+                changed = True
+                if reason:
+                    self._append_core_event_locked(reason, uid[:8])
+        for dset in self._core_draining.values():
+            dset.discard(uid)
+        if changed:
+            self._core_dirty = True
+
+    def _reserve_blocked(self, acct, spark=False, reserve=None):
+        res = self._reserve_points if reserve is None else float(reserve or 0.0)
+        if res <= 0.0:
+            return False
+        pts = acct.available_points(spark=spark)
+        return pts is not None and pts <= res
+
+    def _core_account_spec(self, acct, now=None, spark=False):
+        now = time.time() if now is None else float(now)
+        rem = acct.known_remain(spark=spark)
+        exp_ts = acct.next_expire_ts()
+        soon_threshold = now + EXPIRING_WINDOW_DAYS_DEFAULT * 86400.0
+        not_expired = (exp_ts <= 0 or exp_ts >= now)
+        ending_soon = exp_ts > 0 and now <= exp_ts <= soon_threshold
+        exp_days = (max(0.0, (exp_ts - now) / 86400.0)
+                    if (exp_ts > 0 and exp_ts >= now) else None)
+        return wb_accounts.build_core_priority_spec(
+            acct.uid,
+            remain=rem,
+            reserve=self._reserve_points,
+            in_expiring=bool(not_expired and ending_soon),
+            expiring_days=exp_days,
+            expiring_remain=(rem if (not_expired and ending_soon and rem is not None and rem > 0) else None),
+            is_pro=False,
+            weight=1,
+        )
+
+    def _credit_sort_key(self, acct, now=None, spark=False):
+        spec = self._core_account_spec(acct, now=now, spark=spark)
+        sk = spec["sort_key"]
+        return (sk[0], sk[1], sk[2], sk[3], acct.in_flight, acct.last_used_at or 0.0, acct.uid)
+
+    def _sync_core_slots_locked(self, slot_key, global_eligible, now, spark=False):
+        by_uid = {a.uid: a for a in global_eligible if a.uid}
+        size = int(self._core_size or 0)
+        if size <= 0:
+            return [], set()
+        prev_uids = list(self._core_slots.get(slot_key, ()))
+        had_prev = bool(prev_uids)
+        prev_set = set(prev_uids)
+
+        specs = {uid: self._core_account_spec(acct, now=now, spark=spark) for uid, acct in by_uid.items()}
+        standby_specs = sorted(
+            (specs[uid] for uid in by_uid if uid not in prev_set),
+            key=lambda s: s["sort_key"],
+        )
+
+        all_uids = list(dict.fromkeys(prev_uids + [s["uid"] for s in standby_specs]))
+        counts = self.affinity.primary_counts(all_uids, now=now) if all_uids else {}
+        budget = getattr(self._core_budget, "remaining", None)
+        fill_limit = budget[0] if (had_prev and budget is not None) else None
+        max_rotations = 0 if (budget is not None and budget[0] <= 0) else 1
+        allow_rotate = wb_accounts.core_idle_rotate_enabled()
+        min_diff, min_ratio = wb_accounts.core_rotate_thresholds()
+
+        kept, draining, events, gap_filled, rotated_count = wb_accounts.reconcile_core_working_set(
+            prev_uids,
+            by_uid,
+            standby_specs,
+            spec_fn=lambda u: specs[u],
+            idle_fn=lambda u: counts.get(u, 0) == 0 and by_uid[u].in_flight == 0,
+            has_lease_fn=lambda u: counts.get(u, 0) > 0 or by_uid[u].in_flight > 0,
+            size=size,
+            fill_limit=fill_limit,
+            allow_rotate=allow_rotate,
+            min_pro_slots=0,
+            max_rotations=max_rotations,
+            min_diff=min_diff,
+            min_ratio=min_ratio,
+        )
+        if had_prev and budget is not None and (gap_filled + rotated_count) > 0:
+            budget[0] = max(0, budget[0] - gap_filled - rotated_count)
+
+        if kept:
+            self._core_slots[slot_key] = list(kept)
+        else:
+            self._core_slots.pop(slot_key, None)
+        self._core_draining[slot_key] = set(draining)
+        if kept != prev_uids:
+            self._core_dirty = True
+
+        for kind, detail in events:
+            if kind == "drop_unhealthy":
+                self._append_core_event_locked("drop_unhealthy", detail)
+            else:
+                if kind == "rotate_idle" or (kind == "promote_fill" and had_prev):
+                    self._core_promotions += 1
+                    self._core_dirty = True
+                self._append_core_event_locked(kind, detail)
+        return kept, set(draining)
+
+    def _plan_and_commit_core(self, candidate_accts, session_key, max_sessions,
+                              inflight_keys, now, allow_evict, try_acquire,
+                              release_on_mismatch):
+        local = list(candidate_accts)
+        while local:
+            uid, will_evict = self.affinity.plan_core_slot(
+                session_key, [a.uid for a in local],
+                max_sessions=max_sessions, inflight_keys=inflight_keys,
+                allow_evict=allow_evict, now=now)
+            if not uid:
+                return None, None
+            if not allow_evict and will_evict:
+                return None, None
+            acct = next((a for a in local if a.uid == uid), None)
+            if acct is None:
+                return None, None
+            if not try_acquire(acct):
+                local = [a for a in local if a.uid != uid]
+                continue
+            real_uid, evicted = self.affinity.acquire_core_slot(
+                session_key, [a.uid for a in local],
+                max_sessions=max_sessions, inflight_keys=inflight_keys,
+                allow_evict=allow_evict, now=now)
+            if real_uid == acct.uid:
+                return acct, evicted
+            release_on_mismatch(acct)
+            if real_uid:
+                real_acct = next((a for a in local if a.uid == real_uid), None)
+                if real_acct is not None and try_acquire(real_acct):
+                    return real_acct, evicted
+                self.affinity.demote(session_key, real_uid)
+                local = [a for a in local if a.uid not in (uid, real_uid)]
+            else:
+                local = [a for a in local if a.uid != uid]
+        return None, None
+
+    def _has_busy_candidate(self, accounts, model, exclude, allowed_accounts,
+                            max_conc, reserve, spark, now):
+        return any(
+            a.uid not in exclude
+            and (allowed_accounts is None or a.uid in allowed_accounts)
+            and a.healthy(now)
+            and not a.is_model_cooling(model, now)
+            and not self._reserve_blocked(a, spark=spark, reserve=reserve)
+            and a.in_flight >= max_conc
+            for a in accounts
+        )
+
+    def _pick_core_locked(self, accounts, model, max_conc, reserve, spark,
+                          session_key, exclude, allowed_accounts,
+                          inflight_keys, now):
+        def _try_acquire(acct):
+            if acct.in_flight < max_conc:
+                acct.in_flight += 1
+                return True
+            return False
+
+        def _release_unused(acct):
+            if acct.in_flight > 0:
+                acct.in_flight -= 1
+
+        global_base = [
+            a for a in accounts
+            if a.healthy(now) and not self._reserve_blocked(a, spark=spark, reserve=reserve)
+        ]
+        if not global_base:
+            return None, False
+
+        slot_key = ("astudio", "", "")
+        core_uids, draining_set = self._sync_core_slots_locked(
+            slot_key, global_base, now, spark=spark)
+
+        eligible = [
+            a for a in global_base
+            if a.uid not in exclude
+            and not a.is_model_cooling(model, now)
+            and (allowed_accounts is None or a.uid in allowed_accounts)
+        ]
+        if not eligible:
+            return None, False
+        eligible_by_uid = {a.uid: a for a in eligible}
+        max_sessions = int(self._core_max_sessions or 0)
+        sort_fn = lambda a: self._credit_sort_key(a, now=now, spark=spark)
+
+        # 0. 老会话续约检查（无副作用 peek，避免临时键延长 draining TTL）
+        if session_key:
+            existing_uid = self.affinity.peek(session_key)
+            if existing_uid and existing_uid in eligible_by_uid:
+                if existing_uid not in draining_set or not wb_accounts.is_ephemeral_affinity_key(session_key):
+                    self.affinity.get(session_key)
+                    acct = eligible_by_uid[existing_uid]
+                    if not _try_acquire(acct):
+                        return None, True
+                    return acct, False
+
+        scoped_core = [u for u in core_uids if u in eligible_by_uid]
+        if allowed_accounts is not None and not scoped_core:
+            runnable = sorted(
+                (a for a in eligible if a.in_flight < max_conc),
+                key=sort_fn,
+            )
+            if not session_key:
+                for cand in runnable:
+                    if _try_acquire(cand):
+                        return cand, False
+                return None, self._has_busy_candidate(
+                    accounts, model, exclude, allowed_accounts, max_conc, reserve, spark, now)
+            acct, evicted = self._plan_and_commit_core(
+                runnable, session_key, max_sessions, inflight_keys, now,
+                allow_evict=True, try_acquire=_try_acquire,
+                release_on_mismatch=_release_unused)
+            if acct is not None:
+                if evicted:
+                    ev_uid = evicted[1] if isinstance(evicted, (list, tuple)) and len(evicted) >= 2 else evicted
+                    self._core_evictions += 1
+                    self._core_dirty = True
+                    self._append_core_event_locked("evict", "%s" % str(ev_uid)[:8])
+                return acct, False
+            if runnable:
+                counts = self.affinity.primary_counts([a.uid for a in runnable], now=now)
+                ordered = sorted(
+                    runnable,
+                    key=lambda a: (counts.get(a.uid, 0), a.in_flight, sort_fn(a)),
+                )
+                for chosen in ordered:
+                    if _try_acquire(chosen):
+                        self.affinity.bind(session_key, chosen.uid)
+                        return chosen, False
+            return None, self._has_busy_candidate(
+                accounts, model, exclude, allowed_accounts, max_conc, reserve, spark, now)
+
+        core_set = set(core_uids)
+        runnable_core_accts = [
+            eligible_by_uid[u] for u in scoped_core
+            if eligible_by_uid[u].in_flight < max_conc
+        ]
+        runnable_active = [a for a in runnable_core_accts if a.uid not in draining_set]
+        runnable_draining = [a for a in runnable_core_accts if a.uid in draining_set]
+        if runnable_active:
+            c_pos = self._core_cursor % len(runnable_active)
+            rotated_active = runnable_active[c_pos:] + runnable_active[:c_pos]
+        else:
+            rotated_active = []
+        if runnable_draining:
+            d_pos = self._core_cursor % len(runnable_draining)
+            rotated_draining = runnable_draining[d_pos:] + runnable_draining[:d_pos]
+        else:
+            rotated_draining = []
+        standbys = sorted(
+            (a for a in eligible if a.uid not in core_set and a.in_flight < max_conc),
+            key=sort_fn,
+        )
+
+        if not session_key:
+            pool_no_key = rotated_active or rotated_draining
+            rank_idx = {a.uid: idx for idx, a in enumerate(pool_no_key)}
+            ordered_no_key = sorted(
+                pool_no_key,
+                key=lambda a: (a.in_flight, rank_idx.get(a.uid, 0), a.uid),
+            ) + standbys
+            for cand in ordered_no_key:
+                if _try_acquire(cand):
+                    if cand.uid in rank_idx and rotated_active:
+                        self._core_cursor = (self._core_cursor + 1) % max(1, len(runnable_active))
+                    return cand, False
+            return None, self._has_busy_candidate(
+                accounts, model, exclude, allowed_accounts, max_conc, reserve, spark, now)
+
+        # Level 1: active_core 均摊占槽（未满 max_sessions）
+        if rotated_active:
+            acct, _ = self._plan_and_commit_core(
+                rotated_active, session_key, max_sessions, inflight_keys,
+                now, allow_evict=False, try_acquire=_try_acquire,
+                release_on_mismatch=_release_unused)
+            if acct is not None:
+                self._core_cursor = (self._core_cursor + 1) % max(1, len(runnable_active))
+                return acct, False
+
+        # Level 2: 复用 draining_core 保护单号缓存与出口一致性
+        if rotated_draining:
+            acct, _ = self._plan_and_commit_core(
+                rotated_draining, session_key, max_sessions, inflight_keys,
+                now, allow_evict=False, try_acquire=_try_acquire,
+                release_on_mismatch=_release_unused)
+            if acct is not None:
+                return acct, False
+
+        # 若核心号尚有会话余量但瞬时并发满，排队等待而非盲目扩容
+        if scoped_core:
+            core_counts = (
+                self.affinity.primary_counts(scoped_core, now=now)
+                if max_sessions > 0 else {}
+            )
+            if any(
+                eligible_by_uid[u].in_flight >= max_conc
+                and (max_sessions <= 0 or core_counts.get(u, 0) < max_sessions)
+                for u in scoped_core
+            ):
+                return None, True
+
+        # Level 3: 受控扩容备用号（受 promotion_budget 约束）
+        budget = getattr(self._core_budget, "remaining", None)
+        if budget is None or budget[0] > 0:
+            for extra in standbys:
+                planned_uid, will_evict = self.affinity.plan_core_slot(
+                    session_key, [extra.uid], max_sessions=max_sessions,
+                    inflight_keys=inflight_keys, allow_evict=False, now=now)
+                if planned_uid != extra.uid or will_evict:
+                    continue
+                if not _try_acquire(extra):
+                    continue
+                chosen_uid, _ = self.affinity.acquire_core_slot(
+                    session_key, [extra.uid], max_sessions=max_sessions,
+                    inflight_keys=inflight_keys, allow_evict=False, now=now)
+                if chosen_uid != extra.uid:
+                    _release_unused(extra)
+                    continue
+                rem = extra.known_remain(spark=spark)
+                cur = list(self._core_slots.get(slot_key, ()))
+                if extra.uid not in cur:
+                    cur.append(extra.uid)
+                    self._core_slots[slot_key] = cur
+                    self._core_promotions += 1
+                    self._core_dirty = True
+                    self._append_core_event_locked(
+                        "scale_out",
+                        "%s (remain=%s)" % (extra.uid[:8], "-" if rem is None else round(rem, 2)))
+                if budget is not None:
+                    budget[0] = max(0, budget[0] - 1)
+                return extra, False
+
+        # Level 4a: 核心内驱逐最早到期非在飞租约
+        evict_pool = rotated_active + rotated_draining
+        if evict_pool:
+            acct, evicted = self._plan_and_commit_core(
+                evict_pool, session_key, max_sessions, inflight_keys,
+                now, allow_evict=True, try_acquire=_try_acquire,
+                release_on_mismatch=_release_unused)
+            if acct is not None:
+                if evicted:
+                    ev_uid = evicted[1] if isinstance(evicted, (list, tuple)) and len(evicted) >= 2 else evicted
+                    self._core_evictions += 1
+                    self._core_dirty = True
+                    self._append_core_event_locked("evict", "%s" % str(ev_uid)[:8])
+                if runnable_active:
+                    self._core_cursor = (self._core_cursor + 1) % max(1, len(runnable_active))
+                return acct, False
+
+        # Level 4b: 全在飞兜底
+        runnable_all = rotated_active + rotated_draining + standbys
+        if runnable_all:
+            counts = self.affinity.primary_counts([a.uid for a in runnable_all], now=now)
+            ordered = sorted(
+                runnable_all,
+                key=lambda a: (counts.get(a.uid, 0), a.in_flight, sort_fn(a)),
+            )
+            for chosen in ordered:
+                if _try_acquire(chosen):
+                    self.affinity.bind(session_key, chosen.uid)
+                    return chosen, False
+        return None, self._has_busy_candidate(
+            accounts, model, exclude, allowed_accounts, max_conc, reserve, spark, now)
+
+    def _pick_legacy_locked(self, accounts, model, max_conc, reserve, spark,
+                            session_key, exclude, allowed_accounts, now):
+        if session_key:
+            uid = self.affinity.get(session_key)
+            if uid and uid not in exclude and (allowed_accounts is None or uid in allowed_accounts):
+                acct = self._by_uid.get(uid)
+                if (acct is not None and acct.healthy(now)
+                        and not acct.is_model_cooling(model, now)
+                        and not self._reserve_blocked(acct, spark=spark, reserve=reserve)):
+                    if acct.in_flight < max_conc:
+                        acct.in_flight += 1
+                        return acct, False
+                    return None, True
+
+        eligible = [
+            a for a in accounts
+            if a.uid not in exclude
+            and (allowed_accounts is None or a.uid in allowed_accounts)
+            and a.healthy(now)
+            and not a.is_model_cooling(model, now)
+            and not self._reserve_blocked(a, spark=spark, reserve=reserve)
+            and a.in_flight < max_conc
+        ]
+        if eligible:
+            eligible.sort(key=lambda a: (a.in_flight, self._credit_sort_key(a, now=now, spark=spark)))
+            chosen = eligible[0]
+            chosen.in_flight += 1
+            if session_key:
+                self.affinity.bind(session_key, chosen.uid)
+            return chosen, False
+        return None, self._has_busy_candidate(
+            accounts, model, exclude, allowed_accounts, max_conc, reserve, spark, now)
+
+    def acquire(self, cfg, model=None, session_key=None, exclude_uids=None,
+                allowed_accounts=None, inflight_keys=None):
         exclude = set(exclude_uids or ())
         allowed = set(allowed_accounts) if allowed_accounts else None
         max_conc = int(cfg.get("max_concurrent") or 5)
         reserve = float(cfg.get("reserve_points") or 0.0)
         wait_limit = float(cfg.get("busy_wait_seconds") or BUSY_WAIT_SECONDS)
         spark = _is_spark_model(model)
-        ttl_sec = int(cfg.get("core_session_ttl_minutes") or CORE_SESSION_TTL_DEFAULT) * 60
+        self.apply_core_pool(config=cfg)
         deadline = time.monotonic() + wait_limit
 
         while True:
             now = time.time()
-            busy_exists = False
+            inflight_set = inflight_keys() if callable(inflight_keys) else inflight_keys
             with self._lock:
                 self._resolve_proxy_urls_locked()
-                # 清理过期会话亲和
-                for sk in list(self._sessions.keys()):
-                    if now - self._sessions[sk][1] > ttl_sec:
-                        self._sessions.pop(sk, None)
-
-                eligible = []
-                for a in self.accounts:
-                    if a.disabled or a.uid in exclude:
-                        continue
-                    if allowed is not None and a.uid not in allowed:
-                        continue
-                    if not a.jwt and not (a.sso_session_id or a.token):
-                        continue
-                    if a.is_model_cooling(model, now):
-                        continue
-                    pts = a.available_points(spark=spark)
-                    if pts is not None and pts <= reserve:
-                        continue
-                    if a.in_flight >= max_conc:
-                        busy_exists = True
-                        continue
-                    eligible.append(a)
-
-                if eligible:
-                    chosen = None
-                    if session_key and session_key in self._sessions:
-                        sticky_uid = self._sessions[session_key][0]
-                        for a in eligible:
-                            if a.uid == sticky_uid:
-                                chosen = a
-                                break
-                    if chosen is None:
-                        # 负载最小 -> 即将过期优先 -> 轮询打散
-                        self._rr = (self._rr + 1) % max(1, len(eligible))
-                        eligible.sort(key=lambda a: (
-                            a.in_flight,
-                            a.next_expire_ts() if a.next_expire_ts() > 0 else 9e12,
-                            a.last_used_at,
-                        ))
-                        chosen = eligible[0]
-
-                    chosen.in_flight += 1
+                accounts = list(self.accounts)
+                if int(self._core_size or 0) > 0:
+                    chosen, busy_exists = self._pick_core_locked(
+                        accounts, model, max_conc, reserve, spark,
+                        session_key, exclude, allowed, inflight_set, now)
+                else:
+                    chosen, busy_exists = self._pick_legacy_locked(
+                        accounts, model, max_conc, reserve, spark,
+                        session_key, exclude, allowed, now)
+                if chosen is not None:
                     chosen.last_used_at = now
-                    if session_key:
-                        self._sessions[session_key] = (chosen.uid, now)
-                        self._sessions.move_to_end(session_key)
-                        while len(self._sessions) > 4096:
-                            self._sessions.popitem(last=False)
-                        self._core_dirty = True
                     return chosen
 
             if not busy_exists or time.monotonic() >= deadline:
@@ -1516,6 +1981,7 @@ class AStudioPool:
             if disable:
                 acct.disabled = True
                 acct.disabled_reason = acct.last_error
+                self._prune_core_uid_locked(acct.uid, reason="disabled")
             elif model:
                 acct.model_cooldowns[str(model)] = max(
                     acct.model_cooldowns.get(str(model), 0.0), now + float(cooldown)
@@ -1524,61 +1990,171 @@ class AStudioPool:
                 acct.consec_errors += 1
                 dur = float(cooldown) * (2 if acct.consec_errors >= ERR_THRESHOLD else 1)
                 acct.cool_until = max(acct.cool_until, now + dur)
+                self._prune_core_uid_locked(acct.uid, reason="cooling")
         self.save_state()
 
+    def ensure_core_slots_for_view(self, now=None):
+        """在概览展示前确保核心工作集已初始化，面板无需等首条请求即可看到核心标识。"""
+        t = time.time() if now is None else float(now)
+        with self._lock:
+            if int(self._core_size or 0) <= 0:
+                return
+            slot_key = ("astudio", "", "")
+            if self._core_slots.get(slot_key):
+                return
+            global_base = [
+                a for a in self.accounts
+                if a.healthy(t) and not self._reserve_blocked(a, spark=False)
+            ]
+            if global_base:
+                self._sync_core_slots_locked(slot_key, global_base, t, spark=False)
+
     def core_pool_status(self):
-        cfg = load_config(self.accounts_dir)
         now = time.time()
         with self._lock:
+            size = int(self._core_size or 0)
+            max_sessions = int(self._core_max_sessions or 0)
+            ttl_min = max(1, int((self._core_ttl_seconds or 1800) // 60))
+            reserve = float(self._reserve_points or 0.0)
+            slots_copy = {k: list(v) for k, v in self._core_slots.items() if v}
+            draining_copy = {k: set(v) for k, v in self._core_draining.items() if v}
+            by_uid = {a.uid: a for a in self.accounts if a.uid}
             total = len(self.accounts)
             enabled = sum(1 for a in self.accounts if not a.disabled)
             cooling = sum(1 for a in self.accounts if not a.disabled and a.cool_until > now)
             in_flight = sum(int(a.in_flight) for a in self.accounts)
-            return {
-                "enabled": bool(cfg.get("enabled")),
-                "size": int(cfg.get("core_pool_size") or CORE_POOL_SIZE_DEFAULT),
-                "total": total,
-                "ready": max(0, enabled - cooling),
-                "cooling": cooling,
-                "in_flight": in_flight,
-                "sessions": len(self._sessions),
-            }
+            promotions = int(self._core_promotions or 0)
+            evictions = int(self._core_evictions or 0)
+            events = list(self._core_drops)
+        all_uids = list(dict.fromkeys(u for uids in slots_copy.values() for u in uids))
+        counts = self.affinity.primary_counts(all_uids, now=now) if all_uids else {}
+        expiries = self.affinity.soonest_expiries(all_uids, now=now) if all_uids else {}
+        draining_all = sorted({u for dset in draining_copy.values() for u in dset if u in all_uids})
+        models = {}
+        for slot_key, uids in slots_copy.items():
+            label = slot_key[2] if len(slot_key) >= 3 and slot_key[2] else "default"
+            dset = draining_copy.get(slot_key, ())
+            models[label] = [
+                {
+                    "uid": uid,
+                    "remain": by_uid[uid].known_remain() if uid in by_uid else None,
+                    "sessions": counts.get(uid, 0),
+                    "max_sessions": max_sessions,
+                    "active_concurrent": by_uid[uid].in_flight if uid in by_uid else 0,
+                    "draining": uid in dset,
+                    "soonest_ttl_sec": expiries.get(uid),
+                }
+                for uid in uids
+            ]
+        total_sessions = sum(int(v) for v in counts.values())
+        return {
+            "enabled": size > 0,
+            "core_pool_size": size,
+            "core_max_sessions": max_sessions,
+            "core_session_ttl_minutes": ttl_min,
+            "reserve_points": reserve,
+            "promotions": promotions,
+            "evictions": evictions,
+            "draining_uids": draining_all,
+            "models": models,
+            "recent_events": events,
+            # 兼容既有字段
+            "size": size,
+            "total": total,
+            "ready": max(0, enabled - cooling),
+            "cooling": cooling,
+            "in_flight": in_flight,
+            "sessions": total_sessions,
+        }
 
     def mark_core_state_dirty(self):
         with self._lock:
             self._core_dirty = True
+        self.affinity.mark_dirty()
 
     def export_core_state(self, force=False):
         with self._lock:
-            if not force and not self._core_dirty:
-                return None
+            core_dirty = bool(self._core_dirty)
+            slots = [
+                [list(k) if isinstance(k, tuple) else k, list(v)]
+                for k, v in self._core_slots.items() if v
+            ]
+            cursor = int(self._core_cursor or 0)
+            promotions = int(self._core_promotions or 0)
+            evictions = int(self._core_evictions or 0)
+        bindings = self.affinity.export_state(force=(force or core_dirty))
+        if bindings is None and not force and not core_dirty:
+            return None
+        if bindings is None:
+            bindings = self.affinity.export_state(force=True) or {}
+        with self._lock:
             self._core_dirty = False
-            bindings = {
-                k: {"uid": v[0], "ts": v[1]}
-                for k, v in list(self._sessions.items())[-512:]
-            }
-            return {
-                "version": 1,
-                "saved_at": round(time.time(), 2),
-                "core_slots": list(self._core_uids),
-                "bindings": bindings,
-            }
+        return {
+            "version": 1,
+            "saved_at": round(time.time(), 2),
+            "core_promotions": promotions,
+            "core_evictions": evictions,
+            "core_slots": slots,
+            "core_cursor": cursor,
+            "bindings": bindings,
+        }
 
-    def restore_core_state(self, state):
-        if not isinstance(state, dict):
-            return {"restored_bindings": 0, "restored_slots": 0}
-        raw_bindings = state.get("bindings")
-        count = 0
-        if isinstance(raw_bindings, dict):
-            with self._lock:
-                for k, v in raw_bindings.items():
-                    if isinstance(v, dict) and v.get("uid") and self._by_uid.get(str(v["uid"])) is not None:
-                        self._sessions[str(k)] = (str(v["uid"]), float(v.get("ts") or time.time()))
-                        count += 1
-                    elif isinstance(v, (list, tuple)) and len(v) >= 2 and self._by_uid.get(str(v[0])) is not None:
-                        self._sessions[str(k)] = (str(v[0]), float(v[1]))
-                        count += 1
-        return {"restored_bindings": count, "restored_slots": 0}
+    def restore_core_state(self, snapshot):
+        if not isinstance(snapshot, dict):
+            return {"restored_slots": 0, "restored_bindings": 0}
+        now = time.time()
+        with self._lock:
+            valid_map = {
+                a.uid: a for a in self.accounts
+                if a.uid and not a.disabled
+            }
+            valid_uids = set(valid_map.keys())
+        raw_bindings = snapshot.get("bindings")
+        restored_bindings = 0
+        if isinstance(raw_bindings, dict) and raw_bindings:
+            # 兼容 SessionAffinity 原生格式与早期 {"uid": ..., "ts": ...} 过渡格式
+            sample = next(iter(raw_bindings.values()))
+            if isinstance(sample, dict) and "uid" in sample and "uids" not in sample:
+                for sk, item in raw_bindings.items():
+                    if isinstance(item, dict) and item.get("uid") in valid_uids:
+                        self.affinity.bind(str(sk), str(item["uid"]))
+                        restored_bindings += 1
+            else:
+                restored_bindings = self.affinity.import_state(
+                    raw_bindings, valid_uids=valid_uids)
+        restored_slots = 0
+        raw_slots = snapshot.get("core_slots") or []
+        with self._lock:
+            size = int(self._core_size or 0)
+            if size > 0 and isinstance(raw_slots, list) and raw_slots:
+                if isinstance(raw_slots[0], str):
+                    cleaned = [u for u in raw_slots if u in valid_uids][:size]
+                    if cleaned and ("astudio", "", "") not in self._core_slots:
+                        self._core_slots[("astudio", "", "")] = cleaned
+                        restored_slots += 1
+                else:
+                    merged = wb_accounts.merge_legacy_core_slots(
+                        raw_slots,
+                        base_key_fn=lambda _kp: ("astudio", "", ""),
+                        valid_uids=valid_uids,
+                        affinity=self.affinity,
+                        size=size,
+                        priority_key_fn=lambda u: self._core_account_spec(valid_map[u], now=now)["sort_key"],
+                    )
+                    for base_key, ordered in merged.items():
+                        if ordered and base_key not in self._core_slots:
+                            self._core_slots[base_key] = ordered
+                            restored_slots += 1
+            if "core_cursor" in snapshot:
+                try:
+                    self._core_cursor = int(snapshot["core_cursor"] or 0)
+                except (TypeError, ValueError):
+                    pass
+            if self._core_promotions == 0 and isinstance(snapshot.get("core_promotions"), int):
+                self._core_promotions = max(0, snapshot["core_promotions"])
+            if self._core_evictions == 0 and isinstance(snapshot.get("core_evictions"), int):
+                self._core_evictions = max(0, snapshot["core_evictions"])
+        return {"restored_slots": restored_slots, "restored_bindings": restored_bindings}
 
 
 _POOLS_LOCK = threading.Lock()
@@ -2010,115 +2586,117 @@ def open_chat(cfg, chat_body, session_key=None, allowed_accounts=None, inflight_
     max_attempts = min(MAX_OPEN_ATTEMPTS, max(1, len(pool.accounts)))
     deadline = time.monotonic() + float(OPEN_BUDGET_SECONDS)
 
-    for attempt in range(max_attempts):
-        remaining = deadline - time.monotonic()
-        if attempt > 0 and remaining < 5.0:
-            break
-        attempt_timeout = min(float(FIRST_BYTE_TIMEOUT), max(5.0, remaining))
-        acct = pool.acquire(
-            cfg, model=upstream_model, session_key=session_key,
-            exclude_uids=tried, allowed_accounts=allowed_accounts,
-        )
-        tried.add(acct.uid)
-        stream = None
-        scope = AStudioIDVault.scope(acct.uid, upstream_model)
-        used_real_ids = []
-        try:
-            ensure_fresh_jwt(acct, cfg, force=False)
-            if history_cids:
-                missing = pool.vault.missing_count(scope, history_cids)
-                if missing > 0 and (deadline - time.monotonic()) > 15.0:
-                    _prime_call_ids(acct, cfg, upstream_model, pool.vault, missing)
-
-            def _make_req(fold_limit=0):
-                used_real_ids.clear()
-                def _rw(cid):
-                    rid = pool.vault.assign(scope, cid)
-                    used_real_ids.append(rid)
-                    return rid
-                return chat_to_responses_body(
-                    chat_body, upstream_model, rewrite_call_id=_rw, max_tool_calls=fold_limit
-                )
-
-            def _open_and_preflight(req_payload, tout):
-                try:
-                    raw_r = _open_responses_http(acct, cfg, req_payload, timeout=tout)
-                except AStudioAuthError:
-                    ensure_fresh_jwt(acct, cfg, force=True)
-                    raw_r = _open_responses_http(acct, cfg, req_payload, timeout=tout)
-                st = AStudioStream(raw_r, upstream_model, acct, pool, requested_model=requested_model)
-                st.preflight()
-                return st
-
-            req_body = _make_req(fold_limit=0)
+    with pool.promotion_budget(2):
+        for attempt in range(max_attempts):
+            remaining = deadline - time.monotonic()
+            if attempt > 0 and remaining < 5.0:
+                break
+            attempt_timeout = min(float(FIRST_BYTE_TIMEOUT), max(5.0, remaining))
+            acct = pool.acquire(
+                cfg, model=upstream_model, session_key=session_key,
+                exclude_uids=tried, allowed_accounts=allowed_accounts,
+                inflight_keys=inflight_keys,
+            )
+            tried.add(acct.uid)
+            stream = None
+            scope = AStudioIDVault.scope(acct.uid, upstream_model)
+            used_real_ids = []
             try:
-                stream = _open_and_preflight(req_body, attempt_timeout)
-            except AStudioBadRequest as bre:
-                # 仅当上游真报 invalid_prompt 且含工具历史时：先剔失效 id 领新 id；
-                # 若调用数量超 MAX_TOOL_CALLS 则顺带启用固定分批折叠兜底重试一次。
-                if history_cids and _is_invalid_prompt_error(400, bre.code, str(bre)) and (deadline - time.monotonic()) > 12.0:
-                    if stream is not None:
-                        try:
-                            stream.raw.close()
-                        except Exception:
-                            pass
-                        stream = None
-                    pool.vault.invalidate(scope, used_real_ids)
-                    primed = _prime_call_ids(acct, cfg, upstream_model, pool.vault, 1)
-                    fold_fallback = MAX_TOOL_CALLS if len(history_cids) > MAX_TOOL_CALLS else 0
-                    if primed > 0 or fold_fallback > 0:
-                        req_body2 = _make_req(fold_limit=fold_fallback)
-                        stream = _open_and_preflight(
-                            req_body2,
-                            min(float(FIRST_BYTE_TIMEOUT), max(5.0, deadline - time.monotonic())),
-                        )
-                        if used_real_ids and primed > 0:
-                            pool.vault.rebind(scope, history_cids, used_real_ids[-1])
+                ensure_fresh_jwt(acct, cfg, force=False)
+                if history_cids:
+                    missing = pool.vault.missing_count(scope, history_cids)
+                    if missing > 0 and (deadline - time.monotonic()) > 15.0:
+                        _prime_call_ids(acct, cfg, upstream_model, pool.vault, missing)
+
+                def _make_req(fold_limit=0):
+                    used_real_ids.clear()
+                    def _rw(cid):
+                        rid = pool.vault.assign(scope, cid)
+                        used_real_ids.append(rid)
+                        return rid
+                    return chat_to_responses_body(
+                        chat_body, upstream_model, rewrite_call_id=_rw, max_tool_calls=fold_limit
+                    )
+
+                def _open_and_preflight(req_payload, tout):
+                    try:
+                        raw_r = _open_responses_http(acct, cfg, req_payload, timeout=tout)
+                    except AStudioAuthError:
+                        ensure_fresh_jwt(acct, cfg, force=True)
+                        raw_r = _open_responses_http(acct, cfg, req_payload, timeout=tout)
+                    st = AStudioStream(raw_r, upstream_model, acct, pool, requested_model=requested_model)
+                    st.preflight()
+                    return st
+
+                req_body = _make_req(fold_limit=0)
+                try:
+                    stream = _open_and_preflight(req_body, attempt_timeout)
+                except AStudioBadRequest as bre:
+                    # 仅当上游真报 invalid_prompt 且含工具历史时：先剔失效 id 领新 id；
+                    # 若调用数量超 MAX_TOOL_CALLS 则顺带启用固定分批折叠兜底重试一次。
+                    if history_cids and _is_invalid_prompt_error(400, bre.code, str(bre)) and (deadline - time.monotonic()) > 12.0:
+                        if stream is not None:
+                            try:
+                                stream.raw.close()
+                            except Exception:
+                                pass
+                            stream = None
+                        pool.vault.invalidate(scope, used_real_ids)
+                        primed = _prime_call_ids(acct, cfg, upstream_model, pool.vault, 1)
+                        fold_fallback = MAX_TOOL_CALLS if len(history_cids) > MAX_TOOL_CALLS else 0
+                        if primed > 0 or fold_fallback > 0:
+                            req_body2 = _make_req(fold_limit=fold_fallback)
+                            stream = _open_and_preflight(
+                                req_body2,
+                                min(float(FIRST_BYTE_TIMEOUT), max(5.0, deadline - time.monotonic())),
+                            )
+                            if used_real_ids and primed > 0:
+                                pool.vault.rebind(scope, history_cids, used_real_ids[-1])
+                        else:
+                            raise
                     else:
                         raise
+
+                _set_response_timeout(stream.raw, CHAT_TIMEOUT)
+                pool.note_success(acct)
+                return stream, acct, upstream_model
+
+            except AStudioBadRequest as exc:
+                if stream is not None:
+                    stream.close()
                 else:
-                    raise
-
-            _set_response_timeout(stream.raw, CHAT_TIMEOUT)
-            pool.note_success(acct)
-            return stream, acct, upstream_model
-
-        except AStudioBadRequest as exc:
-            if stream is not None:
-                stream.close()
-            else:
-                pool.release(acct)
-            raise
-        except AStudioAuthError as exc:
-            if stream is not None:
-                stream.close()
-            else:
-                pool.release(acct)
-            pool.note_failure(acct, str(exc), cooldown=COOLDOWN_AUTH)
-            last_exc = exc
-        except AStudioError as exc:
-            if stream is not None:
-                stream.close()
-            else:
-                pool.release(acct)
-            if exc.code == "CREDIT_EXHAUSTED":
-                pool.note_failure(acct, str(exc), cooldown=COOLDOWN_CREDIT)
-            elif _is_entitlement_error(exc.status, exc.code, str(exc)):
-                pool.note_failure(acct, str(exc), cooldown=COOLDOWN_ENTITLEMENT, model=upstream_model)
-            elif exc.status == 429:
-                pool.note_failure(acct, str(exc), cooldown=COOLDOWN_RATE, model=upstream_model)
-            elif _is_server_overload_error(exc):
+                    pool.release(acct)
+                raise
+            except AStudioAuthError as exc:
+                if stream is not None:
+                    stream.close()
+                else:
+                    pool.release(acct)
+                pool.note_failure(acct, str(exc), cooldown=COOLDOWN_AUTH)
+                last_exc = exc
+            except AStudioError as exc:
+                if stream is not None:
+                    stream.close()
+                else:
+                    pool.release(acct)
+                if exc.code == "CREDIT_EXHAUSTED":
+                    pool.note_failure(acct, str(exc), cooldown=COOLDOWN_CREDIT)
+                elif _is_entitlement_error(exc.status, exc.code, str(exc)):
+                    pool.note_failure(acct, str(exc), cooldown=COOLDOWN_ENTITLEMENT, model=upstream_model)
+                elif exc.status == 429:
+                    pool.note_failure(acct, str(exc), cooldown=COOLDOWN_RATE, model=upstream_model)
+                elif _is_server_overload_error(exc):
+                    pool.note_failure(acct, str(exc), cooldown=COOLDOWN_OVERLOAD, model=upstream_model)
+                else:
+                    pool.note_failure(acct, str(exc), cooldown=COOLDOWN_RATE, model=upstream_model)
+                last_exc = exc
+            except Exception as exc:
+                if stream is not None:
+                    stream.close()
+                else:
+                    pool.release(acct)
                 pool.note_failure(acct, str(exc), cooldown=COOLDOWN_OVERLOAD, model=upstream_model)
-            else:
-                pool.note_failure(acct, str(exc), cooldown=COOLDOWN_RATE, model=upstream_model)
-            last_exc = exc
-        except Exception as exc:
-            if stream is not None:
-                stream.close()
-            else:
-                pool.release(acct)
-            pool.note_failure(acct, str(exc), cooldown=COOLDOWN_OVERLOAD, model=upstream_model)
-            last_exc = AStudioUnavailable(str(exc), status=502)
+                last_exc = AStudioUnavailable(str(exc), status=502)
 
     if last_exc is not None:
         raise last_exc
@@ -2378,7 +2956,27 @@ def overview(cfg, force=False):
             return _OVERVIEW_CACHE["data"]
 
     pool = pool_for(adir, trigger_auto=False)
-    accounts = [a.to_public_dict(cfg) for a in pool.accounts]
+    pool.apply_core_pool(config=cfg)
+    pool.ensure_core_slots_for_view(now=now)
+    with pool._lock:
+        pool_accounts = list(pool.accounts)
+        core_size = int(pool._core_size or 0)
+        max_sessions = int(pool._core_max_sessions or 0)
+        ttl_min = max(1, int((pool._core_ttl_seconds or 1800) // 60))
+        core_uids = {u for uids in pool._core_slots.values() for u in uids}
+        draining_uids = {u for dset in pool._core_draining.values() for u in dset}
+    uids = [a.uid for a in pool_accounts if a.uid]
+    counts = pool.affinity.primary_counts(uids, now=now) if uids else {}
+    accounts = [
+        a.to_public_dict(
+            cfg,
+            active_sessions=int(counts.get(a.uid, 0)),
+            max_sessions=(max_sessions if core_size > 0 else 0),
+            in_core=bool(core_size > 0 and a.uid in core_uids),
+            core_draining=bool(core_size > 0 and a.uid in draining_uids),
+        )
+        for a in pool_accounts
+    ]
     total = len(accounts)
     ready = sum(1 for a in accounts if a["status"] == "ready")
     cooling = sum(1 for a in accounts if a["status"] == "cooling")
@@ -2386,6 +2984,9 @@ def overview(cfg, force=False):
     checked_in = sum(1 for a in accounts if a["checked_in_today"] and not a["disabled"])
     total_general = round(sum(float(a["general_balance"] or 0) for a in accounts if not a["disabled"]), 2)
     total_spark = round(sum(float(a["spark_balance"] or 0) for a in accounts if not a["disabled"]), 2)
+    active_sessions_total = sum(int(a["active_sessions"] or 0) for a in accounts)
+    active_concurrent_total = sum(int(a["in_flight"] or 0) for a in accounts)
+    core_in_use = sum(1 for a in accounts if a["in_core"])
     data = {
         "provider": "astudio",
         "accounts": accounts,
@@ -2398,6 +2999,12 @@ def overview(cfg, force=False):
             "total_general_points": total_general,
             "total_spark_points": total_spark,
             "max_concurrent": cfg.get("max_concurrent"),
+            "active_sessions": active_sessions_total,
+            "active_concurrent": active_concurrent_total,
+            "core_pool_size": core_size,
+            "core_max_sessions": max_sessions,
+            "core_session_ttl_minutes": ttl_min,
+            "core_in_use": core_in_use,
         },
         "models": {
             "count": len(BUILTIN_MODELS),
@@ -2485,6 +3092,8 @@ def disable(cfg, uid, reason=""):
     with acct._lock:
         acct.disabled = True
         acct.disabled_reason = str(reason or "手动停用")[:200]
+    with pool._lock:
+        pool._prune_core_uid_locked(acct.uid, reason="disabled")
     pool.save_state()
     return {"ok": True, "uid": uid}
 

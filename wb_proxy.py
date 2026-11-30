@@ -27713,7 +27713,8 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, wb_astudio.AStudioError) as exc:
                 return self._error(400, str(exc), "invalid_request_error")
             wb_astudio.invalidate_overview()
-            wb_astudio.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+            as_pool = wb_astudio.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+            as_pool.apply_core_pool(config=wb_astudio.load_config(ACCOUNTS_DIR))
             _sync_redis_ttl()
             reply["astudio"] = wb_astudio.masked_config(ACCOUNTS_DIR)
             if reconcile_astudio_realm():
@@ -32508,7 +32509,7 @@ def _bootstrap_runtime(args):
         lx_restored = (restored.get("extra_pools") or {}).get("lingxi") or {}
         lm_restored = (restored.get("extra_pools") or {}).get("loomy") or {}
         as_restored = (restored.get("extra_pools") or {}).get("astudio") or {}
-        log("redis state: key=%s restored_bindings=%d restored_slots=%d codearts_bindings=%d codearts_slots=%d lingxi_bindings=%d lingxi_slots=%d loomy_bindings=%d astudio_bindings=%d"
+        log("redis state: key=%s restored_bindings=%d restored_slots=%d codearts_bindings=%d codearts_slots=%d lingxi_bindings=%d lingxi_slots=%d loomy_bindings=%d astudio_bindings=%d astudio_slots=%d"
             % (_redis_state_key(),
                restored.get("restored_bindings", 0),
                restored.get("restored_slots", 0),
@@ -32517,7 +32518,8 @@ def _bootstrap_runtime(args):
                lx_restored.get("restored_bindings", 0),
                lx_restored.get("restored_slots", 0),
                lm_restored.get("restored_bindings", 0),
-               as_restored.get("restored_bindings", 0)))
+               as_restored.get("restored_bindings", 0),
+               as_restored.get("restored_slots", 0)))
         REDIS_SYNC.start()
         atexit.register(REDIS_SYNC.stop)
     else:

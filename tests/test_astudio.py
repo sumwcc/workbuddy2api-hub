@@ -252,6 +252,90 @@ class TestAStudio(unittest.TestCase):
         self.assertIsNot(as_sem, wb_sem)
         self.assertIn("astudio", wb_proxy._REALM_CHAT_SLOTS)
 
+    def test_core_pool_session_limit_and_scale_out(self):
+        cfg = wb_astudio.save_config(self.accounts_dir, {
+            "enabled": True,
+            "max_concurrent": 5,
+            "core_pool_size": 2,
+            "core_max_sessions": 2,
+            "core_session_ttl_minutes": 30,
+        })
+        pool = wb_astudio.pool_for(self.accounts_dir)
+        for uid, pts in (("u1", 1000), ("u2", 900), ("u3", 500)):
+            auth = wb_astudio.save_auth(self.accounts_dir, {
+                "uid": uid, "accountId": uid,
+                "modelBearerToken": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJleHAiOjE4OTAzMDEzMjV9.x",
+            })
+            pool.add(auth, initial_credits={"general_balance": pts})
+
+        # 前 4 个独立会话必须全部收敛在前 2 个核心号内（每号最多 2 个会话）
+        assigned = {}
+        for i in range(4):
+            sk = f"sess-{i}"
+            acct = pool.acquire(cfg, model="xdeepseek-flash-in", session_key=sk, inflight_keys=lambda: set())
+            assigned[sk] = acct.uid
+            pool.release(acct)
+        core_used = set(assigned.values())
+        self.assertEqual(len(core_used), 2)
+        self.assertNotIn("u3", core_used)
+
+        # 老会话 sess-0 必须粘性续约到原账号
+        again = pool.acquire(cfg, model="xdeepseek-flash-in", session_key="sess-0", inflight_keys=lambda: set())
+        self.assertEqual(again.uid, assigned["sess-0"])
+        pool.release(again)
+
+        # 第 5 个新会话触发受控扩容，把热备 u3 晋升进核心池
+        fifth = pool.acquire(cfg, model="xdeepseek-flash-in", session_key="sess-4", inflight_keys=lambda: set())
+        self.assertEqual(fifth.uid, "u3")
+        pool.release(fifth)
+
+        ov = wb_astudio.overview(cfg, force=True)
+        by_uid = {a["uid"]: a for a in ov["accounts"]}
+        self.assertEqual(by_uid["u3"]["active_sessions"], 1)
+        self.assertEqual(by_uid["u3"]["max_sessions"], 2)
+        self.assertTrue(by_uid["u3"]["in_core"])
+        self.assertEqual(ov["summary"]["active_sessions"], 5)
+        self.assertEqual(ov["summary"]["core_max_sessions"], 2)
+        self.assertEqual(ov["summary"]["core_pool_size"], 2)
+
+    def test_core_pool_export_restore_and_zero_toggle(self):
+        cfg = wb_astudio.save_config(self.accounts_dir, {
+            "enabled": True,
+            "core_pool_size": 2,
+            "core_max_sessions": 3,
+            "core_session_ttl_minutes": 45,
+        })
+        pool = wb_astudio.pool_for(self.accounts_dir)
+        for uid in ("u1", "u2", "u3"):
+            auth = wb_astudio.save_auth(self.accounts_dir, {
+                "uid": uid, "accountId": uid,
+                "modelBearerToken": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJleHAiOjE4OTAzMDEzMjV9.x",
+            })
+            pool.add(auth, initial_credits={"general_balance": 1000})
+        a1 = pool.acquire(cfg, model="xdeepseek-flash-in", session_key="s-keep")
+        pool.release(a1)
+        snap = pool.export_core_state(force=True)
+        self.assertTrue(snap["core_slots"])
+        self.assertTrue(snap["bindings"])
+
+        # 模拟重启后从 Redis 快照恢复核心槽位与会话绑定
+        wb_astudio._POOLS.clear()
+        pool2 = wb_astudio.pool_for(self.accounts_dir)
+        restored = pool2.restore_core_state(snap)
+        self.assertEqual(restored["restored_slots"], 1)
+        self.assertGreaterEqual(restored["restored_bindings"], 1)
+        self.assertEqual(pool2.affinity.peek("s-keep"), a1.uid)
+
+        # 允许把 core_pool_size 和 core_max_sessions 设为 0（关闭核心池 / 不限会话）
+        cfg_off = wb_astudio.save_config(self.accounts_dir, {
+            "core_pool_size": 0,
+            "core_max_sessions": 0,
+        })
+        self.assertEqual(cfg_off["core_pool_size"], 0)
+        self.assertEqual(cfg_off["core_max_sessions"], 0)
+        pool2.apply_core_pool(config=cfg_off)
+        self.assertFalse(pool2.core_pool_status()["enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()
