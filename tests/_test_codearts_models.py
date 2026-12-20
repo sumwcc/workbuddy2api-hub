@@ -75,7 +75,10 @@ try:
           payload)
     check("seed benefit flag",
           any(m.get("benefit") for m in payload["data"]
-              if m["id"] == "deepseek-v4-pro-0813"), payload)
+              if m["id"] == "glm-5.3-flash")
+          and not any(m["id"] in ("deepseek-v4-flash-0731", "deepseek-v4-pro-0813")
+                      for m in payload["data"]),
+          payload)
 
     # 加一个账号
     auth = {

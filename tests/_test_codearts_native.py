@@ -921,6 +921,51 @@ try:
         check("refresh code has expired maps to permanent auth error",
               got_expired is not None and getattr(got_expired, "permanent", False),
               got_expired)
+
+        # 5) 华为拒答、CloudWAF 拦截与 top_p <= 0 前置护栏
+        refusal_err = C._classify_upstream_error(
+            "", "抱歉，我无法提供关于您提问内容的建议。", status=None, account_uid="u1")
+        check("huawei refusal maps to 400 content_blocked",
+              isinstance(refusal_err, C.CodeArtsBadRequest)
+              and refusal_err.status == 400
+              and refusal_err.code == "content_blocked",
+              refusal_err)
+
+        waf_err = C._classify_upstream_error(
+            "", "<html><title>403 Forbidden</title>CloudWAF blocked</html>",
+            status=403, account_uid="u1")
+        check("cloudwaf maps to non-rotating 403 cloudwaf_blocked",
+              isinstance(waf_err, C.CodeArtsBadRequest)
+              and waf_err.status == 403
+              and waf_err.code == "cloudwaf_blocked",
+              waf_err)
+
+        got_top_p = None
+        try:
+            C.build_chat_body({"model": "GLM-5.2", "messages": [{"role": "user", "content": "hi"}], "top_p": 0}, "s1")
+        except C.CodeArtsBadRequest as exc:
+            got_top_p = exc
+        check("top_p <= 0 rejected locally with 400",
+              got_top_p is not None and got_top_p.code == "invalid_top_p",
+              got_top_p)
+
+        got_huge_top_p = None
+        try:
+            C.build_chat_body({"model": "GLM-5.2", "messages": [{"role": "user", "content": "hi"}], "top_p": 10**400}, "s1")
+        except C.CodeArtsBadRequest as exc:
+            got_huge_top_p = exc
+        check("huge integer top_p rejected with 400 without OverflowError",
+              got_huge_top_p is not None and got_huge_top_p.code == "invalid_top_p",
+              got_huge_top_p)
+
+        check("generic HTML 403 is not misclassified as cloudwaf",
+              not C._is_cloudwaf_message("", "<html><title>403 Forbidden</title></html>", status=403))
+
+        retryable_503 = C._classify_upstream_error(
+            "", "Sorry, I cannot process your request right now", status=503, account_uid="u1")
+        check("503 with refusal phrase stays retryable server error",
+              isinstance(retryable_503, C.CodeArtsServerError) and retryable_503.http_status == 503,
+              retryable_503)
     finally:
         C._opener = orig_opener
         C.refresh_token_for = orig_refresh

@@ -93,9 +93,9 @@ CHECKIN_CAMPAIGN_TYPES = ("USER_LOGIN",)
 HEADER_MAAS_TYPE = "maas_type"
 MAAS_BENEFIT = "benefit"
 
-#: 冷启动种子：首次发现前也能列出/路由福利模型。
+#: 冷启动种子：首次发现前也能列出/路由福利模型（已移除下线的 0731/0813）。
 SEED_BENEFIT_MODELS = (
-    "deepseek-v4-flash-0731", "deepseek-v4-pro-0813", "glm-5.3-flash",
+    "glm-5.3-flash",
 )
 SEED_KNOWN_MODELS = (
     "GLM-5.2", "GLM-5.2-ArkTS-SPARK", "GLM-5.1", "GLM-4.7",
@@ -3444,6 +3444,12 @@ def build_chat_body(payload, session_key=None):
         body["stop"] = [stop]
     if body.get("max_completion_tokens") is not None and body.get("max_tokens") is None:
         body["max_tokens"] = body.pop("max_completion_tokens")
+    if "top_p" in body and body["top_p"] is not None:
+        raw_top_p = body["top_p"]
+        if isinstance(raw_top_p, bool) or not isinstance(raw_top_p, (int, float)):
+            raise CodeArtsBadRequest("top_p 必须为 (0, 1] 范围内的数值", status=400, code="invalid_top_p")
+        if (isinstance(raw_top_p, float) and not math.isfinite(raw_top_p)) or raw_top_p <= 0 or raw_top_p > 1:
+            raise CodeArtsBadRequest("top_p 必须在 (0, 1] 范围内（CodeArts 不接受 top_p <= 0）", status=400, code="invalid_top_p")
     chat_id = payload.get("conversation_id")
     if not _valid_chat_id(chat_id):
         chat_id = _derive_chat_id(session_key, messages)
@@ -4075,11 +4081,42 @@ def _is_auth_gateway_message(code, message):
             or "apig.0602" in joined or "security token has expired" in joined)
 
 
-def _is_moderation_message(message):
+def _is_moderation_code_or_keyword(message):
     text = str(message or "").lower()
     return ("content_filter" in text or "moderation" in text
+            or "content_blocked" in text
             or "敏感词" in text or "安全审核" in text
             or "内容审核" in text or "违规内容" in text)
+
+
+def _is_refusal_phrase(message):
+    text = str(message or "").lower()
+    return ("抱歉，我无法提供" in text
+            or "抱歉,我无法提供" in text
+            or "抱歉我无法提供" in text
+            or "无法提供关于您提问" in text
+            or "i cannot provide advice" in text
+            or "sorry, i cannot" in text
+            or "cannot assist with" in text)
+
+
+def _is_moderation_message(message):
+    return _is_moderation_code_or_keyword(message) or _is_refusal_phrase(message)
+
+
+def _is_cloudwaf_message(code, message, status=None):
+    """识别华为云 CloudWAF / 安全策略拦截（非账号故障，不冷却不轮换）。"""
+    if status not in (None, 403, 405, 418):
+        return False
+    joined = (str(code or "") + " " + str(message or "")).lower()
+    if any(tok in joined for tok in (
+        "cloudwaf", "hwcloudwaf", "hws_waf", "blocked by waf",
+        "blocked by cloudwaf", "access denied by security policy",
+    )):
+        return True
+    if "<html" in joined and re.search(r"\bwaf\b", joined):
+        return True
+    return False
 
 
 def _is_rate_limit_message(message):
@@ -4109,6 +4146,8 @@ def _classify_upstream_error(code, message, status=None, account_uid=None):
         return CodeArtsGatewayTimeout(
             message, status=504, code=code_str or "APIG.0203",
             account_uid=account_uid)
+    if _is_cloudwaf_message(code_str, message, status=status):
+        return CodeArtsBadRequest(message, status=403, code="cloudwaf_blocked")
     if _is_auth_gateway_message(code_str, message):
         return CodeArtsAuthError(message, status=401, code=code_str or "APIG.0301",
                                  permanent=False)
@@ -4124,12 +4163,14 @@ def _classify_upstream_error(code, message, status=None, account_uid=None):
         msg_text = str(message or "").strip()
         full_msg = "%s（%s）" % (hint, msg_text) if msg_text else hint
         return CodeArtsBadRequest(full_msg, status=400, code=code_str or str(status or 400))
+    if (status in (None, 400, 403)
+            and (_is_moderation_code_or_keyword(joined) or _is_refusal_phrase(message))):
+        return CodeArtsBadRequest(message, status=400, code="content_blocked")
     if ("001001005" in joined or "001001044" in joined or "001001020" in joined
             or "request param is invalid" in joined
             or "message role cannot empty" in joined
             or "request model is not multimodal" in joined
-            or "tool function cannot empty" in joined
-            or _is_moderation_message(message)):
+            or "tool function cannot empty" in joined):
         return CodeArtsBadRequest(message, status=400, code=code_str or str(status or 400))
     if _is_concurrency_message(joined) or status == 429 or _is_rate_limit_message(joined):
         return CodeArtsUpstreamError(
@@ -4623,6 +4664,7 @@ def _client_chat(acct, body, session_key):
                     except Exception:
                         pass
                 message = _error_text(err)
+                waf_probe_text = err[:4096].decode("utf-8", "replace")
                 err_code = ""
                 try:
                     err_obj = json.loads(err.decode("utf-8", "replace"))
@@ -4630,7 +4672,9 @@ def _client_chat(acct, body, session_key):
                         err_code = str(err_obj.get("error_code") or err_obj.get("code") or "")
                 except Exception:
                     pass
-                if exc.code in (401, 403) or _is_auth_gateway_message(err_code, message):
+                is_waf = _is_cloudwaf_message(err_code, waf_probe_text, status=exc.code)
+                if (not is_waf
+                        and (exc.code in (401, 403) or _is_auth_gateway_message(err_code, message))):
                     if not auth_recovered:
                         auth_recovered = True
                         try:
@@ -4655,6 +4699,8 @@ def _client_chat(acct, body, session_key):
                         time.sleep(2.0 * concurrency_retries)
                         continue
                     raise last_error
+                if is_waf:
+                    raise CodeArtsBadRequest(message, status=403, code="cloudwaf_blocked")
                 classified = _classify_upstream_error(
                     err_code, message, status=exc.code,
                     account_uid=getattr(acct, "uid", None))

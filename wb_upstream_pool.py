@@ -43,6 +43,7 @@ import platform
 import secrets
 import socket
 import ssl
+import sys
 import subprocess
 import threading
 import time
@@ -1113,6 +1114,10 @@ class _PooledResponse(http.client.HTTPResponse):
     _released = False
     _chunked_done = False
 
+    def __init__(self, sock, debuglevel=0, method=None, url=None):
+        self._release_lock = threading.Lock()
+        http.client.HTTPResponse.__init__(self, sock, debuglevel=debuglevel, method=method, url=url)
+
     def _read_and_discard_trailer(self):
         # http.client 读到 0 长度终块后会先读 trailer、紧接着调 _close_conn()；
         # 在 _close_conn() 之前把「chunked 到自然结尾」这个事实记下来，
@@ -1132,10 +1137,17 @@ class _PooledResponse(http.client.HTTPResponse):
         return self.length == 0
 
     def _release(self):
-        """决定这条连接的归宿：还回池，或关掉。幂等，可多次调用。"""
-        if self._released:
-            return
-        self._released = True
+        """决定这条连接的归宿：还回池，或关掉。幂等、线程安全，可多次调用。"""
+        lock = getattr(self, "_release_lock", None)
+        if lock is not None:
+            with lock:
+                if self._released:
+                    return
+                self._released = True
+        else:
+            if self._released:
+                return
+            self._released = True
         pool, key, conn = self._pool, self._pool_key, self._pool_conn
         if pool is None or conn is None:
             return
@@ -1157,8 +1169,247 @@ class _PooledResponse(http.client.HTTPResponse):
         self._release()
 
 
+def _dns_cache_ttl():
+    """DNS 内存 TTL（秒），0 表示禁用缓存。默认 30s。"""
+    raw = os.environ.get("WB_DNS_CACHE_TTL", "30").strip()
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 30.0
+    if not math.isfinite(val):
+        return 30.0
+    if val <= 0:
+        return 0.0
+    return min(300.0, val)
+
+
+_DNS_STALE_GRACE_SECONDS = 120.0
+_DNS_CACHE_MAX_ENTRIES = 256
+_DNS_LOCK = threading.Lock()
+_DNS_CACHE = {}       # (host, port) -> {"addrs": [(af, socktype, proto, sockaddr), ...], "expires_at": float, "stale_until": float, "idx": int}
+_DNS_INFLIGHT = {}    # (host, port) -> threading.Event
+_DNS_GEN = {}         # (host, port) -> int (monotonic generation to prevent stale overwrite after invalidate)
+
+
+def _normalize_dns_host(host):
+    return str(host or "").strip().lower().rstrip(".")
+
+
+def _is_ip_or_local(host):
+    if not host:
+        return True
+    low = _normalize_dns_host(host)
+    if not low or low in ("localhost", "::1", "127.0.0.1"):
+        return True
+    raw = low.strip("[]")
+    if "%" in raw:
+        raw = raw.split("%", 1)[0]
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(family, raw)
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def _pick_rotated_addrs(entry):
+    addrs = entry["addrs"]
+    if not addrs:
+        return []
+    idx = entry["idx"] % len(addrs)
+    entry["idx"] = idx + 1
+    rotated = addrs[idx:] + addrs[:idx]
+    # Keep mixed address families represented within the first 3 attempts
+    v4 = [a for a in rotated if a[0] == socket.AF_INET]
+    v6 = [a for a in rotated if a[0] == socket.AF_INET6]
+    if v4 and v6:
+        mixed = []
+        for i in range(max(len(v4), len(v6))):
+            if i < len(v4):
+                mixed.append(v4[i])
+            if i < len(v6):
+                mixed.append(v6[i])
+        return mixed
+    return rotated
+
+
+def _prune_dns_cache_locked(now):
+    expired = [k for k, v in _DNS_CACHE.items() if now >= v["stale_until"]]
+    for k in expired:
+        _DNS_CACHE.pop(k, None)
+    if len(_DNS_CACHE) >= _DNS_CACHE_MAX_ENTRIES:
+        oldest = sorted(_DNS_CACHE.items(), key=lambda kv: kv[1]["expires_at"])
+        for k, _v in oldest[: len(_DNS_CACHE) - _DNS_CACHE_MAX_ENTRIES + 1]:
+            _DNS_CACHE.pop(k, None)
+
+
+def _dns_resolve(host, port, wait_timeout=3.0):
+    """带 30s TTL、singleflight 合并、容量上限、代际防覆盖与轮询的 DNS 解析。"""
+    ttl = _dns_cache_ttl()
+    if ttl <= 0 or _is_ip_or_local(host):
+        return None
+    norm_host = _normalize_dns_host(host)
+    key = (norm_host, int(port))
+    now = time.monotonic()
+    wait_evt = None
+    stale_addrs = None
+    my_gen = 0
+    with _DNS_LOCK:
+        entry = _DNS_CACHE.get(key)
+        if entry and now < entry["expires_at"] and entry["addrs"]:
+            return _pick_rotated_addrs(entry)
+        stale_addrs = _pick_rotated_addrs(entry) if (entry and now < entry["stale_until"] and entry["addrs"]) else None
+        wait_evt = _DNS_INFLIGHT.get(key)
+        if wait_evt is None:
+            wait_evt = threading.Event()
+            _DNS_INFLIGHT[key] = wait_evt
+            my_gen = _DNS_GEN.get(key, 0)
+            is_leader = True
+        else:
+            is_leader = False
+
+    if not is_leader:
+        bounded_wait = max(0.2, min(3.0, float(wait_timeout or 3.0)))
+        wait_evt.wait(timeout=bounded_wait)
+        now_after = time.monotonic()
+        with _DNS_LOCK:
+            entry = _DNS_CACHE.get(key)
+            if entry and now_after < entry["expires_at"] and entry["addrs"]:
+                return _pick_rotated_addrs(entry)
+            if entry and now_after < entry["stale_until"] and entry["addrs"]:
+                return _pick_rotated_addrs(entry)
+        return stale_addrs
+
+    try:
+        infos = socket.getaddrinfo(norm_host, port, 0, socket.SOCK_STREAM)
+        addrs = []
+        seen = set()
+        for fam, socktype, proto, _canon, sockaddr in infos:
+            rec = (fam, socktype, proto, sockaddr)
+            if sockaddr not in seen:
+                seen.add(sockaddr)
+                addrs.append(rec)
+        if not addrs:
+            return stale_addrs
+        now_done = time.monotonic()
+        with _DNS_LOCK:
+            if _DNS_GEN.get(key, 0) == my_gen:
+                _prune_dns_cache_locked(now_done)
+                _DNS_CACHE[key] = {
+                    "addrs": addrs,
+                    "expires_at": now_done + ttl,
+                    "stale_until": now_done + max(ttl, _DNS_STALE_GRACE_SECONDS),
+                    "idx": 1,
+                }
+            return _pick_rotated_addrs({"addrs": addrs, "idx": 0})
+    except OSError:
+        return stale_addrs
+    finally:
+        with _DNS_LOCK:
+            evt = _DNS_INFLIGHT.pop(key, None)
+            if evt is not None:
+                evt.set()
+
+
+def _dns_invalidate(host, port):
+    """连接/TLS 网络失败时立即剔除缓存项并推进代际号，防旧结果回写。"""
+    key = (_normalize_dns_host(host), int(port))
+    with _DNS_LOCK:
+        _DNS_GEN[key] = _DNS_GEN.get(key, 0) + 1
+        _DNS_CACHE.pop(key, None)
+
+
+def _tune_tcp_socket(sock):
+    """启用 TCP_NODELAY 与 SO_KEEPALIVE，降低跨洲小包延迟并及时感知死连接。"""
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+    except Exception:
+        pass
+
+
+def _connect_sockaddr(rec, timeout, source_address=None):
+    fam, socktype, proto, sockaddr = rec
+    sock = socket.socket(fam, socktype, proto)
+    try:
+        if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT and timeout is not None:
+            sock.settimeout(timeout)
+        if source_address:
+            sock.bind(source_address)
+        sock.connect(sockaddr)
+        _tune_tcp_socket(sock)
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise
+
+
+def _create_cached_tcp_socket(host, port, timeout, source_address=None):
+    """优先使用缓存 IP 建立 TCP 连接（共享剩余超时预算）；全失败则清缓存并新鲜重解析一次。"""
+    has_timeout = (timeout is not None and timeout is not socket._GLOBAL_DEFAULT_TIMEOUT)
+    deadline = (time.monotonic() + max(0.2, float(timeout))) if has_timeout else None
+    wait_budget = float(timeout) if has_timeout else 3.0
+    addrs = _dns_resolve(host, port, wait_timeout=wait_budget)
+    if not addrs:
+        rem_uncached = (deadline - time.monotonic()) if deadline is not None else timeout
+        if deadline is not None and rem_uncached <= 0.05:
+            raise socket.timeout("timed out")
+        sock = socket.create_connection((host, port), rem_uncached, source_address)
+        _tune_tcp_socket(sock)
+        return sock, False
+    last_exc = None
+    candidates = addrs[:3]
+    for i, rec in enumerate(candidates):
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0.05:
+                break
+            per_try = rem if i == (len(candidates) - 1) else max(0.2, rem / (len(candidates) - i))
+        else:
+            per_try = timeout
+        try:
+            return _connect_sockaddr(rec, per_try, source_address), True
+        except OSError as exc:
+            last_exc = exc
+    _dns_invalidate(host, port)
+    rem_fallback = (deadline - time.monotonic()) if deadline is not None else timeout
+    if deadline is not None and rem_fallback <= 0.1:
+        if last_exc is not None:
+            raise last_exc
+        raise socket.timeout("timed out")
+    # Single fresh uncached resolution fallback after cache eviction
+    sock = socket.create_connection((host, port), rem_fallback, source_address)
+    _tune_tcp_socket(sock)
+    return sock, False
+
+
 class _PooledHTTPConnection(http.client.HTTPConnection):
     response_class = _PooledResponse
+
+    def connect(self):
+        if self._tunnel_host:
+            http.client.HTTPConnection.connect(self)
+            _tune_tcp_socket(self.sock)
+            return
+        sys.audit("http.client.connect", self, self.host, self.port)
+        sock, _used_cache = _create_cached_tcp_socket(
+            self.host, self.port, self.timeout, self.source_address)
+        self.sock = sock
 
 
 class _PooledHTTPSConnection(http.client.HTTPSConnection):
@@ -1175,7 +1426,23 @@ class _PooledHTTPSConnection(http.client.HTTPSConnection):
                 and target_host not in ("127.0.0.1", "localhost", "::1")):
             self._connect_via_tls_bridge(route, target_host, target_port)
             return
-        http.client.HTTPSConnection.connect(self)
+        if self._tunnel_host:
+            http.client.HTTPSConnection.connect(self)
+            _tune_tcp_socket(self.sock)
+            return
+        sys.audit("http.client.connect", self, self.host, self.port)
+        sock, used_cache = _create_cached_tcp_socket(
+            self.host, self.port, self.timeout, self.source_address)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except Exception as exc:
+            if used_cache and not isinstance(exc, ssl.SSLCertVerificationError):
+                _dns_invalidate(self.host, self.port)
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise
 
     def _connect_via_tls_bridge(self, route, target_host, target_port):
         bridge_host, bridge_port = route["bridge_address"]
@@ -1369,7 +1636,8 @@ class _KeepAlivePool(object):
 
     def discard(self, conn):
         """这条连接不可信（或对端要关）：从池的角度彻底放弃它。"""
-        self.stats["discarded"] += 1
+        with self._lock:
+            self.stats["discarded"] += 1
         self._close(conn)
 
     def note_created(self):

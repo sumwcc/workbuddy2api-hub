@@ -1012,6 +1012,246 @@ class TestMistralRealm(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_auth_401_stop_loss_and_poison_pill_reused_socket(self):
+        cfg = wb_mistral.save_config(
+            self.adir,
+            {"enabled": True, "budget_fallback_mode": "api_only", "hedge_delay_seconds": 0},
+        )
+        pool = wb_mistral.pool_for(self.adir)
+        acct = pool.upsert({"uid": "ms_401_shared", "label": "bad", "apiKey": "bad-key-1234567890"})
+        calls = []
+
+        def fake_open(_acct, _cfg, _body, bucket="vibe", session_key=None, timeout=14.0):
+            calls.append(bucket)
+            raise wb_mistral.MistralAuthError("Invalid API key", status=401)
+
+        with mock.patch.object(wb_mistral, "_open_mistral_http", side_effect=fake_open):
+            with self.assertRaises(wb_mistral.MistralAuthError):
+                wb_mistral.open_chat(cfg, {"model": "mistral-large-latest", "messages": [{"role": "user", "content": "hi"}]})
+        # Sharing one key across api/vibe must NOT retry the exact same dead key on vibe
+        self.assertEqual(calls, ["api"])
+        self.assertEqual(acct.cool_reason, "AUTH_INVALID")
+        self.assertGreater(acct.cool_until - time.time(), wb_mistral.COOLDOWN_AUTH_INVALID - 30.0)
+
+        # Generic 401 "Unauthorized" uses short COOLDOWN_AUTH (300s), NOT 3600s
+        acct_soft = pool.upsert({"uid": "ms_401_soft", "label": "soft", "apiKey": "soft-key-1234567890"})
+        pool.note_failure(acct_soft, wb_mistral.MistralAuthError("Unauthorized", status=401), bucket="vibe")
+        self.assertEqual(acct_soft.cool_reason, "AUTH_ERROR")
+        self.assertLess(acct_soft.cool_until - time.time(), wb_mistral.COOLDOWN_AUTH + 30.0)
+
+        # Poison-pill protection: reused keep-alive socket empty_stream must not penalize account
+        acct2 = pool.upsert({"uid": "ms_reused_ok", "label": "good", "apiKey": "good-key-1234567890"})
+        err_empty = wb_mistral.MistralUnavailable("empty", status=502, code="empty_stream")
+        err_empty._wb_pool_reused = True
+        pool.note_failure(acct2, err_empty, bucket="vibe")
+        self.assertEqual(acct2.consec_errors, 0)
+        self.assertEqual(acct2.cool_until, 0.0)
+
+        # Reused keep-alive socket ConnectionResetError during preflight must map to network_error (not stream_timeout)
+        cfg_reused = wb_mistral.save_config(
+            self.adir,
+            {"enabled": True, "budget_fallback_mode": "vibe_only", "hedge_delay_seconds": 0},
+        )
+
+        class _ResetResp:
+            headers = {}
+            status = 200
+            _wb_pool_reused = True
+            def readline(self):
+                raise ConnectionResetError("reset by peer")
+            def read(self, _n=-1):
+                return b""
+            def close(self):
+                pass
+
+        with mock.patch.object(wb_mistral, "_open_mistral_http", return_value=_ResetResp()):
+            with self.assertRaises(wb_mistral.MistralUnavailable) as ctx:
+                wb_mistral.open_chat(
+                    cfg_reused,
+                    {"model": "mistral-large-latest", "messages": [{"role": "user", "content": "hi"}]},
+                    allowed_accounts={acct2.uid},
+                )
+        self.assertEqual(ctx.exception.code, "network_error")
+        self.assertEqual(acct2.consec_errors, 0)
+
+    def test_smart_hedging_slow_leg1_cancelled_and_fast_leg1_skips_hedge(self):
+        self.assertIn("hedge_delay_seconds", wb_mistral.DEFAULT_CONFIG)
+        cfg_frac = wb_mistral.save_config(
+            self.adir,
+            {"enabled": True, "budget_fallback_mode": "vibe_only", "hedge_delay_seconds": 0.25},
+        )
+        self.assertAlmostEqual(cfg_frac["hedge_delay_seconds"], 0.25)
+        cfg_nan = wb_mistral.save_config(
+            self.adir,
+            {"enabled": True, "hedge_delay_seconds": float("nan")},
+        )
+        self.assertEqual(cfg_nan["hedge_delay_seconds"], wb_mistral.DEFAULT_HEDGE_DELAY_SECONDS)
+
+        cfg = wb_mistral.save_config(
+            self.adir,
+            {"enabled": True, "budget_fallback_mode": "vibe_only", "hedge_delay_seconds": 0.25},
+        )
+        pool = wb_mistral.pool_for(self.adir)
+        a1 = pool.upsert({"uid": "ms_h1", "label": "h1", "apiKey": "key-h1-1234567890", "priority": 200})
+        a2 = pool.upsert({"uid": "ms_h2", "label": "h2", "apiKey": "key-h2-1234567890", "priority": 100})
+        # Simulate a sibling concurrent request holding 1 slot on a1: loser release must NOT double-decrement it!
+        pool.acquire_account(a1)
+        self.assertEqual(a1.in_flight, 1)
+        seen_uids = []
+
+        class _FakeResp:
+            def __init__(self, lines, delay=0.0):
+                self._lines = list(lines)
+                self._delay = delay
+                self._closed = False
+                self.headers = {}
+                self.status = 200
+                self._wb_pool_reused = False
+
+            def readline(self):
+                if self._delay:
+                    time.sleep(self._delay)
+                if self._closed or not self._lines:
+                    return b""
+                return self._lines.pop(0)
+
+            def read(self, _n=-1):
+                return b""
+
+            def isclosed(self):
+                return self._closed
+
+            def close(self):
+                self._closed = True
+
+        good_lines = [
+            b'data: {"id":"1","model":"mistral-large-latest","choices":[{"delta":{"content":"ok"}}]}\n',
+            b'data: [DONE]\n',
+        ]
+
+        def slow_then_fast(acct, _cfg, _body, bucket="vibe", session_key=None, timeout=14.0):
+            seen_uids.append(acct.uid)
+            if acct.uid == a1.uid:
+                return _FakeResp(good_lines, delay=0.8)
+            return _FakeResp(good_lines, delay=0.01)
+
+        with mock.patch.object(wb_mistral, "_open_mistral_http", side_effect=slow_then_fast):
+            stream, win_acct, _model = wb_mistral.open_chat(
+                cfg, {"model": "mistral-large-latest", "messages": [{"role": "user", "content": "hi"}]}
+            )
+            try:
+                self.assertEqual(win_acct.uid, a2.uid)
+                self.assertEqual(set(seen_uids), {a1.uid, a2.uid})
+                self.assertEqual(a1.consec_errors, 0)
+            finally:
+                stream.close()
+        # Wait briefly for aborted Leg 1 worker to finish its finally block
+        deadline_wait = time.monotonic() + 2.0
+        while a1.in_flight > 1 and time.monotonic() < deadline_wait:
+            time.sleep(0.02)
+        self.assertEqual(a1.in_flight, 1)  # sibling request slot intact (no double release!)
+        pool.release(a1)
+        self.assertEqual(a1.in_flight, 0)
+
+        # In-flight hedge: Leg 1 fails with 429 at 0.35s (> hedge_delay=0.25s) while Leg 2 wins at 0.45s
+        def inflight_429_and_win(acct, _cfg, _body, bucket="vibe", session_key=None, timeout=14.0):
+            if acct.uid == a1.uid:
+                time.sleep(0.35)
+                raise wb_mistral.MistralRateLimitError("rate limit", status=429, retry_after=30)
+            return _FakeResp(good_lines, delay=0.20)
+
+        a1.cool_until = 0.0
+        with mock.patch.object(wb_mistral, "_open_mistral_http", side_effect=inflight_429_and_win):
+            stream, win_acct, _model = wb_mistral.open_chat(
+                cfg, {"model": "mistral-large-latest", "messages": [{"role": "user", "content": "hi"}]}
+            )
+            stream.close()
+        self.assertEqual(win_acct.uid, a2.uid)
+        self.assertGreater(a1.cool_until, time.time())
+        a1.cool_until = 0.0
+
+        # Fast-fail on Leg 1 must advance idx by exactly 1 (no double increment in finally)
+        attempts = []
+        a3 = pool.upsert({"uid": "ms_h3", "label": "h3", "apiKey": "key-h3-1234567890", "priority": 90})
+        a4 = pool.upsert({"uid": "ms_h4", "label": "h4", "apiKey": "key-h4-1234567890", "priority": 80})
+
+        def fail_three_then_ok(acct, _cfg, _body, bucket="vibe", session_key=None, timeout=14.0):
+            attempts.append(acct.uid)
+            if len(attempts) < 4:
+                raise wb_mistral.MistralRateLimitError("rate limit", status=429, retry_after=30)
+            return _FakeResp(good_lines, delay=0.01)
+
+        with mock.patch.object(wb_mistral, "_open_mistral_http", side_effect=fail_three_then_ok):
+            stream, _win_acct, _model = wb_mistral.open_chat(
+                cfg, {"model": "mistral-large-latest", "messages": [{"role": "user", "content": "hi"}]}
+            )
+            stream.close()
+        self.assertEqual(len(attempts), 4)
+        for ax in (a1, a2, a3, a4):
+            ax.cool_until = 0.0
+
+        # Fast Leg 1 finishes before hedge_delay -> Leg 2 is never called
+        seen_uids.clear()
+        with mock.patch.object(wb_mistral, "_open_mistral_http", side_effect=lambda acct, *_a, **_kw: (seen_uids.append(acct.uid), _FakeResp(good_lines, delay=0.01))[1]):
+            stream, _win_acct, _model = wb_mistral.open_chat(
+                cfg, {"model": "mistral-large-latest", "messages": [{"role": "user", "content": "hi"}]}
+            )
+            try:
+                self.assertEqual(len(seen_uids), 1)
+            finally:
+                stream.close()
+
+    def test_upstream_pool_dns_cache_round_robin_and_invalidate(self):
+        import wb_upstream_pool as P
+
+        P._DNS_CACHE.clear()
+        P._DNS_GEN.clear()
+        calls = []
+
+        def fake_getaddrinfo(host, port, *_args, **_kw):
+            calls.append((host, port))
+            return [
+                (2, 1, 6, "", ("1.1.1.1", port)),
+                (2, 1, 6, "", ("2.2.2.2", port)),
+            ]
+
+        with mock.patch.object(P.socket, "getaddrinfo", side_effect=fake_getaddrinfo):
+            r1 = P._dns_resolve("example.test", 443)
+            r2 = P._dns_resolve("example.test.", 443)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(r1[0][3][0], "1.1.1.1")
+            self.assertEqual(r2[0][3][0], "2.2.2.2")
+            P._dns_invalidate("example.test", 443)
+            P._dns_resolve("example.test", 443)
+            self.assertEqual(len(calls), 2)
+            # Localhost (including trailing dot) / literal IP / IPv6 zone-id bypass cache
+            self.assertIsNone(P._dns_resolve("127.0.0.1", 8080))
+            self.assertIsNone(P._dns_resolve("localhost.", 8080))
+            self.assertIsNone(P._dns_resolve("fe80::1%eth0", 8080))
+            self.assertEqual(len(calls), 2)
+
+        with mock.patch.dict(os.environ, {"WB_DNS_CACHE_TTL": "nan"}):
+            self.assertEqual(P._dns_cache_ttl(), 30.0)
+
+        # Invalidate while leader is in-flight must NOT allow stale result write-back
+        P._DNS_CACHE.clear()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_getaddrinfo(host, port, *_args, **_kw):
+            entered.set()
+            release.wait(timeout=2.0)
+            return [(2, 1, 6, "", ("9.9.9.9", port))]
+
+        t = threading.Thread(target=lambda: P._dns_resolve("race.test", 443), daemon=True)
+        with mock.patch.object(P.socket, "getaddrinfo", side_effect=slow_getaddrinfo):
+            t.start()
+            self.assertTrue(entered.wait(timeout=1.0))
+            P._dns_invalidate("race.test", 443)
+            release.set()
+            t.join(timeout=2.0)
+        self.assertNotIn(("race.test", 443), P._DNS_CACHE)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

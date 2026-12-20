@@ -105,11 +105,14 @@ EVICT_SMALL_TOKENS_DEFAULT = 10000
 EVICT_IDLE_MINUTES_DEFAULT = 10
 
 COOLDOWN_AUTH = 300.0
+COOLDOWN_AUTH_INVALID = 3600.0
 COOLDOWN_RATE_DEFAULT = 60.0
 COOLDOWN_QUOTA = 1800.0
 COOLDOWN_TRANSIENT_MULTI = 15.0
 TRANSIENT_STREAK_WINDOW = 60.0
 TRANSIENT_STREAK_THRESHOLD = 3
+DEFAULT_HEDGE_DELAY_SECONDS = 6.0
+HEDGE_DELAY_MAX_SECONDS = 30.0
 
 VALID_MISTRAL_TOOL_ID = re.compile(r"^[A-Za-z0-9]{9}$")
 LEGAL_KEY_RE = re.compile(r"^[\x21-\x7E]{6,512}$")
@@ -194,6 +197,7 @@ DEFAULT_CONFIG = {
     "replay_reasoning": True,
     "max_concurrent": DEFAULT_MAX_CONCURRENT,
     "first_token_timeout_seconds": DEFAULT_FIRST_TOKEN_TIMEOUT,
+    "hedge_delay_seconds": DEFAULT_HEDGE_DELAY_SECONDS,
     "max_request_body_mb": DEFAULT_MAX_REQUEST_BODY_MB,
     "core_pool_size": CORE_POOL_SIZE_DEFAULT,
     "core_max_sessions": CORE_MAX_SESSIONS_DEFAULT,
@@ -288,6 +292,18 @@ def _mask_secret(val):
     if len(s) <= 8:
         return s[:2] + "…" + s[-2:]
     return s[:4] + "…" + s[-4:]
+
+
+def _clamped_float(val, default, lo, hi):
+    if isinstance(val, bool) or val is None:
+        return float(default)
+    try:
+        n = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return float(default)
+    if not math.isfinite(n):
+        return float(default)
+    return max(float(lo), min(float(hi), n))
 
 
 def _clamped_int(val, default, lo, hi):
@@ -627,6 +643,9 @@ def load_config(accounts_dir):
         raw_ft = DEFAULT_FIRST_TOKEN_TIMEOUT
     cfg["config_version"] = max(schema_ver, CONFIG_SCHEMA_VERSION)
     cfg["first_token_timeout_seconds"] = raw_ft
+    cfg["hedge_delay_seconds"] = _clamped_float(
+        raw.get("hedge_delay_seconds"), DEFAULT_HEDGE_DELAY_SECONDS, 0.0, HEDGE_DELAY_MAX_SECONDS
+    )
     cfg["max_request_body_mb"] = _clamped_int(
         raw.get("max_request_body_mb"),
         DEFAULT_MAX_REQUEST_BODY_MB,
@@ -695,6 +714,10 @@ def save_config(accounts_dir, patch):
     if "first_token_timeout_seconds" in patch:
         cur["first_token_timeout_seconds"] = _clamped_int(
             patch["first_token_timeout_seconds"], DEFAULT_FIRST_TOKEN_TIMEOUT, 10, 180
+        )
+    if "hedge_delay_seconds" in patch:
+        cur["hedge_delay_seconds"] = _clamped_float(
+            patch["hedge_delay_seconds"], DEFAULT_HEDGE_DELAY_SECONDS, 0.0, HEDGE_DELAY_MAX_SECONDS
         )
     if "max_request_body_mb" in patch:
         cur["max_request_body_mb"] = _clamped_int(
@@ -893,6 +916,14 @@ def _is_quota_message(msg):
     return any(tok in low for tok in (
         "budget", "quota", "allowance", "insufficient", "exhausted",
         "credit", "billing", "spend limit", "usage limit",
+    ))
+
+
+def _is_invalid_api_key_message(msg):
+    low = str(msg or "").lower()
+    return any(tok in low for tok in (
+        "invalid api", "invalid_api_key", "api key not valid",
+        "incorrect api key", "invalid token",
     ))
 
 
@@ -2032,7 +2063,7 @@ class MistralStream:
                 pass
         if isinstance(self._usage, dict):
             self._record_session_tokens_once(self._usage)
-        elif not already_recorded and self.session_key and self.pool is not None:
+        elif not already_recorded and not getattr(self, "_suppress_session_touch", False) and self.session_key and self.pool is not None:
             # Refresh last_active on early client abort without usage block
             try:
                 self.pool.note_session_usage(self.session_key, None, exact=False)
@@ -2289,7 +2320,9 @@ class MistralStream:
                     self._pending.append(chunk)
                     return
             if not self._pending:
-                raise MistralUnavailable("上游返回空流，无有效输出内容", status=502, code="empty_stream")
+                err = MistralUnavailable("上游返回空流，无有效输出内容", status=502, code="empty_stream")
+                err._wb_pool_reused = getattr(self.raw, "_wb_pool_reused", None)
+                raise err
         finally:
             self._in_preflight = False
 
@@ -3160,12 +3193,23 @@ class MistralPool:
             if isinstance(exc, MistralModelTierError):
                 return
 
+            # Poison-pill protection: a dead/empty reused keep-alive socket shouldn't burn
+            # a healthy account's error streak or trigger cooldown; the pool already evicted it.
+            if (
+                not isinstance(exc, (MistralAuthError, MistralQuotaError, MistralRateLimitError))
+                and getattr(exc, "_wb_pool_reused", False) is True
+                and getattr(exc, "code", "") in ("empty_stream", "network_error")
+            ):
+                acct.last_error = msg
+                return
+
             acct.consec_errors += 1
             acct.stats["errors"] += 1
             acct.last_error = msg
 
             if isinstance(exc, MistralAuthError) or status in (401, 403):
-                target = now + COOLDOWN_AUTH
+                is_hard_invalid = (status == 401 and _is_invalid_api_key_message(msg))
+                target = now + (COOLDOWN_AUTH_INVALID if is_hard_invalid else COOLDOWN_AUTH)
                 if acct.has_separate_studio_key():
                     if bucket == "api":
                         acct.api_cool_until = max(acct.api_cool_until, target)
@@ -3175,7 +3219,7 @@ class MistralPool:
                         acct._vibe_cool_set_at = set_mono
                 else:
                     acct.cool_until = max(acct.cool_until, target)
-                    acct.cool_reason = "AUTH_ERROR"
+                    acct.cool_reason = "AUTH_INVALID" if is_hard_invalid else "AUTH_ERROR"
                     acct._cool_set_at = set_mono
                 return
 
@@ -3653,6 +3697,26 @@ def _effective_first_token_timeout(
     return min(floor, budget)
 
 
+def _abort_raw_response(raw_resp):
+    """Wake up a blocked worker reading ``raw_resp`` without racing ``SSLSocket._sslobj``.
+
+    Do NOT call ``SSLSocket.shutdown()`` (stdlib sets ``_sslobj = None`` without a lock)
+    and do NOT call ``raw_resp.close()`` from another thread; the owning worker closes
+    the response exclusively in its ``finally`` block.
+    """
+    if raw_resp is None:
+        return
+    try:
+        fp = getattr(raw_resp, "fp", None)
+        raw_io = getattr(fp, "raw", None) if fp is not None else None
+        sock = getattr(raw_io, "_sock", None) if raw_io is not None else None
+        if sock is not None:
+            # Bypass SSLSocket.shutdown() so C SSL_read unblocks safely via OS shutdown(2).
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    except Exception:
+        pass
+
+
 def open_chat(
     cfg,
     chat_body,
@@ -3690,6 +3754,9 @@ def open_chat(
     base_first_tok_timeout = _safe_positive_float(
         cfg.get("first_token_timeout_seconds"), DEFAULT_FIRST_TOKEN_TIMEOUT
     )
+    hedge_delay = _clamped_float(
+        cfg.get("hedge_delay_seconds"), DEFAULT_HEDGE_DELAY_SECONDS, 0.0, HEDGE_DELAY_MAX_SECONDS
+    )
     open_budget = max(float(OPEN_BUDGET_SECONDS), base_first_tok_timeout)
     # Anchor end-to-end deadline BEFORE payload preparation/image compression so
     # total local + upstream wait strictly stays inside 55s (< new-api-cf 60s gate).
@@ -3726,7 +3793,428 @@ def open_chat(
     tier_failed_uids = set()
     timeout_attempts = 0
 
-    for idx in range(MAX_OPEN_ATTEMPTS):
+    def _record_leg_failure(
+        leg_idx,
+        acct,
+        bucket,
+        attempt_started_mono,
+        attempt_timeout,
+        raw_resp,
+        exc,
+        is_preflight_io=False,
+        preserve_last_exc=False,
+        allow_demote=True,
+    ):
+        nonlocal timeout_attempts, last_exc
+        if isinstance(exc, MistralModelTierError):
+            tier_failed_uids.add(acct.uid)
+            if session_key and allow_demote:
+                pool.demote_session(session_key, acct.uid)
+            if getattr(exc, "headers", None):
+                pool.capture_rate_limits(
+                    acct, exc.headers, exc.status,
+                    bucket=bucket, is_quota_error=False,
+                )
+            pool.note_failure(acct, exc, bucket=bucket)
+            elapsed_ms = int(round((time.monotonic() - attempt_started_mono) * 1000))
+            reused_flag = getattr(exc, "_wb_pool_reused", getattr(raw_resp, "_wb_pool_reused", None))
+            req_bytes = getattr(exc, "_req_bytes", getattr(raw_resp, "_wb_req_bytes", 0)) or est_payload_bytes
+            _log(
+                "mistral attempt %d/%d failed: acct=%s bucket=%s model=%s bytes=%d elapsed=%dms limit=%.1fs reused=%s code=%s status=%d err=%s"
+                % (
+                    leg_idx + 1,
+                    MAX_OPEN_ATTEMPTS,
+                    acct.uid[:12],
+                    bucket,
+                    upstream_model,
+                    int(req_bytes or 0),
+                    elapsed_ms,
+                    attempt_timeout,
+                    "?" if reused_flag is None else ("1" if reused_flag else "0"),
+                    getattr(exc, "code", "") or "tier_not_allowed",
+                    int(getattr(exc, "status", 403) or 403),
+                    str(exc)[:120],
+                ),
+                level="WARN",
+            )
+            if not preserve_last_exc:
+                last_exc = exc
+            return
+        if is_preflight_io:
+            if bucket == "vibe":
+                skip_buckets_by_uid.setdefault(acct.uid, set()).add("api")
+            is_timeout_exc = _is_timeout_exception(exc)
+            if is_timeout_exc:
+                timeout_attempts += 1
+            preserve_warm_sticky = (leg_idx == 0 and is_timeout_exc)
+            if session_key and allow_demote and not preserve_warm_sticky:
+                pool.demote_session(session_key, acct.uid)
+            wrapped = MistralUnavailable(
+                "流式首字超时或连接断开：%s" % _redact_sensitive_text(exc),
+                status=502,
+                code="stream_timeout" if is_timeout_exc else "network_error",
+            )
+            wrapped._wb_pool_reused = getattr(raw_resp, "_wb_pool_reused", getattr(exc, "_wb_pool_reused", None))
+            pool.note_failure(acct, wrapped, bucket=bucket)
+            elapsed_ms = int(round((time.monotonic() - attempt_started_mono) * 1000))
+            reused_flag = wrapped._wb_pool_reused
+            req_bytes = getattr(raw_resp, "_wb_req_bytes", 0) or est_payload_bytes
+            _log(
+                "mistral attempt %d/%d preflight failed: acct=%s bucket=%s model=%s bytes=%d elapsed=%dms limit=%.1fs reused=%s err=%s"
+                % (
+                    leg_idx + 1,
+                    MAX_OPEN_ATTEMPTS,
+                    acct.uid[:12],
+                    bucket,
+                    upstream_model,
+                    int(req_bytes or 0),
+                    elapsed_ms,
+                    attempt_timeout,
+                    "?" if reused_flag is None else ("1" if reused_flag else "0"),
+                    str(exc)[:120],
+                ),
+                level="WARN",
+            )
+            if not preserve_last_exc:
+                last_exc = wrapped
+            return
+        # Stop-loss: when both buckets share one API key, a 401/403 auth error on either
+        # bucket must skip the sibling bucket too (avoid double 401 on the same dead key).
+        if isinstance(exc, MistralAuthError) and not acct.has_separate_studio_key():
+            skip_buckets_by_uid.setdefault(acct.uid, set()).update(("api", "vibe"))
+        elif bucket == "vibe" and not isinstance(exc, MistralQuotaError):
+            skip_buckets_by_uid.setdefault(acct.uid, set()).add("api")
+        can_fallback_studio_same_acct = (
+            bucket == "vibe"
+            and isinstance(exc, MistralQuotaError)
+            and "api" in pool._bucket_order_for(acct, cfg)
+            and bool(acct.key_for_bucket("api"))
+            and acct.api_cool_until <= time.time()
+            and not acct.bucket_exhausted("api")
+        )
+        is_timeout_exc = _is_timeout_exception(exc)
+        if is_timeout_exc:
+            timeout_attempts += 1
+        preserve_warm_sticky = (leg_idx == 0 and is_timeout_exc)
+        if session_key and allow_demote and not can_fallback_studio_same_acct and not preserve_warm_sticky:
+            pool.demote_session(session_key, acct.uid)
+        if getattr(exc, "headers", None):
+            pool.capture_rate_limits(
+                acct, exc.headers, exc.status,
+                bucket=bucket, is_quota_error=isinstance(exc, MistralQuotaError),
+            )
+        pool.note_failure(acct, exc, bucket=bucket)
+        elapsed_ms = int(round((time.monotonic() - attempt_started_mono) * 1000))
+        reused_flag = getattr(exc, "_wb_pool_reused", getattr(raw_resp, "_wb_pool_reused", None))
+        req_bytes = getattr(exc, "_req_bytes", getattr(raw_resp, "_wb_req_bytes", 0)) or est_payload_bytes
+        _log(
+            "mistral attempt %d/%d failed: acct=%s bucket=%s model=%s bytes=%d elapsed=%dms limit=%.1fs reused=%s code=%s status=%d err=%s"
+            % (
+                leg_idx + 1,
+                MAX_OPEN_ATTEMPTS,
+                acct.uid[:12],
+                bucket,
+                upstream_model,
+                int(req_bytes or 0),
+                elapsed_ms,
+                attempt_timeout,
+                "?" if reused_flag is None else ("1" if reused_flag else "0"),
+                getattr(exc, "code", "") or "error",
+                int(getattr(exc, "status", 502) or 502),
+                str(exc)[:120],
+            ),
+            level="WARN",
+        )
+        if not preserve_last_exc:
+            last_exc = exc
+
+    def _run_hedged_pair(acct1, bucket1, started1, timeout1, deadline1):
+        """Race attempt 1 with a backup vibe account if first token takes > hedge_delay."""
+        race_lock = threading.Lock()
+        any_done = threading.Event()
+        winner_box = {"leg": None}
+        aborted_ids = set()
+
+        def _make_leg(leg_num, acct, bucket, started_mono, timeout_s, leg_deadline):
+            return {
+                "num": leg_num,
+                "acct": acct,
+                "bucket": bucket,
+                "started_mono": started_mono,
+                "timeout": timeout_s,
+                "deadline": leg_deadline,
+                "raw_resp": None,
+                "stream": None,
+                "ok": False,
+                "exc": None,
+                "is_bad_request": False,
+                "is_preflight_io": False,
+                "done": threading.Event(),
+            }
+
+        def _abort_other_legs(keep_num, legs_list):
+            to_abort = []
+            with race_lock:
+                for lg in legs_list:
+                    if lg["num"] != keep_num:
+                        aborted_ids.add(lg["num"])
+                        if lg["raw_resp"] is not None:
+                            to_abort.append(lg["raw_resp"])
+            for rr in to_abort:
+                _abort_raw_response(rr)
+
+        def _worker(leg, legs_list):
+            acct = leg["acct"]
+            bucket = leg["bucket"]
+            raw_resp = None
+            stream = None
+            transferred = False
+            try:
+                with race_lock:
+                    if leg["num"] in aborted_ids:
+                        return
+                req_body = payload_cache[bucket]
+                raw_resp = _open_mistral_http(
+                    acct, cfg, req_body, bucket=bucket, session_key=session_key, timeout=leg["timeout"]
+                )
+                with race_lock:
+                    if leg["num"] in aborted_ids:
+                        return
+                    leg["raw_resp"] = raw_resp
+                pool.capture_rate_limits(
+                    acct, getattr(raw_resp, "headers", None), getattr(raw_resp, "status", 200),
+                    bucket=bucket, is_quota_error=False,
+                )
+                rem_preflight = leg["deadline"] - time.monotonic()
+                if rem_preflight <= 0.1:
+                    raise TimeoutError("流式首字等待超过单次超时上限")
+                _set_response_timeout(raw_resp, max(0.2, rem_preflight))
+                stream = MistralStream(
+                    raw_resp,
+                    upstream_model,
+                    acct,
+                    pool,
+                    requested_model=requested_model,
+                    bucket=bucket,
+                    deadline=leg["deadline"],
+                    session_key=session_key,
+                )
+                stream.preflight()
+                with race_lock:
+                    if leg["num"] in aborted_ids or winner_box["leg"] is not None:
+                        return
+                    winner_box["leg"] = leg
+                    leg["ok"] = True
+                    leg["stream"] = stream
+                    transferred = True
+                    for lg in legs_list:
+                        if lg["num"] != leg["num"]:
+                            aborted_ids.add(lg["num"])
+            except MistralBadRequest as exc:
+                with race_lock:
+                    if leg["num"] not in aborted_ids:
+                        leg["exc"] = exc
+                        leg["is_bad_request"] = True
+            except (MistralModelTierError, MistralError) as exc:
+                with race_lock:
+                    if leg["num"] not in aborted_ids:
+                        leg["exc"] = exc
+            except (socket.timeout, TimeoutError, OSError, http.client.HTTPException) as exc:
+                with race_lock:
+                    if leg["num"] not in aborted_ids:
+                        leg["exc"] = exc
+                        leg["is_preflight_io"] = True
+            except Exception as exc:
+                with race_lock:
+                    if leg["num"] not in aborted_ids:
+                        leg["exc"] = MistralUnavailable(
+                            "流式首字处理异常：%s" % _redact_sensitive_text(exc),
+                            status=502,
+                            code="network_error",
+                        )
+            finally:
+                with race_lock:
+                    leg["raw_resp"] = None if transferred else raw_resp
+                if not transferred:
+                    if stream is not None:
+                        stream._suppress_session_touch = True
+                        stream.close()  # already calls pool.release(self.acct)
+                    else:
+                        if raw_resp is not None:
+                            try:
+                                raw_resp.close()
+                            except Exception:
+                                pass
+                        pool.release(acct)
+                leg["done"].set()
+                any_done.set()
+
+        leg1 = _make_leg(1, acct1, bucket1, started1, timeout1, deadline1)
+        legs = [leg1]
+        t1 = threading.Thread(target=_worker, args=(leg1, legs), daemon=True, name="mistral-hedge-1")
+        try:
+            t1.start()
+        except Exception as exc:
+            pool.release(acct1)
+            leg1["exc"] = MistralUnavailable(
+                "无法启动对冲请求线程：%s" % _redact_sensitive_text(exc),
+                status=502,
+                code="network_error",
+            )
+            leg1["done"].set()
+            _record_leg_failure(
+                0, acct1, bucket1, started1, timeout1, None, leg1["exc"], is_preflight_io=False
+            )
+            return None, len(legs)
+
+        # Wait up to hedge_delay for Leg 1; fast responses pay zero hedge overhead.
+        if not leg1["done"].wait(timeout=hedge_delay):
+            rem_hedge = deadline - time.monotonic()
+            if rem_hedge >= min_retry_window and not leg1["done"].is_set():
+                picked2 = None
+                try:
+                    picked2 = pool.acquire_candidate(
+                        cfg,
+                        session_key=session_key,
+                        allowed_accounts=allowed_accounts,
+                        exclude_uids=tier_failed_uids | {acct1.uid},
+                        exclude_pairs=tried_pairs,
+                        skip_buckets_by_uid=skip_buckets_by_uid,
+                        inflight_keys=inflight_keys,
+                        requested_model=upstream_model,
+                        estimated_tokens=est_tokens,
+                    )
+                except MistralError:
+                    picked2 = None
+                if picked2 is not None:
+                    acct2, bucket2 = picked2
+                    should_start = False
+                    leg2 = None
+                    started2 = time.monotonic()
+                    rem_after_pick = deadline - started2
+                    with race_lock:
+                        if (
+                            bucket2 == "vibe"
+                            and acct2.uid != acct1.uid
+                            and winner_box["leg"] is None
+                            and not leg1["done"].is_set()
+                            and rem_after_pick >= min_retry_window
+                            and bucket2 in payload_cache
+                        ):
+                            tried_pairs.add((acct2.uid, bucket2))
+                            timeout2 = min(timeout1, rem_after_pick)
+                            leg2 = _make_leg(2, acct2, bucket2, started2, timeout2, started2 + timeout2)
+                            legs.append(leg2)
+                            should_start = True
+                    if should_start and leg2 is not None:
+                        t2 = threading.Thread(target=_worker, args=(leg2, legs), daemon=True, name="mistral-hedge-2")
+                        try:
+                            t2.start()
+                            _log(
+                                "mistral hedge fired after %.1fs: model=%s leg1=%s leg2=%s rem=%.1fs"
+                                % (hedge_delay, upstream_model, acct1.uid[:12], acct2.uid[:12], rem_after_pick)
+                            )
+                        except Exception as exc:
+                            with race_lock:
+                                if leg2 in legs:
+                                    legs.remove(leg2)
+                            pool.release(acct2)
+                            _log(
+                                "mistral hedge leg2 thread start failed: acct=%s err=%s" % (acct2.uid[:12], exc),
+                                level="WARN",
+                            )
+                    else:
+                        pool.release(acct2)
+
+        while True:
+            any_done.clear()
+            with race_lock:
+                winner = winner_box["leg"]
+                bad_leg = next((lg for lg in legs if lg["is_bad_request"] and lg["exc"] is not None), None)
+                all_done = all(lg["done"].is_set() for lg in legs)
+            if winner is not None:
+                _abort_other_legs(winner["num"], legs)
+                # Preserve hard errors (401/402/429/1910) already observed on losing legs.
+                for lg in legs:
+                    if lg["num"] != winner["num"] and lg["done"].is_set() and lg["exc"] is not None:
+                        _record_leg_failure(
+                            lg["num"] - 1,
+                            lg["acct"],
+                            lg["bucket"],
+                            lg["started_mono"],
+                            lg["timeout"],
+                            lg["raw_resp"],
+                            lg["exc"],
+                            is_preflight_io=lg["is_preflight_io"],
+                            preserve_last_exc=True,
+                            allow_demote=False,
+                        )
+                win_stream = winner["stream"]
+                win_acct = winner["acct"]
+                win_bucket = winner["bucket"]
+                win_stream._deadline = None
+                _set_response_timeout(win_stream.raw, CHAT_STREAM_TIMEOUT)
+                pool.note_success(
+                    win_acct,
+                    session_key=session_key,
+                    bucket=win_bucket,
+                    request_started_mono=winner["started_mono"],
+                    estimated_tokens=est_tokens,
+                )
+                if len(legs) > 1:
+                    loser = legs[0] if winner["num"] == 2 else legs[1]
+                    _log(
+                        "mistral hedge winner: leg=%d/%d model=%s winner=%s loser=%s elapsed=%dms"
+                        % (
+                            winner["num"],
+                            len(legs),
+                            upstream_model,
+                            win_acct.uid[:12],
+                            loser["acct"].uid[:12],
+                            int(round((time.monotonic() - started1) * 1000)),
+                        )
+                    )
+                return (win_stream, win_acct, upstream_model), len(legs)
+            if bad_leg is not None:
+                _abort_other_legs(bad_leg["num"], legs)
+                raise bad_leg["exc"]
+            if all_done:
+                break
+            if time.monotonic() >= (deadline + 0.5):
+                _abort_other_legs(-1, legs)
+                for lg in legs:
+                    if lg["done"].is_set() and lg["exc"] is not None:
+                        _record_leg_failure(
+                            lg["num"] - 1,
+                            lg["acct"],
+                            lg["bucket"],
+                            lg["started_mono"],
+                            lg["timeout"],
+                            lg["raw_resp"],
+                            lg["exc"],
+                            is_preflight_io=lg["is_preflight_io"],
+                        )
+                if last_exc is None:
+                    last_exc = MistralUnavailable("流式首字等待超过总超时上限", status=502, code="upstream_timeout")
+                return None, len(legs)
+            any_done.wait(timeout=0.05)
+
+        for lg in legs:
+            if lg["exc"] is not None:
+                _record_leg_failure(
+                    lg["num"] - 1,
+                    lg["acct"],
+                    lg["bucket"],
+                    lg["started_mono"],
+                    lg["timeout"],
+                    lg["raw_resp"],
+                    lg["exc"],
+                    is_preflight_io=lg["is_preflight_io"],
+                )
+        return None, len(legs)
+
+    idx = 0
+    while idx < MAX_OPEN_ATTEMPTS:
         remaining = deadline - time.monotonic()
         if idx == 0 and remaining <= 0.5:
             last_exc = MistralUnavailable(
@@ -3760,6 +4248,7 @@ def open_chat(
         raw_resp = None
         stream = None
         transferred = False
+        idx_step = 1
         attempt_started_mono = time.monotonic()
         rem_now = deadline - attempt_started_mono
         timeout_stage = timeout_attempts if idx < (MAX_OPEN_ATTEMPTS - 1) else max(1, timeout_attempts)
@@ -3783,11 +4272,6 @@ def open_chat(
                 break
             if idx > 0 and rem_now < min_retry_window:
                 break
-            # If remaining time after this attempt wouldn't leave a viable retry window for this
-            # payload tier (5s/8s/10s), absorb the tail into this attempt (strictly <= rem_now).
-            # Non-timeout fast errors (e.g. 429/402) keep fast-failover timeout on the next
-            # real inference attempt; after a real timeout (or on the final attempt) we switch
-            # to generous safety fallback windows (22s/26s/28s).
             if (rem_now - attempt_target) < min_retry_window:
                 attempt_timeout = rem_now
             else:
@@ -3795,6 +4279,21 @@ def open_chat(
             attempt_deadline = attempt_started_mono + attempt_timeout
 
             tried_pairs.add((acct.uid, bucket))
+            if (
+                idx == 0
+                and hedge_delay > 0
+                and bucket == "vibe"
+                and attempt_timeout > (hedge_delay + 1.0)
+                and rem_now >= (hedge_delay + min_retry_window)
+                and bucket in payload_cache
+            ):
+                transferred = True  # ownership transferred to _run_hedged_pair workers
+                hedged, consumed_legs = _run_hedged_pair(acct, bucket, attempt_started_mono, attempt_timeout, attempt_deadline)
+                if hedged is not None:
+                    return hedged
+                idx_step = max(1, consumed_legs)
+                continue
+
             if bucket not in payload_cache:
                 payload_cache[bucket] = _apply_bucket_metadata(
                     base_body, chat_body, cfg, bucket=bucket, session_key=session_key, message_id=req_message_id
@@ -3841,124 +4340,17 @@ def open_chat(
         except MistralBadRequest:
             raise
         except MistralModelTierError as exc:
-            tier_failed_uids.add(acct.uid)
-            if session_key:
-                pool.demote_session(session_key, acct.uid)
-            if getattr(exc, "headers", None):
-                pool.capture_rate_limits(
-                    acct, exc.headers, exc.status,
-                    bucket=bucket, is_quota_error=False,
-                )
-            pool.note_failure(acct, exc, bucket=bucket)
-            elapsed_ms = int(round((time.monotonic() - attempt_started_mono) * 1000))
-            reused_flag = getattr(exc, "_wb_pool_reused", getattr(raw_resp, "_wb_pool_reused", None))
-            req_bytes = getattr(exc, "_req_bytes", getattr(raw_resp, "_wb_req_bytes", 0)) or est_payload_bytes
-            _log(
-                "mistral attempt %d/%d failed: acct=%s bucket=%s model=%s bytes=%d elapsed=%dms limit=%.1fs reused=%s code=%s status=%d err=%s"
-                % (
-                    idx + 1,
-                    MAX_OPEN_ATTEMPTS,
-                    acct.uid[:12],
-                    bucket,
-                    upstream_model,
-                    int(req_bytes or 0),
-                    elapsed_ms,
-                    attempt_timeout,
-                    "?" if reused_flag is None else ("1" if reused_flag else "0"),
-                    getattr(exc, "code", "") or "tier_not_allowed",
-                    int(getattr(exc, "status", 403) or 403),
-                    str(exc)[:120],
-                ),
-                level="WARN",
-            )
-            last_exc = exc
+            _record_leg_failure(idx, acct, bucket, attempt_started_mono, attempt_timeout, raw_resp, exc)
         except MistralError as exc:
-            if bucket == "vibe" and not isinstance(exc, MistralQuotaError):
-                skip_buckets_by_uid.setdefault(acct.uid, set()).add("api")
-            can_fallback_studio_same_acct = (
-                bucket == "vibe"
-                and isinstance(exc, MistralQuotaError)
-                and "api" in pool._bucket_order_for(acct, cfg)
-                and bool(acct.key_for_bucket("api"))
-                and acct.api_cool_until <= time.time()
-                and not acct.bucket_exhausted("api")
-            )
-            # Preserve warm KV-cache sticky owner on a single first-attempt upstream timeout:
-            # tried_pairs already forces Attempt 2 onto another account; if Attempt 2 succeeds,
-            # Attempt 2 takes over naturally; if Attempt 2 also fails (idx > 0), demoting
-            # Attempt 2 restores the original warm-cache account instead of going completely cold.
-            is_timeout_exc = _is_timeout_exception(exc)
-            if is_timeout_exc:
-                timeout_attempts += 1
-            preserve_warm_sticky = (idx == 0 and is_timeout_exc)
-            if session_key and not can_fallback_studio_same_acct and not preserve_warm_sticky:
-                pool.demote_session(session_key, acct.uid)
-            if getattr(exc, "headers", None):
-                pool.capture_rate_limits(
-                    acct, exc.headers, exc.status,
-                    bucket=bucket, is_quota_error=isinstance(exc, MistralQuotaError),
-                )
-            pool.note_failure(acct, exc, bucket=bucket)
-            elapsed_ms = int(round((time.monotonic() - attempt_started_mono) * 1000))
-            reused_flag = getattr(exc, "_wb_pool_reused", getattr(raw_resp, "_wb_pool_reused", None))
-            req_bytes = getattr(exc, "_req_bytes", getattr(raw_resp, "_wb_req_bytes", 0)) or est_payload_bytes
-            _log(
-                "mistral attempt %d/%d failed: acct=%s bucket=%s model=%s bytes=%d elapsed=%dms limit=%.1fs reused=%s code=%s status=%d err=%s"
-                % (
-                    idx + 1,
-                    MAX_OPEN_ATTEMPTS,
-                    acct.uid[:12],
-                    bucket,
-                    upstream_model,
-                    int(req_bytes or 0),
-                    elapsed_ms,
-                    attempt_timeout,
-                    "?" if reused_flag is None else ("1" if reused_flag else "0"),
-                    getattr(exc, "code", "") or "error",
-                    int(getattr(exc, "status", 502) or 502),
-                    str(exc)[:120],
-                ),
-                level="WARN",
-            )
-            last_exc = exc
+            _record_leg_failure(idx, acct, bucket, attempt_started_mono, attempt_timeout, raw_resp, exc)
         except (socket.timeout, TimeoutError, OSError, http.client.HTTPException) as exc:
-            if bucket == "vibe":
-                skip_buckets_by_uid.setdefault(acct.uid, set()).add("api")
-            is_timeout_exc = _is_timeout_exception(exc)
-            if is_timeout_exc:
-                timeout_attempts += 1
-            preserve_warm_sticky = (idx == 0 and is_timeout_exc)
-            if session_key and not preserve_warm_sticky:
-                pool.demote_session(session_key, acct.uid)
-            wrapped = MistralUnavailable(
-                "流式首字超时或连接断开：%s" % _redact_sensitive_text(exc),
-                status=502,
-                code="stream_timeout",
+            _record_leg_failure(
+                idx, acct, bucket, attempt_started_mono, attempt_timeout, raw_resp, exc, is_preflight_io=True
             )
-            pool.note_failure(acct, wrapped, bucket=bucket)
-            elapsed_ms = int(round((time.monotonic() - attempt_started_mono) * 1000))
-            reused_flag = getattr(raw_resp, "_wb_pool_reused", getattr(exc, "_wb_pool_reused", None))
-            req_bytes = getattr(raw_resp, "_wb_req_bytes", 0) or est_payload_bytes
-            _log(
-                "mistral attempt %d/%d preflight failed: acct=%s bucket=%s model=%s bytes=%d elapsed=%dms limit=%.1fs reused=%s err=%s"
-                % (
-                    idx + 1,
-                    MAX_OPEN_ATTEMPTS,
-                    acct.uid[:12],
-                    bucket,
-                    upstream_model,
-                    int(req_bytes or 0),
-                    elapsed_ms,
-                    attempt_timeout,
-                    "?" if reused_flag is None else ("1" if reused_flag else "0"),
-                    str(exc)[:120],
-                ),
-                level="WARN",
-            )
-            last_exc = wrapped
         finally:
             if not transferred:
                 if stream is not None:
+                    stream._suppress_session_touch = True
                     stream.close()
                 else:
                     if raw_resp is not None:
@@ -3967,6 +4359,7 @@ def open_chat(
                         except Exception:
                             pass
                     pool.release(acct)
+            idx += idx_step
 
     pool.save_state()
     if last_exc is not None:
