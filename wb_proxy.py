@@ -65,6 +65,14 @@ except ValueError:
 CHAT_SLOT_WAIT_SECONDS = float(os.environ.get("WB_CHAT_SLOT_WAIT", 30))
 import socket
 import sys
+# Running `python3 wb_proxy.py` binds this module as `__main__`; alias it under
+# `wb_proxy` before importing local helpers so `import wb_proxy` shares live
+# runtime state instead of executing a second empty module copy. Guarding on
+# `__dict__ is globals()` also stops plain-dict `exec` wrappers from binding a stub.
+if __name__ == "__main__":
+    _main_mod = sys.modules.get(__name__)
+    if _main_mod is not None and getattr(_main_mod, "__dict__", None) is globals():
+        sys.modules.setdefault("wb_proxy", _main_mod)
 import threading
 import time
 import urllib.error
@@ -78,9 +86,7 @@ import wb_codearts
 import wb_egress
 import wb_ipintel
 import wb_lingxi
-import wb_loomy
-import wb_astudio
-import wb_trae
+import wb_mistral
 import wb_logstore
 import wb_media
 import wb_media_client
@@ -89,9 +95,11 @@ import wb_pool_media
 import wb_pool_scope
 import wb_pool_text
 import wb_pricing
+import wb_usage_db
 import wb_usage_io
 from wb_usage_board import UsageBoard
 import wb_settings
+import wb_image_format
 import wb_webprompts
 import wb_tiers
 import wb_upstream_pool
@@ -226,7 +234,7 @@ def port_owner_hint(port):
 def restart_hint():
     """Launcher that stops every running copy first."""
     return "restart-wb-proxy.bat" if IS_WINDOWS else "./restart-wb-proxy.sh"
-CURRENT_REALM = os.environ.get("WB_PROXY_DEFAULT_REALM", "intl")
+CURRENT_REALM = os.environ.get("WB_PROXY_DEFAULT_REALM", "cn")
 def detect_model_realm(model_id):
     if not model_id:
         return CURRENT_REALM
@@ -1075,6 +1083,10 @@ _CHAT_PATHS = (
     "/v1/responses", "/responses",
     "/v1/messages", "/messages",
 )
+_MISTRAL_INGRESS_BODY_PATHS = _CHAT_PATHS + (
+    "/v1/responses/compact", "/responses/compact",
+)
+_CHUNK_SIZE_HEX_RE = re.compile(rb"^[0-9a-fA-F]{1,16}\Z")
 
 # ---------------------------------------------------------------------------
 # Background-model redirection (desktop clients).
@@ -1233,7 +1245,7 @@ CORS_PATH_PREFIXES = ("/v1", "/chat", "/completions", "/models", "/responses")
 # /v1/usage reports account-level spend and is gated by the panel session.
 MANAGEMENT_PATH_PREFIXES = ("/v1/usage", "/usage", "/accounts", "/settings",
                             "/tasks", "/scheduler", "/panel", "/logs",
-                            "/codearts", "/lingxi", "/loomy", "/astudio", "/trae")
+                            "/codearts", "/lingxi", "/mistral")
 def cors_origin_allowed(path):
     """True when the OpenAI-style API path should advertise CORS."""
     path = (path or "").split("?")[0]
@@ -1243,14 +1255,12 @@ def cors_origin_allowed(path):
 _lock = threading.Lock()
 _login_lock = threading.Lock()
 _chat_slots = threading.BoundedSemaphore(MAX_CONCURRENT_CHAT)
-# 按出口隔离并发槽：WorkBuddy (intl/cn) 共用 _chat_slots，CodeArts / 灵犀 / Loomy 各有独立信号量，
-# 防止某一个慢上游（例如 Loomy 拥堵挂起）把全局 32 槽占满后拖垮其他健康出口。
+# 按出口隔离并发槽：WorkBuddy (cn) 共用 _chat_slots，CodeArts / 灵犀 / Mistral 各有独立信号量，
+# 防止某一个慢上游拥堵挂起后把全局 32 槽占满并拖垮其他健康出口。
 _REALM_CHAT_SLOTS = {
     "codearts": threading.BoundedSemaphore(MAX_CONCURRENT_CHAT),
     "lingxi": threading.BoundedSemaphore(MAX_CONCURRENT_CHAT),
-    "loomy": threading.BoundedSemaphore(MAX_CONCURRENT_CHAT),
-    "astudio": threading.BoundedSemaphore(MAX_CONCURRENT_CHAT),
-    "trae": threading.BoundedSemaphore(MAX_CONCURRENT_CHAT),
+    "mistral": threading.BoundedSemaphore(MAX_CONCURRENT_CHAT),
 }
 
 
@@ -1740,36 +1750,17 @@ def _sanitize_lingxi_public_error(message):
     return text
 
 
-def _sanitize_loomy_public_error(message):
-    """Strip vendor, domains and internal pool identifiers before returning Loomy errors."""
+def _sanitize_mistral_public_error(message):
+    """Strip vendor, domains, Bearer tokens and proxy credentials before returning Mistral errors."""
     text = str(message or "")
     if not text:
         return "上游服务请求异常，请稍后重试。"
+    text = re.sub(r"(https?://)[^/\s@]+@", r"\1***@", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bBearer\s+[\x21-\x7E]+", "Bearer ***", text, flags=re.IGNORECASE)
     text = re.sub(r"https?://[^\s\"'<>()]+", "upstream_url", text, flags=re.IGNORECASE)
-    text = re.sub(r"\b(?:[a-z0-9-]+\.)*(?:xunfei\.cn|xfinfr\.com)\b", "upstream_host", text, flags=re.IGNORECASE)
-    text = re.sub(r"讯飞|科大讯飞|\bloomy\b", "上游服务", text, flags=re.IGNORECASE)
-    return text
-
-
-def _sanitize_astudio_public_error(message):
-    """Strip vendor, domains and internal pool identifiers before returning AStudio errors."""
-    text = str(message or "")
-    if not text:
-        return "上游服务请求异常，请稍后重试。"
-    text = re.sub(r"https?://[^\s\"'<>()]+", "upstream_url", text, flags=re.IGNORECASE)
-    text = re.sub(r"\b(?:[a-z0-9-]+\.)*(?:xf-yun\.com|xfyun\.cn|xunfei\.cn)\b", "upstream_host", text, flags=re.IGNORECASE)
-    text = re.sub(r"讯飞|科大讯飞|星辰|\bastudio\b|\bastron\b", "上游服务", text, flags=re.IGNORECASE)
-    return text
-
-
-def _sanitize_trae_public_error(message):
-    """Strip vendor, domains and internal pool identifiers before returning Trae errors."""
-    text = str(message or "")
-    if not text:
-        return "上游服务请求异常，请稍后重试。"
-    text = re.sub(r"https?://[^\s\"'<>()]+", "upstream_url", text, flags=re.IGNORECASE)
-    text = re.sub(r"\b(?:[a-z0-9-]+\.)*(?:mchost\.guru|trae\.cn|trae\.com\.cn|trae\.ai|traeapi\.us|zijieapi\.com)\b", "upstream_host", text, flags=re.IGNORECASE)
-    text = re.sub(r"字节|抖音|\btrae\b|\bsolo\b", "上游服务", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(?:[a-z0-9-]+\.)*mistral\.ai\b", "upstream_host", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bmstr[A-Za-z0-9_-]{4,}\b", "***", text)
+    text = re.sub(r"\bmistral\b|\bvibe\b", "上游服务", text, flags=re.IGNORECASE)
     return text
 
 
@@ -1779,12 +1770,8 @@ def _sanitize_public_upstream_error(exc):
         return _sanitize_codearts_public_error(exc)
     if isinstance(exc, wb_lingxi.LingxiError):
         return _sanitize_lingxi_public_error(exc)
-    if isinstance(exc, wb_loomy.LoomyError):
-        return _sanitize_loomy_public_error(exc)
-    if isinstance(exc, wb_astudio.AStudioError):
-        return _sanitize_astudio_public_error(exc)
-    if isinstance(exc, wb_trae.TraeError):
-        return _sanitize_trae_public_error(exc)
+    if isinstance(exc, wb_mistral.MistralError):
+        return _sanitize_mistral_public_error(exc)
     return exc
 
 
@@ -1864,7 +1851,7 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None, gen_m
         # 那会让「按价目表统计」把媒体请求算进某个 chat 策略的样本里。
         row["cost_policy"] = "media"
     else:
-        row["cost_policy"] = (f"{realm}:unpriced" if realm in ("codearts", "lingxi", "loomy", "astudio", "trae")
+        row["cost_policy"] = (f"{realm}:unpriced" if realm in ("codearts", "lingxi", "mistral")
                               else wb_pricing.current_policy_id(model))
     # Only when the request had one: the panel shows a chip for rows that carry
     # the field, and a model without reasoning controls has nothing to report.
@@ -1933,19 +1920,20 @@ def record_upstream_usage(upstream, requested_model, usage, **kwargs):
 
 
 def _persist_usage(row, fail_label):
-    """Append one usage row as a JSONL line.
-
-    usage-summary.json used to be rewritten on every single request - a full
-    json.dumps of the running totals, a uniquely named temp file and an
-    os.replace, plus the deep copy that fed it. Nothing in the tree ever
-    loads that file (every aggregate re-reads usage.jsonl), so the work was
-    pure overhead on the request path. One append per request now.
-    """
+    """Persist one usage row to SQLite (WAL); fall back to JSONL only when SQLite is inactive."""
     try:
-        if not wb_usage_io.append_line(
+        if wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+            if not wb_usage_db.insert_row(
+                USAGE_LOG, row,
+                error_hook=lambda error: log("%s (sqlite): %s" % (fail_label, error)),
+            ):
+                return
+        else:
+            if not wb_usage_io.append_line(
                 USAGE_LOG, json.dumps(row, ensure_ascii=False),
-                lambda error: log("%s: %s" % (fail_label, error))):
-            return
+                lambda error: log("%s: %s" % (fail_label, error)),
+            ):
+                return
         # The daily guard is evaluated on the next request. Let its cached fold
         # observe this row immediately instead of handing the same account a
         # request for up to _STATS_TTL seconds after it crossed the limit.
@@ -1966,15 +1954,48 @@ def upstream_failure_response(handler, model, exc, t_start, key_id=None):
     判断；收到这里后，状态码只有一个决定点，用量行与客户端看到的是同一个。
     """
     message = str(exc)
-    status = 503 if message.startswith("no usable account") else 502
+    pool_empty = message.startswith("no usable account")
+    if pool_empty:
+        status = 503
+    else:
+        # 上游 5xx（如 CodeArts 504 Backend timeout / 503）如实透传对应状态码，
+        # 不再一律压成 502——否则客户端把「后端超时」误当网关故障。
+        passthrough = getattr(exc, "http_status", None)
+        status = passthrough if isinstance(passthrough, int) and 500 <= passthrough <= 599 else 502
     record_error(model, status, message,
                  elapsed_ms=int((time.time() - t_start) * 1000),
                  account=getattr(exc, "account_uid", None),
                  key=key_id)
+    public_msg = _sanitize_public_upstream_error(exc)
+    if pool_empty:
+        return handler._error(503, "%s - add or enable one at the dashboard (/)" % public_msg)
+    if status == 504:
+        return handler._error(504, "upstream timeout: %s" % public_msg)
     if status == 503:
-        return handler._error(503, message +
-                              " - add or enable one at the dashboard (/)")
-    return handler._error(502, "upstream unreachable: %s" % exc)
+        return handler._error(503, "upstream unavailable: %s" % public_msg)
+    return handler._error(status, "upstream unreachable: %s" % public_msg)
+
+
+def _stream_abort_error_meta(exc):
+    """Map mid-stream / non-stream aggregation exceptions to HTTP status & error types.
+
+    Preserves CodeArts retryable mid-stream 429 (``UPSTREAM_STREAM_REJECTED``)
+    and upstream 5xx (``CodeArtsServerError``) instead of collapsing them to 502.
+    Returns ``(status, openai_err_type, anthropic_err_type, stream_code)``.
+    """
+    if isinstance(exc, wb_codearts.CodeArtsServerError):
+        passthrough = getattr(exc, "http_status", None)
+        st = passthrough if isinstance(passthrough, int) and 500 <= passthrough <= 599 else 502
+        code = str(getattr(exc, "code", None) or ("upstream_%d" % st))
+        return st, "server_error", "api_error", code
+    if isinstance(exc, wb_codearts.CodeArtsError) and getattr(exc, "status", None) == 429:
+        code = str(getattr(exc, "code", None) or "rate_limit_error")
+        return 429, "rate_limit_error", "rate_limit_error", code
+    if isinstance(exc, wb_mistral.MistralBadRequest):
+        if getattr(exc, "status", None) == 413:
+            return 413, "request_too_large", "request_too_large", "request_too_large"
+        return 400, "invalid_request_error", "invalid_request_error", "invalid_request_error"
+    return 502, "server_error", "api_error", "upstream_stream_error"
 
 
 def record_error(model, status, message, elapsed_ms=None, account=None,
@@ -2105,14 +2126,150 @@ def _perf_stats_scope(sample, realm, range, since, until):
     return r, lo, hi, key
 
 
+def _perf_stats_from_sqlite(sample=5000, realm=None, since=None, until=None):
+    """Latency percentiles + derived rates queried directly from SQLite numeric columns."""
+    rows, sample_capped, sample_from = wb_usage_db.query_perf_samples(
+        USAGE_LOG, sample=sample, realm=realm, since_at=since, until_at=until,
+    )
+    ttfts, gens, walls, hits, tok_rates = [], [], [], [], []
+    total = ok = err = aborted = 0
+    m_buckets = {}
+    mr_buckets = {}
+    ma_buckets = {}
+    for _at, raw_realm, raw_model, raw_acct, raw_outcome, ttft_ms, gen_ms, elapsed_ms, tps, hit_pct in rows:
+        total += 1
+        outcome = raw_outcome or "completed"
+        m_id = raw_model or "unknown"
+        r_realm = raw_realm or detect_model_realm(m_id)
+        acct_key = raw_acct or "(unattributed)"
+        mb = m_buckets.setdefault(m_id, {"total": 0, "ok": 0, "err": 0, "aborted": 0,
+                                         "ttfts": [], "gens": [], "walls": [],
+                                         "tok_rates": [], "hits": []})
+        rb = mr_buckets.setdefault(m_id, {}).setdefault(
+            r_realm, {"total": 0, "ok": 0, "err": 0, "aborted": 0,
+                      "ttfts": [], "gens": [], "walls": [],
+                      "tok_rates": [], "hits": []})
+        ab = ma_buckets.setdefault(m_id, {}).setdefault(r_realm, {}).setdefault(
+            acct_key, {"total": 0, "ok": 0, "err": 0, "aborted": 0,
+                       "ttfts": [], "gens": [], "walls": [],
+                       "tok_rates": [], "hits": []})
+        mb["total"] += 1
+        rb["total"] += 1
+        ab["total"] += 1
+        if outcome == "client_aborted":
+            aborted += 1
+            for b in (mb, rb, ab):
+                b["aborted"] += 1
+                if elapsed_ms:
+                    b["walls"].append(elapsed_ms)
+            if elapsed_ms:
+                walls.append(elapsed_ms)
+            continue
+        if outcome != "completed":
+            err += 1
+            for b in (mb, rb, ab):
+                b["err"] += 1
+                if elapsed_ms:
+                    b["walls"].append(elapsed_ms)
+            if elapsed_ms:
+                walls.append(elapsed_ms)
+            continue
+        ok += 1
+        for b in (mb, rb, ab):
+            b["ok"] += 1
+        if ttft_ms is not None:
+            ttfts.append(ttft_ms)
+            for b in (mb, rb, ab):
+                b["ttfts"].append(ttft_ms)
+        if gen_ms is not None:
+            gens.append(gen_ms)
+            for b in (mb, rb, ab):
+                b["gens"].append(gen_ms)
+        if elapsed_ms is not None:
+            walls.append(elapsed_ms)
+            for b in (mb, rb, ab):
+                b["walls"].append(elapsed_ms)
+        if tps:
+            tok_rates.append(tps)
+            for b in (mb, rb, ab):
+                b["tok_rates"].append(tps)
+        if hit_pct is not None:
+            hits.append(hit_pct)
+            for b in (mb, rb, ab):
+                b["hits"].append(hit_pct)
+
+    block = _perf_block
+    return {
+        "sampled": total,
+        "sample_from": sample_from,
+        "sample_capped": sample_capped,
+        "success": ok,
+        "errors": err,
+        "client_aborted": aborted,
+        "success_rate_pct": round(ok * 100.0 / (ok + err), 1) if (ok + err) else None,
+        "ttft_ms": block(ttfts),
+        "generation_ms": block(gens),
+        "wall_ms": block(walls),
+        "tokens_per_sec": block(tok_rates),
+        "cache_hit_pct": block(hits),
+        "by_model": {
+            mid: {
+                "requests": mb["total"],
+                "errors": mb["err"],
+                "client_aborted": mb["aborted"],
+                "success_rate_pct": round(mb["ok"] * 100.0 / (mb["ok"] + mb["err"]), 1)
+                                     if (mb["ok"] + mb["err"]) else None,
+                "ttft_ms": block(mb["ttfts"]),
+                "generation_ms": block(mb["gens"]),
+                "wall_ms": block(mb["walls"]),
+                "tokens_per_sec": block(mb["tok_rates"]),
+                "cache_hit_pct": block(mb["hits"]),
+            } for mid, mb in m_buckets.items()
+        },
+        "by_model_realm": {
+            mid: {
+                rlm: {
+                    "requests": rb["total"],
+                    "errors": rb["err"],
+                    "client_aborted": rb["aborted"],
+                    "success_rate_pct": round(rb["ok"] * 100.0 / (rb["ok"] + rb["err"]), 1)
+                                         if (rb["ok"] + rb["err"]) else None,
+                    "ttft_ms": block(rb["ttfts"]),
+                    "generation_ms": block(rb["gens"]),
+                    "wall_ms": block(rb["walls"]),
+                    "tokens_per_sec": block(rb["tok_rates"]),
+                    "cache_hit_pct": block(rb["hits"]),
+                } for rlm, rb in realms.items()
+            } for mid, realms in mr_buckets.items()
+        },
+        "by_model_acct": {
+            mid: {
+                rlm: {
+                    acct: {
+                        "requests": ab["total"],
+                        "errors": ab["err"],
+                        "client_aborted": ab["aborted"],
+                        "success_rate_pct": round(ab["ok"] * 100.0 / (ab["ok"] + ab["err"]), 1)
+                                             if (ab["ok"] + ab["err"]) else None,
+                        "ttft_ms": block(ab["ttfts"]),
+                        "generation_ms": block(ab["gens"]),
+                        "wall_ms": block(ab["walls"]),
+                        "tokens_per_sec": block(ab["tok_rates"]),
+                        "cache_hit_pct": block(ab["hits"]),
+                    } for acct, ab in accts.items()
+                } for rlm, accts in realms.items()
+            } for mid, realms in ma_buckets.items()
+        },
+    }
+
+
 def perf_stats(sample=5000, realm=None, ttl=None, range=None, since=None, until=None):
     """Cached wrapper: parsing thousands of rows is CPU-heavy, and the
     dashboard polls this endpoint every few seconds.
 
     Rebuilds under the lock so a burst of pollers cannot each start their own
-    scan of the log. The rebuild itself is incremental: _perf_stats_incremental
-    keeps a ring of the last `sample` rows per (sample, realm, window) key and
-    only folds the bytes appended since the last rebuild (see there)."""
+    scan of the log. When SQLite is ready, fetches only numeric columns directly
+    via indexed LIMIT; otherwise falls back to incremental JSONL ring folding."""
     ttl = _STATS_TTL if ttl is None else ttl
     r, lo, hi, key = _perf_stats_scope(sample, realm, range, since, until)
     now = time.time()
@@ -2120,6 +2277,13 @@ def perf_stats(sample=5000, realm=None, ttl=None, range=None, since=None, until=
         hit = _perf_cache.get(key)
         if hit is not None and (now - hit[0]) < ttl:
             return hit[1]
+        if wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+            try:
+                data = _perf_stats_from_sqlite(key[0], r, lo, hi)
+                _perf_cache[key] = (time.time(), data)
+                return data
+            except Exception as exc:
+                log("usage_db perf query failed, falling back to jsonl: %s" % exc)
         data = _perf_stats_incremental(key, key[0], r, lo, hi)
         _perf_cache[key] = (time.time(), data)
     return data
@@ -2966,6 +3130,18 @@ def daily_usage_stats(ttl=None):
         c = _daily_usage
         if c["day"] == day and c["totals"] is not None and (now - c["at"]) < ttl:
             return _daily_state_copy(c)
+        if wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+            try:
+                state = wb_usage_db.query_daily_stats(USAGE_LOG, _local_midnight())
+                c["day"] = day
+                c["totals"] = state["tokens"]
+                c["credits"] = state["credits"]
+                c["models"] = state["models"]
+                c["keytokens"] = state["keytokens"]
+                c["at"] = time.time()
+                return _daily_state_copy(c)
+            except Exception as exc:
+                log("usage_db daily stats failed, falling back to jsonl: %s" % exc)
         # A new day keeps the byte offset: everything past it is today's, and
         # the midnight filter drops whatever old rows are still unread.
         if c["day"] == day and c["totals"] is not None:
@@ -3091,18 +3267,10 @@ def _sync_redis_ttl():
     except Exception:
         lx_ttl = 30
     try:
-        lm_ttl = int(wb_loomy.load_config(ACCOUNTS_DIR).get("core_session_ttl_minutes") or 30)
+        ms_ttl = int(wb_mistral.load_config(ACCOUNTS_DIR).get("core_session_ttl_minutes") or 30)
     except Exception:
-        lm_ttl = 30
-    try:
-        as_ttl = int(wb_astudio.load_config(ACCOUNTS_DIR).get("core_session_ttl_minutes") or 30)
-    except Exception:
-        as_ttl = 30
-    try:
-        tr_ttl = int(wb_trae.load_config(ACCOUNTS_DIR).get("core_session_ttl_minutes") or 30)
-    except Exception:
-        tr_ttl = 30
-    REDIS_SYNC.set_ttl(max(300, max(wb_ttl, ca_ttl, lx_ttl, lm_ttl, as_ttl, tr_ttl) * 120))
+        ms_ttl = 30
+    REDIS_SYNC.set_ttl(max(300, max(wb_ttl, ca_ttl, lx_ttl, ms_ttl) * 120))
 
 
 def apply_core_pool(refresh=False):
@@ -4625,6 +4793,8 @@ def _usage_log_key(path=None):
     """
     try:
         if path is None or path == USAGE_LOG:
+            if wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+                return wb_usage_db.cursor_key(USAGE_LOG)
             return wb_usage_io.log_key(USAGE_LOG)
         info = os.stat(path)
         return (info.st_size, info.st_dev, info.st_ino)
@@ -4663,6 +4833,12 @@ def _log_tail_signature(offset, path=None):
     """
     if offset <= 0:
         return b""
+    if (path is None or path == USAGE_LOG) and wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+        try:
+            key = wb_usage_db.cursor_key(USAGE_LOG)
+            return ("sqlite:%d:%d:%d" % (int(offset), key[1], key[2])).encode("ascii")
+        except Exception:
+            return None
     try:
         with _open_usage_or_file(path) as fh:
             start = max(0, offset - _TAIL_SIGNATURE)
@@ -5087,6 +5263,23 @@ _usage_scan_local = threading.local()
 def _scan_usage_from(offset, fold, stop_at=None, skip=None, skip_raw=None, path=None,
                      bounds=None):
     is_usage = path is None or path == USAGE_LOG
+    if is_usage and wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+        since_at = bounds[0] if (bounds is not None and len(bounds) >= 1) else None
+        until_at = bounds[1] if (bounds is not None and len(bounds) >= 2) else None
+        last_id = int(offset or 0)
+        try:
+            for row_id, row in wb_usage_db.iter_rows(
+                USAGE_LOG,
+                after_id=last_id,
+                max_id=stop_at,
+                since_at=since_at,
+                until_at=until_at,
+            ):
+                last_id = row_id
+                fold(row)
+        except Exception as exc:
+            return last_id, exc
+        return last_id, None
     batch = getattr(_usage_scan_local, "batch", None) if is_usage else None
     if batch is not None:
         ceiling, parsed, boundaries = batch
@@ -5927,7 +6120,11 @@ def _usage_snapshot_uncached(realm=None, since=None, until=None):
         snap = _usage_snapshot_window(r, since, until, pricing_on)
     snap["started"] = _usage.get("started", time.time())
     snap["since"] = wb_time.iso_seconds(snap.get("started", time.time()))
-    snap["log_file"] = USAGE_LOG
+    snap["log_file"] = (
+        wb_usage_db.db_path_for_usage_log(USAGE_LOG) + " (SQLite)"
+        if wb_usage_db.is_ready_for_usage_log(USAGE_LOG)
+        else USAGE_LOG
+    )
     snap["realm"] = r or "all"
     # Cost figures are CNY; the panel divides by this rate to show USD
     # without a round trip.
@@ -5948,24 +6145,10 @@ def _usage_snapshot_uncached(realm=None, since=None, until=None):
     except Exception:
         pass
     try:
-        lm_pool = wb_loomy.pool_for(ACCOUNTS_DIR, trigger_auto=False)
-        for lm in list(lm_pool.accounts):
-            if lm.uid and lm.uid not in acct_map:
-                acct_map[lm.uid] = {"nickname": lm.nickname, "realm": "loomy"}
-    except Exception:
-        pass
-    try:
-        as_pool = wb_astudio.pool_for(ACCOUNTS_DIR, trigger_auto=False)
-        for ast in list(as_pool.accounts):
-            if ast.uid and ast.uid not in acct_map:
-                acct_map[ast.uid] = {"nickname": ast.nickname, "realm": "astudio"}
-    except Exception:
-        pass
-    try:
-        tr_pool = wb_trae.pool_for(ACCOUNTS_DIR, trigger_auto=False)
-        for tr in list(tr_pool.accounts):
-            if tr.uid and tr.uid not in acct_map:
-                acct_map[tr.uid] = {"nickname": tr.nickname, "realm": "trae"}
+        ms_pool = wb_mistral.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+        for ms in ms_pool.snapshot_accounts():
+            if ms.uid and ms.uid not in acct_map:
+                acct_map[ms.uid] = {"nickname": ms.nickname, "realm": "mistral"}
     except Exception:
         pass
     snap["accounts_map"] = acct_map
@@ -6323,14 +6506,28 @@ def _usage_timeseries_scan(realm, lo, hi, step):
     }
 
 
-def _usage_timeseries_uncached(realm, lo, hi, step):
-    """窗口序列：优先由日/小时桶/分钟环切片，不成立时整段扫描。
+def _usage_timeseries_sqlite(realm, lo, hi, step):
+    if step == 86400:
+        origin = _local_midnight(lo)
+    elif step == 3600:
+        origin = _local_hour_start(lo)
+    elif step == 60:
+        origin = (int(lo) // 60) * 60
+    else:
+        origin = lo
+    return wb_usage_db.query_timeseries(
+        USAGE_LOG, realm=realm, lo=lo, hi=hi, step=step, origin=origin,
+        credit_limit=_SERIES_CREDITS_KEEP,
+    )
 
-    切片只在「桶宽与窗口对齐」时才是同一件事，所以先按桶宽判断要不要惊动
-    状态：日/小时桶要求窗口起点是本地午夜，分钟环要求起点落在分钟格点上
-    （lo 是 60 的整数倍）。两条都不成立的自定义区间根本不折状态，也就不会
-    为它们白扫一遍。
-    """
+
+def _usage_timeseries_uncached(realm, lo, hi, step):
+    """窗口序列：SQLite 就绪时直接 SQL 分桶；否则回退旧日/小时桶切片与扫描。"""
+    if wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+        try:
+            return _usage_timeseries_sqlite(realm, lo, hi, step)
+        except Exception as exc:
+            log("usage_db timeseries failed, falling back to jsonl: %s" % exc)
     if step in (3600, 86400):
         day_key = _window_day_key(lo)
     elif step == 60:
@@ -6378,6 +6575,11 @@ def count_usage_rows(realm=None):
     # 先归一化：桶键就是 realm 字符串本身，字面 "all" 会被当成一个永远不存在
     # 的桶（realm_scope 把它映射成 None = 总数）。
     realm = realm_scope(realm)
+    if wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+        try:
+            return wb_usage_db.count_rows(USAGE_LOG, realm=realm)
+        except Exception as exc:
+            log("usage_db count failed, falling back to jsonl: %s" % exc)
     r = realm or ""
     now = time.time()
     with _count_lock:
@@ -7296,9 +7498,13 @@ _recent_replies = OrderedDict()
 
 def _recent_reply_stamp():
     pricing = _pricing_inputs()
-    return (USAGE_LOG, wb_usage_io.log_key(USAGE_LOG), wb_usage_io.active_stamp(USAGE_LOG),
-            _realm_inputs(), wb_usage_io.active_stamp(wb_settings.settings_path(ACCOUNTS_DIR)),
-            tuple(_object_digest(item) for item in pricing) if pricing else None,
+    pricing_sig = tuple(_object_digest(item) for item in pricing) if pricing else None
+    settings_stamp = wb_usage_io.active_stamp(wb_settings.settings_path(ACCOUNTS_DIR))
+    if wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+        return ("sqlite", wb_usage_db.revision_token(USAGE_LOG),
+                settings_stamp, pricing_sig, wb_pricing.usd_cny())
+    return ("jsonl", USAGE_LOG, wb_usage_io.log_key(USAGE_LOG), wb_usage_io.active_stamp(USAGE_LOG),
+            _realm_inputs(), settings_stamp, pricing_sig,
             wb_pricing.usd_cny(), _recent_index_enabled(), RECENT_FILTER_SCAN_ROWS)
 
 
@@ -7369,33 +7575,51 @@ def recent_usage(limit=100, realm=None, page=1, account=None, model=None, key=No
         filters["req_id"] = str(req_id)
     scanned = None
     total_exact = True
-    if filters:
-        matches, scanned, truncated = _recent_scan_filtered(realm, page * limit, filters)
-        total = len(matches)
-        total_exact = not truncated
-        total_pages = max(1, (total + limit - 1) // limit)
-        # 截断时最后一条命中的行后面可能还藏着更多：多给一页，让「下一页」把
-        # 剩下的读出来；读不满一页时前端就知道到头了。
-        if truncated and total and total % limit == 0:
-            total_pages += 1
-        page = min(page, total_pages)
-        start_idx = (page - 1) * limit
-        page_rows = matches[start_idx:start_idx + limit]
-    else:
-        index = _recent_index_ready(realm_filtered=bool(realm))
-        page_rows = None
-        if index is not None:
-            total = _recent_index_total(index, realm)
-            total_pages = max(1, (total + limit - 1) // limit) if total > 0 else 1
+    used_sqlite = False
+    if wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+        try:
+            page_rows, total, page, total_pages = wb_usage_db.query_recent(
+                USAGE_LOG,
+                limit=limit,
+                realm=realm,
+                page=page,
+                account=filters.get("account"),
+                model=filters.get("model"),
+                key=filters.get("key"),
+                outcome=filters.get("outcome"),
+                req_id=filters.get("req_id"),
+            )
+            used_sqlite = True
+        except Exception as exc:
+            log("usage_db recent query failed, falling back to jsonl: %s" % exc)
+    if not used_sqlite:
+        if filters:
+            matches, scanned, truncated = _recent_scan_filtered(realm, page * limit, filters)
+            total = len(matches)
+            total_exact = not truncated
+            total_pages = max(1, (total + limit - 1) // limit)
+            # 截断时最后一条命中的行后面可能还藏着更多：多给一页，让「下一页」把
+            # 剩下的读出来；读不满一页时前端就知道到头了。
+            if truncated and total and total % limit == 0:
+                total_pages += 1
             page = min(page, total_pages)
-            page_rows = _recent_index_page(index, realm, page, limit)
-            if page_rows is None:
-                index = None
-        if index is None:
-            total = count_usage_rows(realm)
-            total_pages = max(1, (total + limit - 1) // limit) if total > 0 else 1
-            page = min(page, total_pages)
-            page_rows = _recent_backward_page(realm, page, limit)
+            start_idx = (page - 1) * limit
+            page_rows = matches[start_idx:start_idx + limit]
+        else:
+            index = _recent_index_ready(realm_filtered=bool(realm))
+            page_rows = None
+            if index is not None:
+                total = _recent_index_total(index, realm)
+                total_pages = max(1, (total + limit - 1) // limit) if total > 0 else 1
+                page = min(page, total_pages)
+                page_rows = _recent_index_page(index, realm, page, limit)
+                if page_rows is None:
+                    index = None
+            if index is None:
+                total = count_usage_rows(realm)
+                total_pages = max(1, (total + limit - 1) // limit) if total > 0 else 1
+                page = min(page, total_pages)
+                page_rows = _recent_backward_page(realm, page, limit)
     # Equivalent-token cost per row at OpenRouter list prices, computed here
     # so every consumer of /usage/recent gets the same number. Each row is
     # priced against the version that was in force when it happened, and says
@@ -7445,6 +7669,8 @@ def recent_usage(limit=100, realm=None, page=1, account=None, model=None, key=No
         "filters": filters or None,
         "scanned": scanned,
         "total_exact": total_exact,
+        "storage": "sqlite" if used_sqlite else "jsonl",
+        "db_file": wb_usage_db.db_path_for_usage_log(USAGE_LOG) if used_sqlite else None,
     }
 POOL = None
 # Dispatch views over the one shared AccountPool. The pool owns credentials,
@@ -7545,18 +7771,8 @@ def _core_pool_view():
     except Exception:
         pass
     try:
-        lm_pool = wb_loomy.pool_for(ACCOUNTS_DIR, trigger_auto=False)
-        status["loomy"] = lm_pool.core_pool_status()
-    except Exception:
-        pass
-    try:
-        as_pool = wb_astudio.pool_for(ACCOUNTS_DIR, trigger_auto=False)
-        status["astudio"] = as_pool.core_pool_status()
-    except Exception:
-        pass
-    try:
-        tr_pool = wb_trae.pool_for(ACCOUNTS_DIR, trigger_auto=False)
-        status["trae"] = tr_pool.core_pool_status()
+        ms_pool = wb_mistral.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+        status["mistral"] = ms_pool.core_pool_status()
     except Exception:
         pass
     return status
@@ -7669,10 +7885,10 @@ def realm_state_file():
 def _realm_selectable(realm):
     """这个出口现在能不能被选中。
 
-    intl/cn 永远可用；codearts 只有配置完整时才可用，避免持久化了一个已经
+    cn 永远可用；codearts/lingxi/mistral 只有配置完整时才可用，避免持久化了一个已经
     被删掉/关闭的出口，进程起来后所有未绑定 Key 都打到 503。
     """
-    if realm in ("intl", "cn"):
+    if realm == "cn":
         return True
     if realm == "codearts":
         try:
@@ -7684,84 +7900,52 @@ def _realm_selectable(realm):
             return wb_settings.lingxi_configured(ACCOUNTS_DIR)
         except Exception:
             return False
-    if realm == "loomy":
+    if realm == "mistral":
         try:
-            return wb_settings.loomy_configured(ACCOUNTS_DIR)
-        except Exception:
-            return False
-    if realm == "astudio":
-        try:
-            return wb_settings.astudio_configured(ACCOUNTS_DIR)
-        except Exception:
-            return False
-    if realm == "trae":
-        try:
-            return wb_settings.trae_configured(ACCOUNTS_DIR)
+            return wb_settings.mistral_configured(ACCOUNTS_DIR)
         except Exception:
             return False
     return False
 
 
 def realm_options():
-    """看板/`/realm` 的出口选项。CodeArts/灵犀/Loomy/AStudio/Trae 未配置时不出现在列表里。"""
-    options = ["intl", "cn"]
+    """看板/`/realm` 的出口选项。CodeArts/灵犀/Mistral 未配置时不出现在列表里。"""
+    options = ["cn"]
     if _realm_selectable("codearts"):
         options.append("codearts")
     if _realm_selectable("lingxi"):
         options.append("lingxi")
-    if _realm_selectable("loomy"):
-        options.append("loomy")
-    if _realm_selectable("astudio"):
-        options.append("astudio")
-    if _realm_selectable("trae"):
-        options.append("trae")
+    if _realm_selectable("mistral"):
+        options.append("mistral")
     return options
 
 
 def reconcile_codearts_realm():
-    """CodeArts 被关闭/删配置后，把默认出口从 codearts 收敛回 intl。
+    """CodeArts 被关闭/删配置后，把默认出口从 codearts 收敛回 cn。
 
     返回 True 表示真的发生了收敛；调用方（设置保存）据此给看板带一条 warning。
     """
     if CURRENT_REALM == "codearts" and not _realm_selectable("codearts"):
-        save_persisted_realm("intl")
-        log("codearts realm disabled; default exit reset to intl")
+        save_persisted_realm("cn")
+        log("codearts realm disabled; default exit reset to cn")
         return True
     return False
 
 
 def reconcile_lingxi_realm():
-    """灵犀被关闭后，把默认出口从 lingxi 收敛回 intl。"""
+    """灵犀被关闭后，把默认出口从 lingxi 收敛回 cn。"""
     if CURRENT_REALM == "lingxi" and not _realm_selectable("lingxi"):
-        save_persisted_realm("intl")
-        log("lingxi realm disabled; default exit reset to intl")
+        save_persisted_realm("cn")
+        log("lingxi realm disabled; default exit reset to cn")
         return True
     return False
 
 
-def reconcile_loomy_realm():
-    """Loomy 被关闭后，把默认出口从 loomy 收敛回 intl。"""
-    if CURRENT_REALM == "loomy" and not _realm_selectable("loomy"):
-        save_persisted_realm("intl")
-        log("loomy realm disabled; default exit reset to intl")
-        return True
-    return False
-
-
-def reconcile_astudio_realm():
-    """AStudio 被关闭后，把默认出口从 astudio 收敛回 intl。"""
-    if CURRENT_REALM == "astudio" and not _realm_selectable("astudio"):
-        save_persisted_realm("intl")
-        log("astudio realm disabled; default exit reset to intl")
-        return True
-    return False
-
-
-def reconcile_trae_realm():
-    """Trae 被关闭后，把默认出口从 trae 收敛回 intl。"""
-    if CURRENT_REALM == "trae" and not _realm_selectable("trae"):
-        save_persisted_realm("intl")
-        log("trae realm disabled; default exit reset to intl")
+def reconcile_mistral_realm():
+    """Mistral 被关闭后，把默认出口从 mistral 收敛回 cn。"""
+    if CURRENT_REALM == "mistral" and not _realm_selectable("mistral"):
+        save_persisted_realm("cn")
+        log("mistral realm disabled; default exit reset to cn")
         return True
     return False
 
@@ -7774,20 +7958,22 @@ def load_persisted_realm():
             with open(path, "r", encoding="utf-8") as fh:
                 d = json.load(fh)
                 r = d.get("realm")
-                if r in ("intl", "cn", "codearts", "lingxi", "loomy", "astudio", "trae"):
-                    if r in ("codearts", "lingxi", "loomy", "astudio", "trae") and not _realm_selectable(r):
+                if r in ("cn", "codearts", "lingxi", "mistral"):
+                    if r in ("codearts", "lingxi", "mistral") and not _realm_selectable(r):
                         log("persisted realm '%s' is not configured; "
-                            "falling back to intl" % r)
+                            "falling back to cn" % r)
+                        CURRENT_REALM = "cn"
                         return CURRENT_REALM
                     CURRENT_REALM = r
                     return CURRENT_REALM
         except Exception as e:
             log("could not load active realm: %s" % e)
+    CURRENT_REALM = "cn"
     return CURRENT_REALM
 def save_persisted_realm(realm):
     global CURRENT_REALM
-    if realm in ("intl", "cn", "codearts", "lingxi", "loomy", "astudio", "trae"):
-        if realm in ("codearts", "lingxi", "loomy", "astudio", "trae") and not _realm_selectable(realm):
+    if realm in ("cn", "codearts", "lingxi", "mistral"):
+        if realm in ("codearts", "lingxi", "mistral") and not _realm_selectable(realm):
             return CURRENT_REALM
         CURRENT_REALM = realm
         try:
@@ -8415,21 +8601,7 @@ def proxy_slots_view():
     except Exception:
         pass
     try:
-        for account in wb_loomy.pool_for(ACCOUNTS_DIR).accounts:
-            slot_id = account.proxy_slot
-            if slot_id and not account.disabled:
-                counts[slot_id] = counts.get(slot_id, 0) + 1
-    except Exception:
-        pass
-    try:
-        for account in wb_astudio.pool_for(ACCOUNTS_DIR).accounts:
-            slot_id = account.proxy_slot
-            if slot_id and not account.disabled:
-                counts[slot_id] = counts.get(slot_id, 0) + 1
-    except Exception:
-        pass
-    try:
-        for account in wb_trae.pool_for(ACCOUNTS_DIR).accounts:
+        for account in wb_mistral.pool_for(ACCOUNTS_DIR).snapshot_accounts():
             slot_id = account.proxy_slot
             if slot_id and not account.disabled:
                 counts[slot_id] = counts.get(slot_id, 0) + 1
@@ -8665,12 +8837,12 @@ def _usage_by_account_buckets():
 
 
 def _usage_by_account_uncached():
-    """Aggregate the JSONL log per account id.
-
-    Incremental: the fold is carried over and refreshed with the rows appended
-    since the last call, so this costs what the new traffic costs instead of
-    what the whole log costs.
-    """
+    """Aggregate usage per account id (direct SQLite GROUP BY when ready)."""
+    if wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+        try:
+            return wb_usage_db.query_by_account(USAGE_LOG)
+        except Exception as exc:
+            log("usage_db by_account failed, falling back to jsonl: %s" % exc)
     buckets = _usage_by_account_buckets()
     out = sorted(buckets.values(), key=lambda b: -b["total_tokens"])
     for item in out:
@@ -11084,6 +11256,9 @@ def _apply_archive_rollup(readers, segment, chunks):
 
 def _warm_usage_board(stop, progress):
     """Advance the three dashboard folds together, sharing each parsed batch."""
+    if wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+        progress(0, 0)
+        return
     target = wb_usage_io.log_key(USAGE_LOG)[0]
     readers = (
         ("snapshot", _usage_snap_state_lock, _usage_snap_state, _usage_snap_state_ready),
@@ -11156,6 +11331,8 @@ def _warm_usage_board(stop, progress):
 
 
 def _maintain_usage_archive(stop):
+    if wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+        return
     limit = wb_usage_io.rotation_bytes()
     wb_usage_io.rotate(USAGE_LOG, limit)
     wb_usage_io.maintain_archive(USAGE_LOG, limit, stop)
@@ -11168,7 +11345,14 @@ def _maintain_usage_archive(stop):
 
 
 def _board_series(lo, hi, step):
-    """Reuse full days, with exact row scans for the two edges."""
+    """Reuse full days, with exact row scans for the two edges (direct SQL in SQLite mode)."""
+    if wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+        try:
+            out = _usage_timeseries_sqlite(None, lo, hi, step)
+            out.pop("credits", None)
+            return out
+        except Exception as exc:
+            log("usage_db board series failed, falling back to jsonl: %s" % exc)
     parts = None
     if step in (3600, 86400):
         with _series_state_lock:
@@ -11292,7 +11476,12 @@ def _preview_usage_today(key, stop):
 
 
 def _start_usage_board():
-    board = UsageBoard(lambda: wb_usage_io.log_key(USAGE_LOG), _maintain_usage_archive,
+    def _board_stamp():
+        if wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+            return wb_usage_db.revision_token(USAGE_LOG)
+        return wb_usage_io.log_key(USAGE_LOG)
+
+    board = UsageBoard(_board_stamp, _maintain_usage_archive,
                        _build_usage_board, lambda exc: log(
                            "usage dashboard: %s" % exc, level="WARN", tag="usage"),
                        preview=_preview_usage_today)
@@ -11358,11 +11547,9 @@ _USAGE_CACHE_KINDS = ("snapshot", "by_account", "analytics", "series",
 
 
 def _usage_cache_enabled():
-    """落盘总开关，默认开；WB_USAGE_CACHE=0 关。
-
-    每次调用都读环境变量而不是在导入时定死：现场用它紧急关掉，测试用它在一
-    个进程里来回切，而一次 os.environ.get 的开销在刷新路径上可以忽略。
-    """
+    """落盘总开关，默认开；WB_USAGE_CACHE=0 关，SQLite 模式下自动停用 JSON 聚合缓存落盘。"""
+    if wb_usage_db.is_ready_for_usage_log(USAGE_LOG):
+        return False
     return os.environ.get("WB_USAGE_CACHE", "1").strip().lower() not in (
         "0", "false", "no", "off")
 
@@ -13122,9 +13309,7 @@ def runtime_settings_view():
         "identity_version_defaults": wb_identity.default_versions(),
         "codearts": wb_codearts.masked_config(ACCOUNTS_DIR),
         "lingxi": wb_lingxi.masked_config(ACCOUNTS_DIR),
-        "loomy": wb_loomy.masked_config(ACCOUNTS_DIR),
-        "astudio": wb_astudio.masked_config(ACCOUNTS_DIR),
-        "trae": wb_trae.masked_config(ACCOUNTS_DIR),
+        "mistral": wb_mistral.masked_config(ACCOUNTS_DIR),
         "daily_activity": wb_settings.daily_activity_enabled(ACCOUNTS_DIR),
         "daily_chat_web": wb_settings.daily_chat_web(ACCOUNTS_DIR),
         "daily_chat_web_timeout":
@@ -13161,6 +13346,8 @@ def runtime_settings_view():
         "daily_chat_web_fallback_activity":
             wb_settings.daily_chat_web_fallback_activity(ACCOUNTS_DIR),
         "local_web_tools": wb_settings.local_web_tools(ACCOUNTS_DIR),
+        "image_format_policy": wb_settings.image_format_policy(ACCOUNTS_DIR),
+        "image_format_policy_effective": wb_image_format.policy(ACCOUNTS_DIR),
         "remaining_priority_enabled":
             wb_settings.remaining_priority_enabled(ACCOUNTS_DIR),
         "egress_backoff_enabled":
@@ -13559,20 +13746,84 @@ def prebind_prefix_second_turn(chat, pool=None):
             pass
 
 
+def _feed_fingerprint_obj(hasher, obj, depth=0):
+    """Stream deterministic canonical bytes of *obj* directly into *hasher*.
+
+    Avoids multi-megabyte `json.dumps(..., sort_keys=True)` copies on requests
+    carrying large Base64 images; feeding UTF-8 bytes directly into OpenSSL's
+    `hashlib.sha256` releases the GIL and cuts peak memory from ~88 MiB to <1 MiB.
+    """
+    if depth > 32:
+        hasher.update(b"D;")
+        return
+    if obj is None:
+        hasher.update(b"N;")
+        return
+    if isinstance(obj, bool):
+        hasher.update(b"B1;" if obj else b"B0;")
+        return
+    if isinstance(obj, int):
+        hasher.update(("I%d;" % obj).encode("ascii"))
+        return
+    if isinstance(obj, float):
+        hasher.update(("F%r;" % obj).encode("ascii"))
+        return
+    if isinstance(obj, str):
+        raw = obj.encode("utf-8", "backslashreplace")
+        hasher.update(("S%d:" % len(raw)).encode("ascii"))
+        hasher.update(raw)
+        hasher.update(b";")
+        return
+    if isinstance(obj, dict):
+        hasher.update(b"{")
+        for k in sorted(obj.keys(), key=str):
+            kb = str(k).encode("utf-8", "backslashreplace")
+            hasher.update(("K%d:" % len(kb)).encode("ascii"))
+            hasher.update(kb)
+            hasher.update(b":")
+            _feed_fingerprint_obj(hasher, obj[k], depth + 1)
+        hasher.update(b"}")
+        return
+    if isinstance(obj, (list, tuple)):
+        hasher.update(b"[")
+        for item in obj:
+            _feed_fingerprint_obj(hasher, item, depth + 1)
+            hasher.update(b",")
+        hasher.update(b"]")
+        return
+    raw = str(obj).encode("utf-8", "backslashreplace")
+    hasher.update(("O%d:" % len(raw)).encode("ascii"))
+    hasher.update(raw)
+    hasher.update(b";")
+
+
 def prompt_fingerprint(messages):
-    """Privacy-safe fingerprint of the outgoing prompt.
-    Cache hits need a byte-identical prefix, so these hashes answer "is my
-    prefix stable / is my conversation continuous?" without storing any text.
+    """Privacy-safe incremental fingerprint of the outgoing prompt.
+
+    Streams `messages` in a single pass with no leading length prefix so
+    `prompt_fingerprint(msgs[:-1])["msgs_sha"] == prompt_fingerprint(msgs)["prefix_sha"]`
+    holds identically across consecutive turns while avoiding double 22MB
+    `json.dumps(sort_keys=True)` GIL stalls.
     """
     try:
-        def h(obj):
-            blob = json.dumps(obj, ensure_ascii=False, sort_keys=True).encode("utf-8", "backslashreplace")
-            return hashlib.sha256(blob).hexdigest()[:12]
-        msgs = messages or []
-        out = {"msgs_sha": h(msgs), "n_msgs": len(msgs)}
+        msgs = list(messages) if isinstance(messages, (list, tuple)) else []
+        n = len(msgs)
+        h = hashlib.sha256()
+        system_sha = ""
+        prefix_sha = ""
+        for idx, msg in enumerate(msgs):
+            if idx == 0 and isinstance(msg, dict) and msg.get("role") == "system":
+                sh = hashlib.sha256()
+                _feed_fingerprint_obj(sh, msg)
+                system_sha = sh.hexdigest()[:12]
+            _feed_fingerprint_obj(h, msg)
+            h.update(b"\x1e")
+            if n > 1 and idx == n - 2:
+                prefix_sha = h.copy().hexdigest()[:12]
+        out = {"msgs_sha": h.hexdigest()[:12], "n_msgs": n}
         if msgs:
-            out["system_sha"] = h(msgs[0]) if msgs[0].get("role") == "system" else ""
-            out["prefix_sha"] = h(msgs[:-1]) if len(msgs) > 1 else ""
+            out["system_sha"] = system_sha
+            out["prefix_sha"] = prefix_sha
         return out
     except Exception:
         return {}
@@ -13610,7 +13861,7 @@ _PHONE_IN_TEXT = re.compile(
 # 值级正则（_mask_phone）只看 nickname，不受影响。
 _IDENTITY_KEYS = frozenset((
     "uid", "user_id", "account", "accountId", "id", "file", "path", "machineId",
-    "sessionId", "key", "token", "accessToken", "refreshToken",
+    "sessionId", "key", "apiKey", "studioApiKey", "token", "accessToken", "refreshToken",
     "wps_sid", "copilot_server_branch", "proxySlot",
 ))
 
@@ -13900,6 +14151,7 @@ def log(msg, level=None, tag=None):
 # 本地网路工具的多引擎轮换、冷却与失败分类写进看板日志（tag=webtools）
 wb_webtools.set_logger(log)
 wb_upstream_pool.set_tls_logger(log)
+wb_mistral.set_logger(log)
 
 def get_logs(limit=200, level="", tag="", search="", since_id=0):
     # 落库开启时以数据库为准：它是完整历史（受保留上限约束），而内存环形缓冲
@@ -14753,7 +15005,7 @@ def catalog_daily_due(now=None):
     """到期的 realm 列表：距上次成功 API 获取 ≥ 24h（从未成功过也算到期）。"""
     now = now if now is not None else time.time()
     with _lock:
-        return [r for r in ("intl", "cn")
+        return [r for r in ("cn",)
                 if now - _catalog_last_remote.get(r, 0.0) >= CATALOG_DAILY_INTERVAL]
 
 
@@ -17247,11 +17499,10 @@ def chat_finish_chunk(model, reason, chunk_id=None):
 def chat_usage_chunk(model, usage, chunk_id="chatcmpl-wb"):
     """The trailing usage frame of an include_usage stream.
 
-    OpenAI puts usage on a final chunk with an empty choices list, after the
-    finish chunk and before [DONE]. Strict downstream parsers (clients that
-    validate the chunk contract, gateways that bill from the stream) ignore a
-    usage block riding on a choice-bearing chunk, so the block is hoisted out
-    of the upstream frame and re-emitted here in that shape.
+    Emits usage on a dedicated trailing chunk after the finish chunk and before
+    [DONE], with a single empty-delta choice (`finish_reason: null`) so strict
+    OpenAI SSE clients that reject `choices: []` accept the frame while
+    downstream billing parsers still receive hoisted usage cleanly.
     """
     normalize_usage_cache_aliases(usage)
     return json.dumps({
@@ -17259,12 +17510,12 @@ def chat_usage_chunk(model, usage, chunk_id="chatcmpl-wb"):
         "object": "chat.completion.chunk",
         "created": int(time.time()),
         "model": model,
-        "choices": [],
+        "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
         "usage": usage,
     }, ensure_ascii=False)
 
 
-def chat_stream_error_frame(message, code="upstream_stream_error"):
+def chat_stream_error_frame(message, code="upstream_stream_error", err_type="upstream_error"):
     """A terminal SSE error frame for a chat stream that died mid-body.
 
     `data: [DONE]` means the turn finished normally. Sending it after an
@@ -17272,7 +17523,7 @@ def chat_stream_error_frame(message, code="upstream_stream_error"):
     the end of the answer (issue #549); send an error object instead and
     close the connection.
     """
-    payload = {"error": {"message": str(message), "type": "upstream_error",
+    payload = {"error": {"message": str(message), "type": err_type,
                          "param": None, "code": code}}
     return ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode("utf-8", "backslashreplace")
 
@@ -17785,6 +18036,8 @@ def build_upstream_body(payload):
     body["stream"] = True
     if "stream_options" not in body:
         body["stream_options"] = {"include_usage": True}
+    wb_image_format.normalize_payload(
+        {"messages": body.get("messages") or []}, ACCOUNTS_DIR)
     return body
 
 
@@ -20929,18 +21182,140 @@ def probe_account(account, model=None, timeout=30):
         row["fails"] = int(account.fails)
         return row
 
+_USER_SESSION_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,119}\Z")
+_USER_SESSION_SEG_RE = re.compile(r"^user_[A-Za-z0-9_.:-]*_session_([A-Za-z0-9][A-Za-z0-9_.:-]{7,119})\Z")
+_SESSION_HEADER_NAMES = (
+    "X-Conversation-Id",
+    "Conversation-Id",
+    "X-Session-Id",
+    "Session-Id",
+)
+_SESSION_HEADER_LOWERS = tuple(h.lower() for h in _SESSION_HEADER_NAMES)
+
+
+def _extract_user_session_id(raw_user):
+    """Extract a validated session ID embedded in Claude Code `metadata.user_id` / `user`.
+
+    Supports both legacy (`user_<hex>_account_<uuid>_session_<sid>`) and Claude Code
+    2.1.78+ JSON-encoded (`{"device_id": "...", "session_id": "<sid>"}`) shapes.
+    Rejects plain usernames (e.g. `"alice"`, `"u"`, `"prod_session_worker_01"`) and
+    dirty/control-character strings.
+    """
+    if not isinstance(raw_user, str):
+        return None
+    s = raw_user.strip()
+    if not s or len(s) > 2048:
+        return None
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            obj = json.loads(s)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict):
+            for field in ("session_id", "conversation_id"):
+                val = obj.get(field)
+                if isinstance(val, str):
+                    sid = val.strip()
+                    if _USER_SESSION_TOKEN_RE.match(sid):
+                        return sid
+        return None
+    m = _USER_SESSION_SEG_RE.match(s)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _mistral_leading_system_digest(messages):
+    """Hash only the leading system/developer prompt prefix (post billing-header strip).
+
+    Leading system prompts stay identical across main-conversation turns (even after
+    `/compact` or mid-conversation system reminders), while differing cleanly between
+    the main agent and Explore/Plan/Task subagents.
+    """
+    if not isinstance(messages, list):
+        return ""
+    h = hashlib.sha256()
+    found = False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            break
+        role = str(msg.get("role") or "").strip().lower()
+        if role not in ("system", "developer"):
+            break
+        content = msg.get("content")
+        if isinstance(content, str):
+            if content:
+                h.update(content.encode("utf-8", "ignore"))
+                h.update(b"\x00")
+                found = True
+        elif isinstance(content, list):
+            for p in content:
+                if isinstance(p, str) and p:
+                    h.update(p.encode("utf-8", "ignore"))
+                    h.update(b"\x00")
+                    found = True
+                elif isinstance(p, dict) and isinstance(p.get("text"), str) and p["text"]:
+                    h.update(p["text"].encode("utf-8", "ignore"))
+                    h.update(b"\x00")
+                    found = True
+    return h.hexdigest()[:12] if found else ""
+
+
+def _mistral_user_session_key(body, key_id=""):
+    """Derive a sub-session scoped, neutral Mistral affinity key from Claude Code user_id.
+
+    Kept strictly scoped to Mistral (after billing-header stripping) so WorkBuddy
+    pagination (`AFFINITY_MAX_MSGS`), CodeArts concurrent-exclusive routing, and
+    `WB_MSGSTAT_SHARDS` one-shot sharding remain completely unaffected.
+    """
+    if not isinstance(body, dict):
+        return None
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return None
+    # Never let one-shot non-stream helper calls bind or share a main session key
+    if not body.get("stream") and len(msgs) <= 3:
+        return None
+    meta = body.get("metadata")
+    meta = meta if isinstance(meta, dict) else {}
+    sid = None
+    for raw_user in (meta.get("user_id"), body.get("user")):
+        sid = _extract_user_session_id(raw_user)
+        if sid:
+            break
+    if not sid:
+        return None
+    model = str(body.get("model") or "").strip().lower()
+    sys_digest = _mistral_leading_system_digest(msgs)
+    scope = "%s|%s|%s|%s" % (str(key_id or "").strip(), sid, model, sys_digest)
+    return "sess-" + hashlib.sha256(scope.encode("utf-8", "backslashreplace")).hexdigest()[:24]
+
+
 def extract_session_key(headers, payload):
-    key = (
-        headers.get("X-Conversation-Id") or
-        headers.get("Conversation-Id") or
-        headers.get("X-Session-Id") or
-        headers.get("Session-Id") or
-        payload.get("conversation_id") or
-        payload.get("session_id") or
-        (payload.get("metadata") or {}).get("conversation_id")
-    )
-    if key:
-        return str(key).strip()
+    headers = headers or {}
+    payload = payload if isinstance(payload, dict) else {}
+    meta = payload.get("metadata")
+    meta = meta if isinstance(meta, dict) else {}
+    candidates = [headers.get(name) for name in _SESSION_HEADER_NAMES]
+    if isinstance(headers, dict) and not any(
+        (isinstance(c, str) and c.strip()) or (isinstance(c, int) and not isinstance(c, bool) and c)
+        for c in candidates
+    ):
+        low_map = {str(k).lower(): v for k, v in headers.items()}
+        candidates = [low_map.get(name) for name in _SESSION_HEADER_LOWERS]
+    candidates.extend((
+        payload.get("conversation_id"),
+        payload.get("session_id"),
+        meta.get("conversation_id"),
+        meta.get("session_id"),
+    ))
+    for candidate in candidates:
+        if isinstance(candidate, str):
+            s = candidate.strip()
+            if s:
+                return s
+        elif isinstance(candidate, int) and not isinstance(candidate, bool) and candidate:
+            return str(candidate)
     return None
 
 # CJK 计数走单遍 C 扫描：先 sub 掉 CJK 再按长度差计数，与原来的逐字符 Python
@@ -21881,72 +22256,29 @@ def _open_lingxi_chat_body(payload, session_key=None, allowed_accounts=None):
             session_slot_release(session_held)
 
 
-def _open_loomy_chat_body(payload, session_key=None, allowed_accounts=None):
-    """Build Loomy chat body, acquire session slot and open Loomy upstream."""
-    cfg = wb_loomy.load_config(ACCOUNTS_DIR)
-    if not wb_loomy.configured_config(cfg):
-        raise wb_loomy.LoomyBadRequest(
-            "Loomy 出口未启用：请到设置页打开「启用 Loomy 出口」。")
-    body = wb_loomy.build_chat_body(payload, session_key)
-    lm_pool = wb_loomy.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+def _open_mistral_chat_body(
+    payload, session_key=None, allowed_accounts=None, key_id="", raw_body_bytes=None, cfg=None
+):
+    """Build Mistral chat body, acquire session slot and open Mistral upstream."""
+    if not isinstance(cfg, dict):
+        cfg = wb_mistral.load_config(ACCOUNTS_DIR)
+    if not wb_mistral.configured_config(cfg):
+        raise wb_mistral.MistralBadRequest(
+            "Mistral 出口未启用：请到设置页打开「启用 Mistral 出口」。")
+    body = wb_mistral.build_chat_body(payload, session_key)
+    ms_pool = wb_mistral.pool_for(ACCOUNTS_DIR, trigger_auto=False)
     if not session_key:
+        session_key = _mistral_user_session_key(body, key_id=key_id)
+    if not session_key:
+        prebind_prefix_second_turn(body, pool=ms_pool)
         session_key = _codearts_prefix_key(body.get("messages"))
     session_held = session_slot_acquire(session_key) if session_key else None
     try:
-        stream, account, model = wb_loomy.open_chat(
+        stream, account, model = wb_mistral.open_chat(
             cfg, body, session_key,
             allowed_accounts=allowed_accounts,
-            inflight_keys=session_inflight_keys)
-        if session_held is not None:
-            bind_session_slot_to_response(stream, session_held)
-            session_held = None
-        return stream, account, model, session_key
-    finally:
-        if session_held is not None:
-            session_slot_release(session_held)
-
-
-def _open_astudio_chat_body(payload, session_key=None, allowed_accounts=None):
-    """Build AStudio chat body, acquire session slot and open AStudio upstream."""
-    cfg = wb_astudio.load_config(ACCOUNTS_DIR)
-    if not wb_astudio.configured_config(cfg):
-        raise wb_astudio.AStudioBadRequest(
-            "AStudio 出口未启用：请到设置页打开「启用 AStudio 出口」。")
-    body = wb_astudio.build_chat_body(payload, session_key)
-    wb_astudio.pool_for(ACCOUNTS_DIR, trigger_auto=False)
-    if not session_key:
-        session_key = _codearts_prefix_key(body.get("messages"))
-    session_held = session_slot_acquire(session_key) if session_key else None
-    try:
-        stream, account, model = wb_astudio.open_chat(
-            cfg, body, session_key,
-            allowed_accounts=allowed_accounts,
-            inflight_keys=session_inflight_keys)
-        if session_held is not None:
-            bind_session_slot_to_response(stream, session_held)
-            session_held = None
-        return stream, account, model, session_key
-    finally:
-        if session_held is not None:
-            session_slot_release(session_held)
-
-
-def _open_trae_chat_body(payload, session_key=None, allowed_accounts=None):
-    """Build Trae chat body, acquire session slot and open Trae upstream."""
-    cfg = wb_trae.load_config(ACCOUNTS_DIR)
-    if not wb_trae.configured_config(cfg):
-        raise wb_trae.TraeBadRequest(
-            "Trae 出口未启用：请到设置页打开「启用 Trae 出口」。")
-    body = wb_trae.build_chat_body(payload, session_key)
-    wb_trae.pool_for(ACCOUNTS_DIR, trigger_auto=False)
-    if not session_key:
-        session_key = _codearts_prefix_key(body.get("messages"))
-    session_held = session_slot_acquire(session_key) if session_key else None
-    try:
-        stream, account, model = wb_trae.open_chat(
-            cfg, body, session_key,
-            allowed_accounts=allowed_accounts,
-            inflight_keys=session_inflight_keys)
+            inflight_keys=session_inflight_keys,
+            raw_body_bytes=raw_body_bytes)
         if session_held is not None:
             bind_session_slot_to_response(stream, session_held)
             session_held = None
@@ -21959,8 +22291,7 @@ def _open_trae_chat_body(payload, session_key=None, allowed_accounts=None):
 def follow_up_with_tool_results(internal_calls, holder, model, session_key, t_start,
                                 drop_tools=False, allowed_accounts=None,
                                 reasoning_content=None, open_codearts=None,
-                                open_lingxi=None, open_loomy=None,
-                                open_astudio=None, open_trae=None):
+                                open_lingxi=None, open_mistral=None):
     """执行反代自己代跑的网路工具，把结果喂回模型，回传新的上游连线。
 
     drop_tools=True 表示这是最后一轮：把网路工具从工具清单收回，模型没有东西
@@ -22032,29 +22363,11 @@ def follow_up_with_tool_results(internal_calls, holder, model, session_key, t_st
         if resolved_key and not holder.get("session_key"):
             holder["session_key"] = resolved_key
         return stream, acct, billed_model
-    if holder.get("realm") == "loomy":
-        if callable(open_loomy):
-            stream, acct, billed_model, resolved_key = open_loomy(body, session_key)
+    if holder.get("realm") == "mistral":
+        if callable(open_mistral):
+            stream, acct, billed_model, resolved_key = open_mistral(body, session_key)
         else:
-            stream, acct, billed_model, resolved_key = _open_loomy_chat_body(
-                body, session_key, allowed_accounts=allowed_accounts)
-        if resolved_key and not holder.get("session_key"):
-            holder["session_key"] = resolved_key
-        return stream, acct, billed_model
-    if holder.get("realm") == "astudio":
-        if callable(open_astudio):
-            stream, acct, billed_model, resolved_key = open_astudio(body, session_key)
-        else:
-            stream, acct, billed_model, resolved_key = _open_astudio_chat_body(
-                body, session_key, allowed_accounts=allowed_accounts)
-        if resolved_key and not holder.get("session_key"):
-            holder["session_key"] = resolved_key
-        return stream, acct, billed_model
-    if holder.get("realm") == "trae":
-        if callable(open_trae):
-            stream, acct, billed_model, resolved_key = open_trae(body, session_key)
-        else:
-            stream, acct, billed_model, resolved_key = _open_trae_chat_body(
+            stream, acct, billed_model, resolved_key = _open_mistral_chat_body(
                 body, session_key, allowed_accounts=allowed_accounts)
         if resolved_key and not holder.get("session_key"):
             holder["session_key"] = resolved_key
@@ -24132,6 +24445,9 @@ class Handler(BaseHTTPRequestHandler):
         # Body-tracking state must also start clean for every request, otherwise
         # a later drain would skip a body that has not been read yet.
         self._body_consumed = False
+        self._reject_body_after_reply = False
+        self._last_raw_body_bytes = None
+        self._request_mistral_cfg = None
         self._req_id = ""
         self._emit_req_id = False
         _set_current_request_id("")
@@ -24728,8 +25044,8 @@ class Handler(BaseHTTPRequestHandler):
         """
         if not realm or not model:
             return ""
-        if realm in ("codearts", "lingxi", "loomy", "astudio", "trae"):
-            # CodeArts/灵犀/Loomy/AStudio/Trae 的模型名和 WorkBuddy 存在重叠，出口已经由 Key/面板显式选定，直接放行。
+        if realm in ("codearts", "lingxi", "mistral"):
+            # CodeArts/灵犀/Mistral 的模型名和 WorkBuddy 存在重叠，出口已经由 Key/面板显式选定，直接放行。
             return ""
         owner = exclusive_realm(model)
         if not owner or owner == realm:
@@ -24861,7 +25177,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path.startswith("/agents"):
             return True
-        if path.startswith("/codearts") or path.startswith("/lingxi") or path.startswith("/loomy") or path.startswith("/astudio") or path.startswith("/trae"):
+        if path.startswith("/codearts") or path.startswith("/lingxi") or path.startswith("/mistral"):
             return True
         return False
     def _strip_pinned_prefix_only(self):
@@ -25003,24 +25319,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_lingxi_accounts()
         if path == "/lingxi/accounts/export":
             return self._get_lingxi_accounts_export(query)
-        if path == "/loomy/overview":
-            return self._get_loomy_overview()
-        if path == "/loomy/accounts":
-            return self._get_loomy_accounts()
-        if path == "/loomy/accounts/export":
-            return self._get_loomy_accounts_export(query)
-        if path == "/astudio/overview":
-            return self._get_astudio_overview()
-        if path == "/astudio/accounts":
-            return self._get_astudio_accounts()
-        if path == "/astudio/accounts/export":
-            return self._get_astudio_accounts_export(query)
-        if path == "/trae/overview":
-            return self._get_trae_overview()
-        if path == "/trae/accounts":
-            return self._get_trae_accounts()
-        if path == "/trae/accounts/export":
-            return self._get_trae_accounts_export(query)
+        if path == "/mistral/overview":
+            return self._get_mistral_overview(query)
+        if path == "/mistral/accounts":
+            return self._get_mistral_accounts()
+        if path == "/mistral/accounts/export":
+            return self._get_mistral_accounts_export(query)
+        if path == "/mistral/pkce/poll":
+            return self._get_mistral_pkce_poll(query)
         if path == "/v1/balance-summary":
             return self._get_v1_balance_summary()
         if path in ("/v1/models", "/models"):
@@ -25193,35 +25499,15 @@ class Handler(BaseHTTPRequestHandler):
             info["lingxi"] = {"configured": False, "ok": False,
                               "error": str(exc)[:200]}
         try:
-            lm_cfg = wb_loomy.load_config(ACCOUNTS_DIR)
-            loomy = {"configured": wb_loomy.configured_config(lm_cfg),
-                     "base_url": lm_cfg.get("base_url") or wb_loomy.BASE_HOST}
-            if loomy["configured"]:
-                loomy.update(wb_loomy.health(lm_cfg))
-            info["loomy"] = loomy
+            ms_cfg = wb_mistral.load_config(ACCOUNTS_DIR)
+            mistral = {"configured": wb_mistral.configured_config(ms_cfg),
+                       "api_base": ms_cfg.get("api_base") or wb_mistral.DEFAULT_API_BASE}
+            if mistral["configured"]:
+                mistral.update(wb_mistral.health(ms_cfg))
+            info["mistral"] = mistral
         except Exception as exc:
-            info["loomy"] = {"configured": False, "ok": False,
-                             "error": str(exc)[:200]}
-        try:
-            as_cfg = wb_astudio.load_config(ACCOUNTS_DIR)
-            astudio = {"configured": wb_astudio.configured_config(as_cfg),
-                       "responses_base": as_cfg.get("responses_base") or wb_astudio.RESPONSES_BASE}
-            if astudio["configured"]:
-                astudio.update(wb_astudio.health(as_cfg))
-            info["astudio"] = astudio
-        except Exception as exc:
-            info["astudio"] = {"configured": False, "ok": False,
+            info["mistral"] = {"configured": False, "ok": False,
                                "error": str(exc)[:200]}
-        try:
-            tr_cfg = wb_trae.load_config(ACCOUNTS_DIR)
-            trae = {"configured": wb_trae.configured_config(tr_cfg),
-                    "agent_host": tr_cfg.get("agent_host") or wb_trae.DEFAULT_AGENT_HOST}
-            if trae["configured"]:
-                trae.update(wb_trae.health(tr_cfg))
-            info["trae"] = trae
-        except Exception as exc:
-            info["trae"] = {"configured": False, "ok": False,
-                            "error": str(exc)[:200]}
         # 媒体能力：`/health` 是运维第一眼看的地方，早给比晚给好。媒体路由始终
         # 可用；`realm` 只是当前自动选择的结果，调用方仍可按 Key 绑定走另一个出口。
         media_cfg = wb_settings.media_config(ACCOUNTS_DIR)
@@ -25255,9 +25541,9 @@ class Handler(BaseHTTPRequestHandler):
     def _get_realm(self):
         options = realm_options()
         if CURRENT_REALM not in options:
-            # 配置被删/关闭后，持久化的出口可能已经不在选项里。收敛到 intl，
+            # 配置被删/关闭后，持久化的出口可能已经不在选项里。收敛到 cn，
             # 否则看板会显示一个自己都解释不了的 current。
-            save_persisted_realm("intl")
+            save_persisted_realm("cn")
         return self._json(200, {"current": CURRENT_REALM, "options": options})
 
     def _get_codearts_models(self):
@@ -25306,16 +25592,16 @@ class Handler(BaseHTTPRequestHandler):
         }
         return self._json(200, payload)
 
-    def _get_loomy_models(self):
-        """Loomy 出口的模型目录：实时拉 /models，失败回退缓存/内置清单。"""
-        cfg = wb_loomy.load_config(ACCOUNTS_DIR)
-        if not wb_loomy.configured_config(cfg):
+    def _get_mistral_models(self):
+        """Mistral 出口的模型目录。"""
+        cfg = wb_mistral.load_config(ACCOUNTS_DIR)
+        if not wb_mistral.configured_config(cfg):
             return self._error(
-                503, "Loomy 出口未启用：请到设置页打开「启用 Loomy 出口」。",
+                503, "Mistral 出口未启用：请到设置页打开「启用 Mistral 出口」。",
                 "invalid_request_error")
         try:
-            data = wb_loomy.model_entries(cfg)
-        except wb_loomy.LoomyError as exc:
+            data = wb_mistral.model_entries(cfg)
+        except wb_mistral.MistralError as exc:
             return self._error(502, str(exc), "invalid_request_error")
         if wb_settings.filter_models_by_key(ACCOUNTS_DIR) and self.key_entry:
             data = [m for m in data
@@ -25323,52 +25609,8 @@ class Handler(BaseHTTPRequestHandler):
         payload = {
             "object": "list",
             "data": data,
-            "realm": "loomy",
-            "catalog": wb_loomy.models_meta(cfg),
-        }
-        return self._json(200, payload)
-
-    def _get_astudio_models(self):
-        """AStudio 出口的模型目录。"""
-        cfg = wb_astudio.load_config(ACCOUNTS_DIR)
-        if not wb_astudio.configured_config(cfg):
-            return self._error(
-                503, "AStudio 出口未启用：请到设置页打开「启用 AStudio 出口」。",
-                "invalid_request_error")
-        try:
-            data = wb_astudio.model_entries(cfg)
-        except wb_astudio.AStudioError as exc:
-            return self._error(502, str(exc), "invalid_request_error")
-        if wb_settings.filter_models_by_key(ACCOUNTS_DIR) and self.key_entry:
-            data = [m for m in data
-                    if wb_settings.key_allows_model(self.key_entry, m.get("id"))]
-        payload = {
-            "object": "list",
-            "data": data,
-            "realm": "astudio",
-            "catalog": wb_astudio.models_meta(cfg),
-        }
-        return self._json(200, payload)
-
-    def _get_trae_models(self):
-        """Trae 出口的模型目录。"""
-        cfg = wb_trae.load_config(ACCOUNTS_DIR)
-        if not wb_trae.configured_config(cfg):
-            return self._error(
-                503, "Trae 出口未启用：请到设置页打开「启用 Trae 出口」。",
-                "invalid_request_error")
-        try:
-            data = wb_trae.model_entries(cfg)
-        except wb_trae.TraeError as exc:
-            return self._error(502, str(exc), "invalid_request_error")
-        if wb_settings.filter_models_by_key(ACCOUNTS_DIR) and self.key_entry:
-            data = [m for m in data
-                    if wb_settings.key_allows_model(self.key_entry, m.get("id"))]
-        payload = {
-            "object": "list",
-            "data": data,
-            "realm": "trae",
-            "catalog": wb_trae.models_meta(cfg),
+            "realm": "mistral",
+            "catalog": wb_mistral.models_meta(cfg),
         }
         return self._json(200, payload)
 
@@ -25380,12 +25622,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_codearts_models()
         if req_realm == "lingxi":
             return self._get_lingxi_models()
-        if req_realm == "loomy":
-            return self._get_loomy_models()
-        if req_realm == "astudio":
-            return self._get_astudio_models()
-        if req_realm == "trae":
-            return self._get_trae_models()
+        if req_realm == "mistral":
+            return self._get_mistral_models()
         try:
             entries = fetch_models(realm=req_realm)
         except Exception as exc:
@@ -25631,25 +25869,25 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self._json_extra_headers = old_extra
 
-    def _get_loomy_accounts_export(self, query):
+    def _get_mistral_accounts_export(self, query):
         if not self._panel_ok():
             return self._error(401, "panel password required",
                                "invalid_request_error")
-        cfg = wb_loomy.load_config(ACCOUNTS_DIR)
+        cfg = wb_mistral.load_config(ACCOUNTS_DIR)
         include_secrets = (query.get("secrets") or ["1"])[0] not in ("0", "false", "no")
         uids = []
         for raw in query.get("uid") or []:
             uids.extend(part.strip() for part in str(raw).split(",") if part.strip())
         try:
-            doc = wb_loomy.export_accounts(
+            doc = wb_mistral.export_accounts(
                 cfg, uids=uids or None, include_secrets=include_secrets)
-        except wb_loomy.LoomyError as exc:
-            return self._loomy_admin_error(exc)
+        except wb_mistral.MistralError as exc:
+            return self._mistral_admin_error(exc)
         doc = _redact_account_names(doc)
         if (query.get("download") or ["0"])[0] in ("1", "true", "yes"):
             stamp = wb_time.strftime("%Y%m%d-%H%M%S")
             label = (uids[0][:8] + "-") if len(uids) == 1 else ""
-            name = "loomy-accounts-%s%s.json" % (label, stamp)
+            name = "mistral-accounts-%s%s.json" % (label, stamp)
             return self._download(name, doc)
         old_extra = self._json_extra_headers
         self._json_extra_headers = [("Cache-Control", "no-store")]
@@ -25658,59 +25896,18 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self._json_extra_headers = old_extra
 
-    def _get_astudio_accounts_export(self, query):
+    def _get_mistral_pkce_poll(self, query):
         if not self._panel_ok():
             return self._error(401, "panel password required",
                                "invalid_request_error")
-        cfg = wb_astudio.load_config(ACCOUNTS_DIR)
-        include_secrets = (query.get("secrets") or ["1"])[0] not in ("0", "false", "no")
-        uids = []
-        for raw in query.get("uid") or []:
-            uids.extend(part.strip() for part in str(raw).split(",") if part.strip())
+        cfg = wb_mistral.load_config(ACCOUNTS_DIR)
+        pid = (query.get("process_id") or query.get("id") or [""])[0].strip()
+        if not pid:
+            return self._error(400, "process_id required", "invalid_request_error")
         try:
-            doc = wb_astudio.export_accounts(
-                cfg, uids=uids or None, include_secrets=include_secrets)
-        except wb_astudio.AStudioError as exc:
-            return self._astudio_admin_error(exc)
-        doc = _redact_account_names(doc)
-        if (query.get("download") or ["0"])[0] in ("1", "true", "yes"):
-            stamp = wb_time.strftime("%Y%m%d-%H%M%S")
-            label = (uids[0][:8] + "-") if len(uids) == 1 else ""
-            name = "astudio-accounts-%s%s.json" % (label, stamp)
-            return self._download(name, doc)
-        old_extra = self._json_extra_headers
-        self._json_extra_headers = [("Cache-Control", "no-store")]
-        try:
-            return self._json(200, doc)
-        finally:
-            self._json_extra_headers = old_extra
-
-    def _get_trae_accounts_export(self, query):
-        if not self._panel_ok():
-            return self._error(401, "panel password required",
-                               "invalid_request_error")
-        cfg = wb_trae.load_config(ACCOUNTS_DIR)
-        include_secrets = (query.get("secrets") or ["1"])[0] not in ("0", "false", "no")
-        uids = []
-        for raw in query.get("uid") or []:
-            uids.extend(part.strip() for part in str(raw).split(",") if part.strip())
-        try:
-            doc = wb_trae.export_accounts(
-                cfg, uids=uids or None, include_secrets=include_secrets)
-        except wb_trae.TraeError as exc:
-            return self._trae_admin_error(exc)
-        doc = _redact_account_names(doc)
-        if (query.get("download") or ["0"])[0] in ("1", "true", "yes"):
-            stamp = wb_time.strftime("%Y%m%d-%H%M%S")
-            label = (uids[0][:8] + "-") if len(uids) == 1 else ""
-            name = "trae-accounts-%s%s.json" % (label, stamp)
-            return self._download(name, doc)
-        old_extra = self._json_extra_headers
-        self._json_extra_headers = [("Cache-Control", "no-store")]
-        try:
-            return self._json(200, doc)
-        finally:
-            self._json_extra_headers = old_extra
+            return self._json(200, wb_mistral.pkce_poll(cfg, pid))
+        except wb_mistral.MistralError as exc:
+            return self._mistral_admin_error(exc)
 
     def _get_accounts_export(self, query):
         if not self._authorized():
@@ -26155,9 +26352,13 @@ class Handler(BaseHTTPRequestHandler):
             size_field = line.split(b";", 1)[0].strip()
             if not size_field:
                 continue
+            if not _CHUNK_SIZE_HEX_RE.match(size_field):
+                raise BadJSON()
             try:
                 size = int(size_field, 16)
             except ValueError:
+                raise BadJSON()
+            if size < 0:
                 raise BadJSON()
             if size == 0:
                 # Consume optional trailers up to the terminating blank line.
@@ -26188,10 +26389,12 @@ class Handler(BaseHTTPRequestHandler):
         Raises BodyTooLarge / BadJSON so every caller handles both cases the
         same way instead of each remembering to check for None.
         """
+        self._last_raw_body_bytes = None
         transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
         try:
             if "chunked" in transfer_encoding:
                 raw_bytes = self._read_chunked_body(max_bytes=max_bytes)
+                self._last_raw_body_bytes = len(raw_bytes)
                 data = _parse_json_safe(raw_bytes.decode("utf-8", "replace"))
                 if isinstance(data, dict):
                     return data
@@ -26207,6 +26410,7 @@ class Handler(BaseHTTPRequestHandler):
             raise BodyTooLarge(length)
         if length < 0:
             raise BadJSON()
+        self._last_raw_body_bytes = length
         try:
             raw = self.rfile.read(length).decode("utf-8") if length else "{}"
             # Mark the body as taken so a later error reply does not try to
@@ -26222,20 +26426,59 @@ class Handler(BaseHTTPRequestHandler):
             # which is the most natural shape for a hand-written file.
             return data
         return {}
-    def _payload_or_error(self, allow_list=False):
+    def _normalize_image_payload(self, payload, anthropic=None):
+        """Convert unsupported vision image formats per image_format_policy.
+
+        Invoked only after quota, rate-limit, and concurrency admission gates so
+        throttled or admin requests never burn conversion workers. Returns None
+        after writing HTTP 415 (unsupported/failed) or 503 (conversion queue busy).
+        """
+        if not isinstance(payload, dict):
+            return payload
+        use_anthropic = self._anthropic_route() if anthropic is None else bool(anthropic)
+        try:
+            wb_image_format.normalize_payload(payload, ACCOUNTS_DIR)
+        except wb_image_format.ImageConversionBusyError as exc:
+            self._json_extra_headers = [("Retry-After", "2")]
+            if use_anthropic:
+                self._anthropic_error(503, str(exc), "overloaded_error")
+            else:
+                self._error(503, str(exc), "server_error")
+            return None
+        except wb_image_format.ImageConversionError as exc:
+            if use_anthropic:
+                self._anthropic_error(415, str(exc), "invalid_request_error")
+            else:
+                self._error(415, str(exc), "invalid_request_error")
+            return None
+        return payload
+
+    def _payload_or_error(
+        self, allow_list=False, max_bytes_override=None, err_type_413=None, record_413_realm=None
+    ):
         """Read the body, replying with the right error and returning None."""
         configured_mb = wb_settings.max_payload_mb(ACCOUNTS_DIR)
         limit = configured_mb * 1024 * 1024 if configured_mb is not None else MAX_PAYLOAD_BYTES
+        if (
+            isinstance(max_bytes_override, int)
+            and not isinstance(max_bytes_override, bool)
+            and max_bytes_override > 0
+        ):
+            limit = min(limit, max_bytes_override)
         try:
             return self._read_payload(max_bytes=limit, allow_list=allow_list)
         except BodyTooLarge as exc:
             self._reject_body_after_reply = True
             message = ("payload too large (%d bytes > %d limit)"
                        % (exc.length, limit))
+            if record_413_realm:
+                record_error("unknown", 413, message[:200], elapsed_ms=0,
+                             realm=record_413_realm, key=self._key_id())
+            etype = err_type_413 or "invalid_request_error"
             if self._anthropic_route():
-                self._anthropic_error(413, message, "invalid_request_error")
+                self._anthropic_error(413, message, etype)
             else:
-                self._error(413, message, "invalid_request_error")
+                self._error(413, message, etype)
             self._drain_rejected_body(exc.length)
             self.close_connection = True
             return None
@@ -26513,6 +26756,9 @@ class Handler(BaseHTTPRequestHandler):
         excluded = set()
         tried = 0
         try:
+            if prepared["kind"] == "edit":
+                if self._normalize_image_payload(prepared["body"], anthropic=False) is None:
+                    return
             while tried < MEDIA_ROTATE_MAX:
                 try:
                     account = self._pick_media_account(
@@ -26623,6 +26869,11 @@ class Handler(BaseHTTPRequestHandler):
                 wb_media.read_reference_materials(payload, generation)
             except wb_media.MediaError as exc:
                 return self._media_error(exc)
+            payload = self._normalize_image_payload(payload, anthropic=False)
+            if payload is None:
+                return
+            # Re-read after normalization so converted reference_images are not overwritten by stale pre-normalization items.
+            ref_images = wb_media._reference_list(payload, "reference_images")
             request = dict(payload)
             if _as_text(request.get("image")) or _as_text(request.get("input_reference")):
                 # 输入图只接受 data URL 与公网 http(s)：本地路径在 classify 阶段就被拒，
@@ -27040,7 +27291,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     realm = str(stored.get("realm") or "").strip().lower()
                 if realm not in wb_settings.REALMS:
-                    return self._error(400, "realm must be intl, cn, codearts, lingxi, loomy, astudio, trae or empty",
+                    return self._error(400, "realm must be cn, codearts, lingxi, mistral or empty",
                                        "invalid_request_error")
                 if realm == "codearts" and not _realm_selectable("codearts"):
                     return self._error(
@@ -27050,17 +27301,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error(
                         400, "lingxi realm is not configured; enable it in settings first",
                         "invalid_request_error")
-                if realm == "loomy" and not _realm_selectable("loomy"):
+                if realm == "mistral" and not _realm_selectable("mistral"):
                     return self._error(
-                        400, "loomy realm is not configured; enable it in settings first",
-                        "invalid_request_error")
-                if realm == "astudio" and not _realm_selectable("astudio"):
-                    return self._error(
-                        400, "astudio realm is not configured; enable it in settings first",
-                        "invalid_request_error")
-                if realm == "trae" and not _realm_selectable("trae"):
-                    return self._error(
-                        400, "trae realm is not configured; enable it in settings first",
+                        400, "mistral realm is not configured; enable it in settings first",
                         "invalid_request_error")
                 # An older cached panel does not know this field at all, so a
                 # row that omits it keeps whatever is stored instead of
@@ -27464,6 +27707,13 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._error(400, str(exc), "invalid_request_error")
             reply["daily_chat_web_concurrency"] = raw
+        if "image_format_policy" in payload:
+            try:
+                reply["image_format_policy"] = wb_settings.set_image_format_policy(
+                    ACCOUNTS_DIR, payload.get("image_format_policy"))
+                reply["image_format_policy_effective"] = wb_image_format.policy(ACCOUNTS_DIR)
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
         if "daily_chat_models" in payload:
             # Ordered candidate list: first entry runs first, the rest are the
             # fallback combination. An empty list means "automatic". Every id
@@ -27857,59 +28107,28 @@ class Handler(BaseHTTPRequestHandler):
             _sync_redis_ttl()
             reply["lingxi"] = wb_lingxi.masked_config(ACCOUNTS_DIR)
             if reconcile_lingxi_realm():
-                reply["warning"] = ("灵犀出口已停用，默认出口已切回国际版；"
+                reply["warning"] = ("灵犀出口已停用，默认出口已切回国内版；"
                                     "绑定灵犀的 Key 需要改绑后才能继续使用。")
-        if "loomy" in payload:
-            raw = payload.get("loomy")
+        if "mistral" in payload:
+            raw = payload.get("mistral")
             if not isinstance(raw, dict):
-                return self._error(400, "loomy must be an object",
+                return self._error(400, "mistral must be an object",
                                    "invalid_request_error")
             try:
-                wb_loomy.save_config(ACCOUNTS_DIR, raw)
-            except (ValueError, wb_loomy.LoomyError) as exc:
+                wb_mistral.save_config(ACCOUNTS_DIR, raw)
+            except (ValueError, wb_mistral.MistralError) as exc:
                 return self._error(400, str(exc), "invalid_request_error")
-            wb_loomy.invalidate_models()
-            wb_loomy.invalidate_overview()
-            wb_loomy.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+            wb_mistral.invalidate_overview()
+            ms_pool = wb_mistral.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+            ms_pool.apply_core_pool(
+                config=wb_mistral.load_config(ACCOUNTS_DIR),
+                inflight_keys=session_inflight_keys,
+            )
             _sync_redis_ttl()
-            reply["loomy"] = wb_loomy.masked_config(ACCOUNTS_DIR)
-            if reconcile_loomy_realm():
-                reply["warning"] = ("Loomy 出口已停用，默认出口已切回国际版；"
-                                    "绑定 Loomy 的 Key 需要改绑后才能继续使用。")
-        if "astudio" in payload:
-            raw = payload.get("astudio")
-            if not isinstance(raw, dict):
-                return self._error(400, "astudio must be an object",
-                                   "invalid_request_error")
-            try:
-                wb_astudio.save_config(ACCOUNTS_DIR, raw)
-            except (ValueError, wb_astudio.AStudioError) as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            wb_astudio.invalidate_overview()
-            as_pool = wb_astudio.pool_for(ACCOUNTS_DIR, trigger_auto=False)
-            as_pool.apply_core_pool(config=wb_astudio.load_config(ACCOUNTS_DIR))
-            _sync_redis_ttl()
-            reply["astudio"] = wb_astudio.masked_config(ACCOUNTS_DIR)
-            if reconcile_astudio_realm():
-                reply["warning"] = ("AStudio 出口已停用，默认出口已切回国际版；"
-                                    "绑定 AStudio 的 Key 需要改绑后才能继续使用。")
-        if "trae" in payload:
-            raw = payload.get("trae")
-            if not isinstance(raw, dict):
-                return self._error(400, "trae must be an object",
-                                   "invalid_request_error")
-            try:
-                wb_trae.save_config(ACCOUNTS_DIR, raw)
-            except (ValueError, wb_trae.TraeError) as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            wb_trae.invalidate_overview()
-            tr_pool = wb_trae.pool_for(ACCOUNTS_DIR, trigger_auto=False)
-            tr_pool.apply_core_pool(config=wb_trae.load_config(ACCOUNTS_DIR))
-            _sync_redis_ttl()
-            reply["trae"] = wb_trae.masked_config(ACCOUNTS_DIR)
-            if reconcile_trae_realm():
-                reply["warning"] = ("Trae 出口已停用，默认出口已切回国际版；"
-                                    "绑定 Trae 的 Key 需要改绑后才能继续使用。")
+            reply["mistral"] = wb_mistral.masked_config(ACCOUNTS_DIR)
+            if reconcile_mistral_realm():
+                reply["warning"] = ("Mistral 出口已停用，默认出口已切回国内版；"
+                                    "绑定 Mistral 的 Key 需要改绑后才能继续使用。")
         new_key = payload.get("api_key")
         if new_key is not None:
             new_key = str(new_key).strip()
@@ -27970,13 +28189,6 @@ class Handler(BaseHTTPRequestHandler):
                         "removed slots" % dropped_lx)
             except Exception as exc:
                 log("proxy slots: Lingxi rebind failed: %s" % exc)
-            try:
-                dropped_lm = wb_loomy.drop_missing_bindings(ACCOUNTS_DIR, saved)
-                if dropped_lm:
-                    log("proxy slots: unbound %d Loomy account(s) from "
-                        "removed slots" % dropped_lm)
-            except Exception as exc:
-                log("proxy slots: Loomy rebind failed: %s" % exc)
             log("proxy slots saved: %d slot(s)" % len(saved))
             return self._json(200, {"slots": proxy_slots_view()})
         if path == "/proxy/slots/test":
@@ -28574,7 +28786,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             status, html = wb_codearts.oauth_callback_get(cfg, query)
         except Exception as exc:
-            status, html = 400, "<h3>登录失败：%s</h3>" % exc
+            import html as html_module
+            status, html = 400, "<h3>登录失败：%s</h3>" % html_module.escape(str(exc))
         raw = ("<!doctype html><meta charset=\"utf-8\"><body style=\"font-family:sans-serif;"
                "padding:32px;line-height:1.7\">" + html + "</body>").encode("utf-8")
         self.send_response(status)
@@ -28866,175 +29079,58 @@ class Handler(BaseHTTPRequestHandler):
         except wb_lingxi.LingxiError as exc:
             return self._lingxi_admin_error(exc)
 
-    def _get_loomy_overview(self):
-        cfg = wb_loomy.load_config(ACCOUNTS_DIR)
-        if not wb_loomy.configured_config(cfg):
+    def _get_mistral_overview(self, query=None):
+        cfg = wb_mistral.load_config(ACCOUNTS_DIR)
+        if not wb_mistral.configured_config(cfg):
             return self._error(
-                503, "Loomy 出口未启用：请到设置页打开「启用 Loomy 出口」。",
+                503, "Mistral 出口未启用：请到设置页打开「启用 Mistral 出口」。",
                 "invalid_request_error")
+        force = bool(query and (query.get("force") or ["0"])[0] in ("1", "true", "yes"))
         try:
-            data = wb_loomy.overview(cfg)
-        except wb_loomy.LoomyError as exc:
+            data = wb_mistral.overview(cfg, force=force)
+        except wb_mistral.MistralError as exc:
             return self._error(502, str(exc), "invalid_request_error")
         out = dict(data)
-        h = wb_loomy.health(cfg)
+        h = wb_mistral.health(cfg)
         out["online"] = h["ok"]
         out["health"] = h
-        out["base_url"] = cfg.get("base_url") or wb_loomy.BASE_HOST
+        out["api_base"] = cfg.get("api_base") or wb_mistral.DEFAULT_API_BASE
         return self._json(200, out)
 
-    def _get_loomy_accounts(self):
-        cfg = wb_loomy.load_config(ACCOUNTS_DIR)
-        if not wb_loomy.configured_config(cfg):
+    def _get_mistral_accounts(self):
+        cfg = wb_mistral.load_config(ACCOUNTS_DIR)
+        if not wb_mistral.configured_config(cfg):
             return self._error(
-                503, "Loomy 出口未启用：请到设置页打开「启用 Loomy 出口」。",
+                503, "Mistral 出口未启用：请到设置页打开「启用 Mistral 出口」。",
                 "invalid_request_error")
         try:
-            data = wb_loomy.overview(cfg)
-        except wb_loomy.LoomyError as exc:
+            data = wb_mistral.overview(cfg)
+        except wb_mistral.MistralError as exc:
             return self._error(502, str(exc), "invalid_request_error")
         return self._json(200, {
-            "provider": "loomy",
+            "provider": "mistral",
             "accounts": data.get("accounts") or [],
             "summary": data.get("summary") or {},
             "models": data.get("models") or {},
-            "base_url": cfg.get("base_url") or wb_loomy.BASE_HOST,
+            "api_base": cfg.get("api_base") or wb_mistral.DEFAULT_API_BASE,
         })
 
-    def _loomy_admin_error(self, exc):
-        if isinstance(exc, wb_loomy.LoomyNotFound):
+    def _mistral_admin_error(self, exc):
+        if isinstance(exc, wb_mistral.MistralNotFound):
             return self._error(404, str(exc), "invalid_request_error")
-        if isinstance(exc, wb_loomy.LoomyBadRequest):
+        if isinstance(exc, wb_mistral.MistralBadRequest):
             return self._error(400, str(exc), "invalid_request_error")
+        if isinstance(exc, wb_mistral.MistralRateLimitError):
+            return self._error(429, str(exc), "rate_limit_error")
         return self._error(502, str(exc), "invalid_request_error")
 
-    def _handle_loomy(self, path, payload):
-        """`/loomy/*` 管理接口：只接受面板会话。"""
+    def _handle_mistral(self, path, payload):
+        """`/mistral/*` 管理接口：只接受面板会话。"""
         if not self._panel_ok():
             return self._error(401, "panel password required",
                                "invalid_request_error")
-        cfg = wb_loomy.load_config(ACCOUNTS_DIR)
-        if path == "/loomy/accounts/import":
-            if isinstance(payload, (list, str)):
-                entries, dry_run, overwrite = payload, False, False
-            elif isinstance(payload, dict):
-                entries = (payload.get("items")
-                           if payload.get("items") is not None
-                           else payload.get("data"))
-                if entries is None:
-                    entries = payload
-                dry_run = bool(payload.get("dryRun"))
-                overwrite = bool(payload.get("overwrite"))
-            else:
-                return self._error(400, "expected a JSON object, array or session text",
-                                   "invalid_request_error")
-            try:
-                return self._json(200, wb_loomy.import_accounts(
-                    cfg, entries, dry_run=dry_run, overwrite=overwrite,
-                    refresh=(not dry_run)))
-            except wb_loomy.LoomyError as exc:
-                return self._loomy_admin_error(exc)
-        if not isinstance(payload, dict):
-            return self._error(400, "expected a JSON object",
-                               "invalid_request_error")
-        if not wb_loomy.configured_config(cfg):
-            return self._error(
-                503, "Loomy 出口未启用：请到设置页打开「启用 Loomy 出口」。",
-                "invalid_request_error")
-        uid = str(payload.get("uid") or "").strip()
-        try:
-            if path == "/loomy/test":
-                return self._json(200, wb_loomy.test_connection(cfg))
-            if path == "/loomy/keepalive":
-                result = wb_loomy.keepalive(cfg)
-                wb_loomy.invalidate_overview()
-                return self._json(200, result)
-            if path == "/loomy/models/refresh":
-                return self._json(200, wb_loomy.refresh_models(cfg))
-            if path == "/loomy/credits/refresh":
-                return self._json(200, wb_loomy.refresh_credits(cfg))
-            if path == "/loomy/accounts/batch":
-                result = wb_loomy.batch_action(
-                    cfg, payload.get("action"), payload.get("uids"))
-                wb_loomy.invalidate_overview()
-                return self._json(200, result)
-            if not uid:
-                return self._error(400, "uid required", "invalid_request_error")
-            if path == "/loomy/accounts/proxy":
-                result = wb_loomy.set_proxy_slot(
-                    cfg, uid, payload.get("slot_id"))
-            elif path == "/loomy/accounts/note":
-                result = wb_loomy.set_note(cfg, uid, payload.get("note"))
-            elif path == "/loomy/accounts/test":
-                result = wb_loomy.test_account(cfg, uid)
-            elif path == "/loomy/accounts/enable":
-                result = wb_loomy.enable(cfg, uid)
-            elif path == "/loomy/accounts/disable":
-                result = wb_loomy.disable(cfg, uid, payload.get("reason") or "")
-            elif path == "/loomy/accounts/delete":
-                result = wb_loomy.remove(cfg, uid)
-            elif path == "/loomy/accounts/clear-cooldown":
-                result = wb_loomy.clear_cooldown(cfg, uid)
-            elif path == "/loomy/accounts/credits/detail":
-                result = wb_loomy.fetch_points_ledger(
-                    cfg, uid, page_size=int(payload.get("page_size") or 30))
-            else:
-                return self._error(404, "unknown loomy endpoint",
-                                   "invalid_request_error")
-            wb_loomy.invalidate_overview()
-            return self._json(200, result)
-        except wb_loomy.LoomyError as exc:
-            return self._loomy_admin_error(exc)
-
-    def _get_astudio_overview(self):
-        cfg = wb_astudio.load_config(ACCOUNTS_DIR)
-        if not wb_astudio.configured_config(cfg):
-            return self._error(
-                503, "AStudio 出口未启用：请到设置页打开「启用 AStudio 出口」。",
-                "invalid_request_error")
-        try:
-            data = wb_astudio.overview(cfg)
-        except wb_astudio.AStudioError as exc:
-            return self._error(502, str(exc), "invalid_request_error")
-        out = dict(data)
-        h = wb_astudio.health(cfg)
-        out["online"] = h["ok"]
-        out["health"] = h
-        out["responses_base"] = cfg.get("responses_base") or wb_astudio.RESPONSES_BASE
-        return self._json(200, out)
-
-    def _get_astudio_accounts(self):
-        cfg = wb_astudio.load_config(ACCOUNTS_DIR)
-        if not wb_astudio.configured_config(cfg):
-            return self._error(
-                503, "AStudio 出口未启用：请到设置页打开「启用 AStudio 出口」。",
-                "invalid_request_error")
-        try:
-            data = wb_astudio.overview(cfg)
-        except wb_astudio.AStudioError as exc:
-            return self._error(502, str(exc), "invalid_request_error")
-        return self._json(200, {
-            "provider": "astudio",
-            "accounts": data.get("accounts") or [],
-            "summary": data.get("summary") or {},
-            "models": data.get("models") or {},
-            "responses_base": cfg.get("responses_base") or wb_astudio.RESPONSES_BASE,
-        })
-
-    def _astudio_admin_error(self, exc):
-        if isinstance(exc, wb_astudio.AStudioNotFound):
-            return self._error(404, str(exc), "invalid_request_error")
-        if isinstance(exc, wb_astudio.AStudioBadRequest):
-            return self._error(400, str(exc), "invalid_request_error")
-        return self._error(502, str(exc), "invalid_request_error")
-
-    def _handle_astudio(self, path, payload):
-        """`/astudio/*` 管理接口：只接受面板会话。"""
-        if not self._panel_ok():
-            return self._error(401, "panel password required",
-                               "invalid_request_error")
-        cfg = wb_astudio.load_config(ACCOUNTS_DIR)
-        if path == "/astudio/accounts/import":
+        cfg = wb_mistral.load_config(ACCOUNTS_DIR)
+        if path == "/mistral/accounts/import":
             if isinstance(payload, (list, str)):
                 entries, dry_run, overwrite = payload, False, False
             elif isinstance(payload, dict):
@@ -29049,191 +29145,87 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(400, "expected a JSON object, array or text",
                                    "invalid_request_error")
             try:
-                return self._json(200, wb_astudio.import_accounts(
+                return self._json(200, wb_mistral.import_accounts(
                     cfg, entries, dry_run=dry_run, overwrite=overwrite,
                     refresh=(not dry_run)))
-            except wb_astudio.AStudioError as exc:
-                return self._astudio_admin_error(exc)
+            except wb_mistral.MistralError as exc:
+                return self._mistral_admin_error(exc)
         if not isinstance(payload, dict):
             return self._error(400, "expected a JSON object",
                                "invalid_request_error")
-        if not wb_astudio.configured_config(cfg):
+        if not wb_mistral.configured_config(cfg):
             return self._error(
-                503, "AStudio 出口未启用：请到设置页打开「启用 AStudio 出口」。",
+                503, "Mistral 出口未启用：请到设置页打开「启用 Mistral 出口」。",
                 "invalid_request_error")
         uid = str(payload.get("uid") or "").strip()
         try:
-            if path == "/astudio/test":
-                return self._json(200, wb_astudio.test_connection(cfg))
-            if path == "/astudio/keepalive":
-                result = wb_astudio.keepalive(cfg)
-                wb_astudio.invalidate_overview()
+            if path == "/mistral/test":
+                return self._json(200, wb_mistral.test_connection(cfg))
+            if path == "/mistral/keepalive":
+                result = wb_mistral.keepalive(cfg)
+                wb_mistral.invalidate_overview()
                 return self._json(200, result)
-            if path == "/astudio/credits/refresh":
-                return self._json(200, wb_astudio.refresh_credits(cfg))
-            if path == "/astudio/accounts/checkin":
-                if uid:
-                    result = wb_astudio.checkin_account(cfg, uid, force=bool(payload.get("force")))
+            if path == "/mistral/credits/refresh":
+                raw_reset = payload.get("reset_drift")
+                if isinstance(raw_reset, bool):
+                    reset_drift = raw_reset
+                elif isinstance(raw_reset, (int, float)):
+                    reset_drift = raw_reset != 0
+                elif isinstance(raw_reset, str):
+                    reset_drift = raw_reset.strip().lower() in ("1", "true", "yes", "on")
                 else:
-                    result = wb_astudio.checkin_all(cfg, force=bool(payload.get("force")))
-                wb_astudio.invalidate_overview()
-                return self._json(200, result)
-            if path == "/astudio/accounts/batch":
-                result = wb_astudio.batch_action(
+                    reset_drift = False
+                return self._json(
+                    200,
+                    wb_mistral.refresh_credits(cfg, uid=uid or None, reset_drift=reset_drift),
+                )
+            if path == "/mistral/models/sync":
+                return self._json(200, wb_mistral.sync_models(cfg, uid=uid or None))
+            if path == "/mistral/pkce/start":
+                return self._json(200, wb_mistral.pkce_start(cfg, payload))
+            if path == "/mistral/accounts/batch":
+                result = wb_mistral.batch_action(
                     cfg, payload.get("action"), payload.get("uids"))
-                wb_astudio.invalidate_overview()
+                wb_mistral.invalidate_overview()
                 return self._json(200, result)
             if not uid:
                 return self._error(400, "uid required", "invalid_request_error")
-            if path == "/astudio/accounts/proxy":
-                result = wb_astudio.set_proxy_slot(
+            if path == "/mistral/accounts/proxy":
+                result = wb_mistral.set_proxy_slot(
                     cfg, uid, payload.get("slot_id"))
-            elif path == "/astudio/accounts/note":
-                result = wb_astudio.set_note(cfg, uid, payload.get("note"))
-            elif path == "/astudio/accounts/test":
-                result = wb_astudio.test_account(cfg, uid)
-            elif path == "/astudio/accounts/enable":
-                result = wb_astudio.enable(cfg, uid)
-            elif path == "/astudio/accounts/disable":
-                result = wb_astudio.disable(cfg, uid, payload.get("reason") or "")
-            elif path == "/astudio/accounts/delete":
-                result = wb_astudio.remove(cfg, uid)
-            elif path == "/astudio/accounts/clear-cooldown":
-                result = wb_astudio.clear_cooldown(cfg, uid)
-            elif path == "/astudio/accounts/credits/detail":
-                result = wb_astudio.fetch_points_ledger(
-                    cfg, uid, page_size=int(payload.get("page_size") or 30))
+            elif path == "/mistral/accounts/note":
+                result = wb_mistral.set_note(cfg, uid, payload.get("note"))
+            elif path == "/mistral/accounts/channel":
+                result = wb_mistral.set_channel_mode(
+                    cfg, uid, payload.get("channel_mode"))
+            elif path == "/mistral/accounts/priority":
+                result = wb_mistral.set_priority(
+                    cfg, uid, payload.get("priority"))
+            elif path == "/mistral/accounts/test":
+                result = wb_mistral.test_account(cfg, uid)
+            elif path == "/mistral/accounts/stream-test":
+                result = wb_mistral.stream_test_account(
+                    cfg,
+                    uid,
+                    model=payload.get("model"),
+                    bucket=payload.get("bucket") or "vibe",
+                )
+                return self._json(200, result)
+            elif path == "/mistral/accounts/enable":
+                result = wb_mistral.enable(cfg, uid)
+            elif path == "/mistral/accounts/disable":
+                result = wb_mistral.disable(cfg, uid, payload.get("reason") or "")
+            elif path == "/mistral/accounts/delete":
+                result = wb_mistral.remove(cfg, uid)
+            elif path == "/mistral/accounts/clear-cooldown":
+                result = wb_mistral.clear_cooldown(cfg, uid)
             else:
-                return self._error(404, "unknown astudio endpoint",
+                return self._error(404, "unknown mistral endpoint",
                                    "invalid_request_error")
-            wb_astudio.invalidate_overview()
+            wb_mistral.invalidate_overview()
             return self._json(200, result)
-        except wb_astudio.AStudioError as exc:
-            return self._astudio_admin_error(exc)
-
-    def _get_trae_overview(self):
-        cfg = wb_trae.load_config(ACCOUNTS_DIR)
-        if not wb_trae.configured_config(cfg):
-            return self._error(
-                503, "Trae 出口未启用：请到设置页打开「启用 Trae 出口」。",
-                "invalid_request_error")
-        try:
-            data = wb_trae.overview(cfg)
-        except wb_trae.TraeError as exc:
-            return self._error(502, str(exc), "invalid_request_error")
-        out = dict(data)
-        h = wb_trae.health(cfg)
-        out["online"] = h["ok"]
-        out["health"] = h
-        out["agent_host"] = cfg.get("agent_host") or wb_trae.DEFAULT_AGENT_HOST
-        return self._json(200, out)
-
-    def _get_trae_accounts(self):
-        cfg = wb_trae.load_config(ACCOUNTS_DIR)
-        if not wb_trae.configured_config(cfg):
-            return self._error(
-                503, "Trae 出口未启用：请到设置页打开「启用 Trae 出口」。",
-                "invalid_request_error")
-        try:
-            data = wb_trae.overview(cfg)
-        except wb_trae.TraeError as exc:
-            return self._error(502, str(exc), "invalid_request_error")
-        return self._json(200, {
-            "provider": "trae",
-            "accounts": data.get("accounts") or [],
-            "summary": data.get("summary") or {},
-            "models": data.get("models") or {},
-            "agent_host": cfg.get("agent_host") or wb_trae.DEFAULT_AGENT_HOST,
-        })
-
-    def _trae_admin_error(self, exc):
-        if isinstance(exc, wb_trae.TraeNotFound):
-            return self._error(404, str(exc), "invalid_request_error")
-        if isinstance(exc, wb_trae.TraeBadRequest):
-            return self._error(400, str(exc), "invalid_request_error")
-        return self._error(502, str(exc), "invalid_request_error")
-
-    def _handle_trae(self, path, payload):
-        """`/trae/*` 管理接口：只接受面板会话。"""
-        if not self._panel_ok():
-            return self._error(401, "panel password required",
-                               "invalid_request_error")
-        cfg = wb_trae.load_config(ACCOUNTS_DIR)
-        if path == "/trae/accounts/import":
-            if isinstance(payload, (list, str)):
-                entries, dry_run, overwrite = payload, False, False
-            elif isinstance(payload, dict):
-                entries = (payload.get("items")
-                           if payload.get("items") is not None
-                           else payload.get("data"))
-                if entries is None:
-                    entries = payload
-                dry_run = bool(payload.get("dryRun"))
-                overwrite = bool(payload.get("overwrite"))
-            else:
-                return self._error(400, "expected a JSON object, array or text",
-                                   "invalid_request_error")
-            try:
-                return self._json(200, wb_trae.import_accounts(
-                    cfg, entries, dry_run=dry_run, overwrite=overwrite,
-                    refresh=(not dry_run)))
-            except wb_trae.TraeError as exc:
-                return self._trae_admin_error(exc)
-        if not isinstance(payload, dict):
-            return self._error(400, "expected a JSON object",
-                               "invalid_request_error")
-        if not wb_trae.configured_config(cfg):
-            return self._error(
-                503, "Trae 出口未启用：请到设置页打开「启用 Trae 出口」。",
-                "invalid_request_error")
-        uid = str(payload.get("uid") or "").strip()
-        try:
-            if path == "/trae/test":
-                return self._json(200, wb_trae.test_connection(cfg))
-            if path == "/trae/keepalive":
-                result = wb_trae.keepalive(cfg)
-                wb_trae.invalidate_overview()
-                return self._json(200, result)
-            if path == "/trae/credits/refresh":
-                return self._json(200, wb_trae.refresh_credits(cfg))
-            if path == "/trae/accounts/checkin":
-                if uid:
-                    result = wb_trae.checkin_account(cfg, uid, force=bool(payload.get("force")))
-                else:
-                    result = wb_trae.checkin_all(cfg, force=bool(payload.get("force")))
-                wb_trae.invalidate_overview()
-                return self._json(200, result)
-            if path == "/trae/accounts/batch":
-                result = wb_trae.batch_action(
-                    cfg, payload.get("action"), payload.get("uids"))
-                wb_trae.invalidate_overview()
-                return self._json(200, result)
-            if not uid:
-                return self._error(400, "uid required", "invalid_request_error")
-            if path == "/trae/accounts/proxy":
-                result = wb_trae.set_proxy_slot(
-                    cfg, uid, payload.get("slot_id"))
-            elif path == "/trae/accounts/note":
-                result = wb_trae.set_note(cfg, uid, payload.get("note"))
-            elif path == "/trae/accounts/test":
-                result = wb_trae.test_account(cfg, uid)
-            elif path == "/trae/accounts/enable":
-                result = wb_trae.enable(cfg, uid)
-            elif path == "/trae/accounts/disable":
-                result = wb_trae.disable(cfg, uid, payload.get("reason") or "")
-            elif path == "/trae/accounts/delete":
-                result = wb_trae.remove(cfg, uid)
-            elif path == "/trae/accounts/clear-cooldown":
-                result = wb_trae.clear_cooldown(cfg, uid)
-            elif path == "/trae/accounts/rotate-fingerprint":
-                result = wb_trae.rotate_fingerprint(cfg, uid)
-            else:
-                return self._error(404, "unknown trae endpoint",
-                                   "invalid_request_error")
-            wb_trae.invalidate_overview()
-            return self._json(200, result)
-        except wb_trae.TraeError as exc:
-            return self._trae_admin_error(exc)
+        except wb_mistral.MistralError as exc:
+            return self._mistral_admin_error(exc)
 
     def _handle_accounts(self, path, payload):
         """Account-management endpoints (dashboard uses these)."""
@@ -29241,12 +29233,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._handle_codearts(path, payload)
         if path.startswith("/lingxi"):
             return self._handle_lingxi(path, payload)
-        if path.startswith("/loomy"):
-            return self._handle_loomy(path, payload)
-        if path.startswith("/astudio"):
-            return self._handle_astudio(path, payload)
-        if path.startswith("/trae"):
-            return self._handle_trae(path, payload)
+        if path.startswith("/mistral"):
+            return self._handle_mistral(path, payload)
         if path == "/realm":
             # 默认出口切换不依赖账号池：池子不可用时仍然要能把出口改回来。
             return self._route_realm(payload)
@@ -29790,8 +29778,8 @@ class Handler(BaseHTTPRequestHandler):
                                     "panel session, not an API key",
                                "invalid_request_error")
         new_realm = payload.get("realm")
-        if new_realm not in ("intl", "cn", "codearts", "lingxi", "loomy", "astudio", "trae"):
-            return self._error(400, "realm must be intl, cn, codearts, lingxi, loomy, astudio or trae",
+        if new_realm not in ("cn", "codearts", "lingxi", "mistral"):
+            return self._error(400, "realm must be cn, codearts, lingxi or mistral",
                                "invalid_request_error")
         if new_realm == "codearts" and not _realm_selectable("codearts"):
             return self._error(
@@ -29801,17 +29789,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(
                 400, "lingxi realm is not configured; enable it in settings first",
                 "invalid_request_error")
-        if new_realm == "loomy" and not _realm_selectable("loomy"):
+        if new_realm == "mistral" and not _realm_selectable("mistral"):
             return self._error(
-                400, "loomy realm is not configured; enable it in settings first",
-                "invalid_request_error")
-        if new_realm == "astudio" and not _realm_selectable("astudio"):
-            return self._error(
-                400, "astudio realm is not configured; enable it in settings first",
-                "invalid_request_error")
-        if new_realm == "trae" and not _realm_selectable("trae"):
-            return self._error(
-                400, "trae realm is not configured; enable it in settings first",
+                400, "mistral realm is not configured; enable it in settings first",
                 "invalid_request_error")
         save_persisted_realm(new_realm)
         return self._json(200, {"ok": True, "current": CURRENT_REALM, "persisted": True})
@@ -29913,20 +29893,10 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 log("login auto proxy slot: Lingxi bindings unavailable (%s)" % exc)
             try:
-                taken.update(a.proxy_slot for a in wb_loomy.pool_for(ACCOUNTS_DIR).accounts
+                taken.update(a.proxy_slot for a in wb_mistral.pool_for(ACCOUNTS_DIR).snapshot_accounts()
                              if a.proxy_slot)
             except Exception as exc:
-                log("login auto proxy slot: Loomy bindings unavailable (%s)" % exc)
-            try:
-                taken.update(a.proxy_slot for a in wb_astudio.pool_for(ACCOUNTS_DIR).accounts
-                             if a.proxy_slot)
-            except Exception as exc:
-                log("login auto proxy slot: AStudio bindings unavailable (%s)" % exc)
-            try:
-                taken.update(a.proxy_slot for a in wb_trae.pool_for(ACCOUNTS_DIR).accounts
-                             if a.proxy_slot)
-            except Exception as exc:
-                log("login auto proxy slot: Trae bindings unavailable (%s)" % exc)
+                log("login auto proxy slot: Mistral bindings unavailable (%s)" % exc)
         try:
             started = POOL.start_login(realm=target_realm, platform=platform,
                                        proxy_slot=slot_id, taken_slots=taken)
@@ -30521,16 +30491,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._handle_lingxi_responses(
                     chat_req, session_key, model, want_stream, compaction,
                     custom_names, request_meta, ns_map, fp, t_start)
-            if req_realm == "loomy":
-                return self._handle_loomy_responses(
-                    chat_req, session_key, model, want_stream, compaction,
-                    custom_names, request_meta, ns_map, fp, t_start)
-            if req_realm == "astudio":
-                return self._handle_astudio_responses(
-                    chat_req, session_key, model, want_stream, compaction,
-                    custom_names, request_meta, ns_map, fp, t_start)
-            if req_realm == "trae":
-                return self._handle_trae_responses(
+            if req_realm == "mistral":
+                return self._handle_mistral_responses(
                     chat_req, session_key, model, want_stream, compaction,
                     custom_names, request_meta, ns_map, fp, t_start)
             upstream, account, effort = open_upstream_with_fallback(
@@ -30580,6 +30542,11 @@ class Handler(BaseHTTPRequestHandler):
                          proxy_exit=getattr(exc, "proxy_exit", None),
                          key=self._key_id())
             return self._error(exc.code, f"upstream {exc.code}: {detail}")
+        except wb_image_format.ImageConversionBusyError as exc:
+            self._json_extra_headers = [("Retry-After", "2")]
+            return self._error(503, str(exc), "server_error")
+        except wb_image_format.ImageConversionError as exc:
+            return self._error(415, str(exc), "invalid_request_error")
         except Exception as exc:
             return upstream_failure_response(self, model, exc, t_start,
                                              self._key_id())
@@ -30614,10 +30581,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             chat_obj = aggregate_stream(upstream, model, None)
         except Exception as exc:
-            record_error(model, 502, "compaction failed: %s" % exc,
+            abort_status, err_type, _atype, _code = _stream_abort_error_meta(exc)
+            public_exc = _sanitize_public_upstream_error(exc)
+            record_error(model, abort_status, "compaction failed: %s" % exc,
                          elapsed_ms=int((time.time() - t_start) * 1000),
                          account=account.uid, key=self._key_id())
-            return self._error(502, "upstream stream error: %s" % exc)
+            return self._error(abort_status, "upstream stream error: %s" % public_exc, err_type)
         choice = (chat_obj.get("choices") or [{}])[0]
         summary = str((choice.get("message") or {}).get("content") or "").strip()
         if not summary:
@@ -30759,12 +30728,10 @@ class Handler(BaseHTTPRequestHandler):
                         followup_kwargs["open_codearts"] = self._open_codearts_chat
                     elif realm == "lingxi":
                         followup_kwargs["open_lingxi"] = self._open_lingxi_chat
-                    elif realm == "loomy":
-                        followup_kwargs["open_loomy"] = self._open_loomy_chat
-                    elif realm == "astudio":
-                        followup_kwargs["open_astudio"] = self._open_astudio_chat
-                    elif realm == "trae":
-                        followup_kwargs["open_trae"] = self._open_trae_chat
+                    elif realm == "mistral":
+                        followup_kwargs["open_mistral"] = (
+                            lambda p, s: self._open_mistral_chat(p, s, use_raw_body_bytes=False)
+                        )
                     upstream, account, _ = follow_up_with_tool_results(
                         internal, holder, model,
                         holder.get("session_key") or session_key,
@@ -30786,11 +30753,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         except Exception as exc:
             wall = int((time.time() - t_start) * 1000)
+            abort_status, _err_type, _atype, stream_code = _stream_abort_error_meta(exc)
             public_exc = _sanitize_public_upstream_error(exc)
             used_so_far = _merge_settled_credit(
                 sum_usage(total_usage, None if round_accumulated else holder.get("usage")),
                 pre_credit)
-            record_error(model, 502, "stream aborted: %s" % exc,
+            record_error(model, abort_status, "stream aborted: %s" % exc,
                          elapsed_ms=wall, account=account.uid,
                          usage=used_so_far, stream=True,
                          ttft_ms=first_ms,
@@ -30799,7 +30767,7 @@ class Handler(BaseHTTPRequestHandler):
                          key=self._key_id())
             try:
                 self.wfile.write(responses_stream_error_frame(
-                    "upstream stream aborted: %s" % public_exc))
+                    "upstream stream aborted: %s" % public_exc, code=stream_code))
                 self.wfile.flush()
             except Exception:
                 pass
@@ -30851,13 +30819,14 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     chat_obj = aggregate_stream(upstream, model, None)
                 except Exception as exc:
+                    abort_status, err_type, _atype, _code = _stream_abort_error_meta(exc)
                     public_exc = _sanitize_public_upstream_error(exc)
-                    record_error(model, 502, str(exc),
+                    record_error(model, abort_status, str(exc),
                                  elapsed_ms=int((time.time() - t_start) * 1000),
                                  account=account.uid,
                                  usage=_merge_settled_credit(total_usage, pre_credit),
                                  realm=realm, key=self._key_id())
-                    return self._error(502, f"upstream stream error: {public_exc}")
+                    return self._error(abort_status, f"upstream stream error: {public_exc}", err_type)
                 total_usage = sum_usage(total_usage, chat_obj.get("usage"))
                 calls = internal_calls_from_chat(chat_obj, web_tools=web_tools)
                 if not calls:
@@ -30878,12 +30847,10 @@ class Handler(BaseHTTPRequestHandler):
                         followup_kwargs["open_codearts"] = self._open_codearts_chat
                     elif realm == "lingxi":
                         followup_kwargs["open_lingxi"] = self._open_lingxi_chat
-                    elif realm == "loomy":
-                        followup_kwargs["open_loomy"] = self._open_loomy_chat
-                    elif realm == "astudio":
-                        followup_kwargs["open_astudio"] = self._open_astudio_chat
-                    elif realm == "trae":
-                        followup_kwargs["open_trae"] = self._open_trae_chat
+                    elif realm == "mistral":
+                        followup_kwargs["open_mistral"] = (
+                            lambda p, s: self._open_mistral_chat(p, s, use_raw_body_bytes=False)
+                        )
                     upstream, account, _ = follow_up_with_tool_results(
                         calls, holder, model,
                         holder.get("session_key") or session_key,
@@ -30895,12 +30862,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self._codearts_error(model, exc, t_start, realm)
                     if realm == "lingxi" and isinstance(exc, wb_lingxi.LingxiError):
                         return self._lingxi_error(model, exc, t_start, realm)
-                    if realm == "loomy" and isinstance(exc, wb_loomy.LoomyError):
-                        return self._loomy_error(model, exc, t_start, realm)
-                    if realm == "astudio" and isinstance(exc, wb_astudio.AStudioError):
-                        return self._astudio_error(model, exc, t_start, realm)
-                    if realm == "trae" and isinstance(exc, wb_trae.TraeError):
-                        return self._trae_error(model, exc, t_start, realm)
+                    if realm == "mistral" and isinstance(exc, wb_mistral.MistralError):
+                        return self._mistral_error(model, exc, t_start, realm)
                     record_error(model, 502, "web tool follow-up failed: %s" % exc,
                                  elapsed_ms=int((time.time() - t_start) * 1000),
                                  account=account.uid,
@@ -30952,13 +30915,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._anthropic_error(400, str(exc), "invalid_request_error")
         model = chat_req.get("model") or "unknown"
         want_stream = bool(chat_req.get("stream"))
-        session_key = extract_session_key(self.headers, chat_req)
+        session_key = extract_session_key(self.headers, payload)
         if not session_key:
             # 单发调用（stream=false、msgs<=3）：亲和键不含易变的首条 user 文本，
             # 否则每次都是「新会话」，被 affinity_route 轮询换号，而上游 prompt
             # cache 是按账号存的 —— 换一个号就整段重付一次。
             session_key = msgstat_affinity_key(self._key_id(), chat_req)
-            if not session_key and (self._request_realm() or CURRENT_REALM) not in ("codearts", "lingxi", "loomy", "astudio", "trae"):
+            if not session_key and (self._request_realm() or CURRENT_REALM) not in ("codearts", "lingxi", "mistral"):
                 # 真会话（流式 / 已续轮）仍走前缀亲和，顺手把第 2 轮绑定过继；
                 # CodeArts/灵犀分支留待规范化消息体生成后用各自 Pool 承接。
                 prebind_prefix_second_turn(chat_req)
@@ -30990,14 +30953,8 @@ class Handler(BaseHTTPRequestHandler):
             if req_realm == "lingxi":
                 return self._handle_lingxi_messages(
                     chat_req, session_key, model, want_stream, fp, t_start)
-            if req_realm == "loomy":
-                return self._handle_loomy_messages(
-                    chat_req, session_key, model, want_stream, fp, t_start)
-            if req_realm == "astudio":
-                return self._handle_astudio_messages(
-                    chat_req, session_key, model, want_stream, fp, t_start)
-            if req_realm == "trae":
-                return self._handle_trae_messages(
+            if req_realm == "mistral":
+                return self._handle_mistral_messages(
                     chat_req, session_key, model, want_stream, fp, t_start)
             upstream, account, effort = open_upstream_with_fallback(
                 chat_req, session_key=session_key, target_realm=req_realm,
@@ -31052,6 +31009,11 @@ class Handler(BaseHTTPRequestHandler):
                          key=self._key_id())
             return self._anthropic_error(exc.code,
                                          "upstream %s: %s" % (exc.code, detail))
+        except wb_image_format.ImageConversionBusyError as exc:
+            self._json_extra_headers = [("Retry-After", "2")]
+            return self._anthropic_error(503, str(exc), "overloaded_error")
+        except wb_image_format.ImageConversionError as exc:
+            return self._anthropic_error(415, str(exc), "invalid_request_error")
         except Exception as exc:
             message = str(exc)
             low = message.lower()
@@ -31087,11 +31049,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, result)
         except Exception as exc:
             wall = int((time.time() - t_start) * 1000)
+            abort_status, _err_type, anthropic_type, _code = _stream_abort_error_meta(exc)
             public_exc = _sanitize_public_upstream_error(exc)
-            record_error(model, 502, "messages upstream error: %s" % exc,
+            record_error(model, abort_status, "messages upstream error: %s" % exc,
                          elapsed_ms=wall, account=account.uid, realm=realm,
                          key=self._key_id())
-            return self._anthropic_error(502, "upstream stream error: %s" % public_exc)
+            return self._anthropic_error(
+                abort_status, "upstream stream error: %s" % public_exc, anthropic_type)
         finally:
             try:
                 upstream.close()
@@ -31131,15 +31095,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         except Exception as exc:
             wall = int((time.time() - t_start) * 1000)
+            abort_status, _err_type, anthropic_type, stream_code = _stream_abort_error_meta(exc)
             public_exc = _sanitize_public_upstream_error(exc)
-            record_error(model, 502, "messages stream aborted: %s" % exc,
+            record_error(model, abort_status, "messages stream aborted: %s" % exc,
                          elapsed_ms=wall, account=account.uid,
                          usage=holder.get("usage"), stream=True,
                          ttft_ms=first_ms, fp=fp, outcome="upstream_aborted",
                          realm=realm, key=self._key_id())
             try:
-                heartbeat.write(anthropic_sse_frame("error", {
-                    "error": {"type": "api_error", "message": str(public_exc)}}))
+                err_body = {"type": anthropic_type, "message": str(public_exc)}
+                if stream_code and stream_code != "upstream_stream_error":
+                    err_body["code"] = stream_code
+                heartbeat.write(anthropic_sse_frame("error", {"error": err_body}))
             except Exception:
                 pass
             return
@@ -31337,9 +31304,7 @@ class Handler(BaseHTTPRequestHandler):
             or path.startswith("/logs")
             or path.startswith("/codearts")
             or path.startswith("/lingxi")
-            or path.startswith("/loomy")
-            or path.startswith("/astudio")
-            or path.startswith("/trae")
+            or path.startswith("/mistral")
         )
         # 媒体路由（生图 / 改图 / 生视频）与 chat 并列：同一个 API Key 门，但不占
         # chat 的并发槽，也不进 chat 的模型别名与 body 改写。不在这行放行，它们
@@ -31381,10 +31346,24 @@ class Handler(BaseHTTPRequestHandler):
             # （默认 16 MB，还可能被 max_payload_mb 调小）会把一次合法请求判成 413。
             payload = self._payload_or_error_for_media()
         else:
+            mistral_max_bytes = None
+            err_type_413 = None
+            record_413_realm = None
+            if path in _MISTRAL_INGRESS_BODY_PATHS and (self._request_realm() or CURRENT_REALM) == "mistral":
+                try:
+                    ms_cfg = wb_mistral.load_config(ACCOUNTS_DIR)
+                    self._request_mistral_cfg = ms_cfg
+                    mistral_max_bytes = wb_mistral.max_request_body_bytes(ms_cfg)
+                except Exception:
+                    mistral_max_bytes = wb_mistral.DEFAULT_MAX_REQUEST_BODY_MB * 1024 * 1024
+                err_type_413 = "request_too_large"
+                record_413_realm = "mistral"
             payload = self._payload_or_error(
                 allow_list=(path in ("/accounts/import", "/codearts/accounts/import",
-                                     "/lingxi/accounts/import", "/loomy/accounts/import",
-                                     "/astudio/accounts/import", "/trae/accounts/import")))
+                                     "/lingxi/accounts/import", "/mistral/accounts/import")),
+                max_bytes_override=mistral_max_bytes,
+                err_type_413=err_type_413,
+                record_413_realm=record_413_realm)
         if payload is None:
             return
         if is_account_route:
@@ -31463,6 +31442,9 @@ class Handler(BaseHTTPRequestHandler):
                                  stream=payload.get("stream"), key=self._key_id())
                     return self._anthropic_error(503, message, "overloaded_error")
                 try:
+                    payload = self._normalize_image_payload(payload, anthropic=True)
+                    if payload is None:
+                        return
                     return self._handle_messages(payload)
                 finally:
                     chat_sem.release()
@@ -31473,6 +31455,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(503, "gateway is at its concurrent chat limit "
                                         "(%d in flight); retry shortly" % MAX_CONCURRENT_CHAT)
             try:
+                payload = self._normalize_image_payload(payload, anthropic=False)
+                if payload is None:
+                    return
                 return self._dispatch_chat_post(path, payload)
             finally:
                 chat_sem.release()
@@ -31515,22 +31500,18 @@ class Handler(BaseHTTPRequestHandler):
             if blocked:
                 return self._error(400, blocked, "invalid_request_error")
             return self._handle_lingxi_chat(payload, session_key, req_realm)
-        if req_realm == "loomy":
+        if req_realm == "mistral":
             blocked = self._banned_model_error(payload.get("model")) or self._key_model_error(payload.get("model"))
             if blocked:
                 return self._error(400, blocked, "invalid_request_error")
-            return self._handle_loomy_chat(payload, session_key, req_realm)
-        if req_realm == "astudio":
-            blocked = self._banned_model_error(payload.get("model")) or self._key_model_error(payload.get("model"))
-            if blocked:
-                return self._error(400, blocked, "invalid_request_error")
-            return self._handle_astudio_chat(payload, session_key, req_realm)
-        if req_realm == "trae":
-            blocked = self._banned_model_error(payload.get("model")) or self._key_model_error(payload.get("model"))
-            if blocked:
-                return self._error(400, blocked, "invalid_request_error")
-            return self._handle_trae_chat(payload, session_key, req_realm)
-        forwarded = build_upstream_body(payload)
+            return self._handle_mistral_chat(payload, session_key, req_realm)
+        try:
+            forwarded = build_upstream_body(payload)
+        except wb_image_format.ImageConversionBusyError as exc:
+            self._json_extra_headers = [("Retry-After", "2")]
+            return self._error(503, str(exc), "server_error")
+        except wb_image_format.ImageConversionError as exc:
+            return self._error(415, str(exc), "invalid_request_error")
         given = client_effort_of(payload) or payload.get("reasoning") \
             or payload.get("thinking") or payload.get("enable_thinking")
         log(
@@ -31657,9 +31638,12 @@ class Handler(BaseHTTPRequestHandler):
             status = 409
         elif isinstance(exc, wb_codearts.CodeArtsConflict):
             status = 409
-        elif isinstance(exc, wb_codearts.CodeArtsGatewayTimeout):
-            status, err_type = 504, "server_error"
-            self._json_extra_headers = [("Retry-After", "2")]
+        elif isinstance(exc, wb_codearts.CodeArtsServerError):
+            passthrough = getattr(exc, "http_status", None)
+            status = passthrough if isinstance(passthrough, int) and 500 <= passthrough <= 599 else 502
+            err_type = "server_error"
+            if status == 504:
+                self._json_extra_headers = [("Retry-After", "2")]
         elif isinstance(exc, wb_codearts.CodeArtsBusy):
             # 账号都在忙时返回自定义 520：让网关对单令牌三次重试后加入 block 列表，
             # 同时避免把全局渠道禁用，不影响其他在线正常用户。
@@ -31669,6 +31653,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             status = 502
         record_error(model, status, str(exc)[:200], elapsed_ms=elapsed,
+                     account=getattr(exc, "account_uid", None),
                      realm=realm, key=self._key_id())
         return self._error(status, _sanitize_codearts_public_error(exc), err_type, reset_at=reset_at)
 
@@ -31738,9 +31723,12 @@ class Handler(BaseHTTPRequestHandler):
         elif isinstance(exc, (wb_codearts.CodeArtsNotFound,
                               wb_codearts.CodeArtsConflict)):
             status, etype = 409, "invalid_request_error"
-        elif isinstance(exc, wb_codearts.CodeArtsGatewayTimeout):
-            status, etype = 504, "api_error"
-            self._json_extra_headers = [("Retry-After", "2")]
+        elif isinstance(exc, wb_codearts.CodeArtsServerError):
+            passthrough = getattr(exc, "http_status", None)
+            status = passthrough if isinstance(passthrough, int) and 500 <= passthrough <= 599 else 502
+            etype = "api_error"
+            if status == 504:
+                self._json_extra_headers = [("Retry-After", "2")]
         elif isinstance(exc, wb_codearts.CodeArtsBusy):
             status, etype = 520, "api_error"
         elif isinstance(exc, wb_codearts.CodeArtsError) and exc.status == 429:
@@ -31749,6 +31737,7 @@ class Handler(BaseHTTPRequestHandler):
             status, etype = 502, "api_error"
         record_error(model, status, str(exc)[:200],
                      elapsed_ms=int((time.time() - t_start) * 1000),
+                     account=getattr(exc, "account_uid", None),
                      realm=realm, key=self._key_id())
         return self._anthropic_error(status, _sanitize_codearts_public_error(exc), etype, reset_at=reset_at)
 
@@ -31890,363 +31879,129 @@ class Handler(BaseHTTPRequestHandler):
                 upstream, model, fp, account, t_start, base_body=chat_req,
                 session_key=session_key, realm="lingxi", effort=effort)
 
-    def _open_loomy_chat(self, payload, session_key):
-        """选号并打开 Loomy SSE 上游；返回 (stream, account, model, session_key)。"""
-        return _open_loomy_chat_body(
-            payload, session_key, allowed_accounts=self._key_allowed_accounts())
+    def _open_mistral_chat(self, payload, session_key, use_raw_body_bytes=True):
+        """选号并打开 Mistral SSE 上游；返回 (stream, account, model, session_key)。"""
+        return _open_mistral_chat_body(
+            payload,
+            session_key,
+            allowed_accounts=self._key_allowed_accounts(),
+            key_id=self._key_id(),
+            raw_body_bytes=(getattr(self, "_last_raw_body_bytes", None) if use_raw_body_bytes else None),
+            cfg=getattr(self, "_request_mistral_cfg", None),
+        )
 
-    def _loomy_error(self, model, exc, t_start, realm):
-        """把 Loomy 上游异常落一条用量行，再回一个脱敏后的 OpenAI 错误。"""
+    def _mistral_error(self, model, exc, t_start, realm):
+        """把 Mistral 上游异常落一条用量行，再回一个脱敏后的 OpenAI 错误。"""
         elapsed = int((time.time() - t_start) * 1000)
         err_type = "invalid_request_error"
-        if isinstance(exc, wb_loomy.LoomyBadRequest):
-            status = 400
-        elif isinstance(exc, wb_loomy.LoomyAuthError):
+        if isinstance(exc, wb_mistral.MistralBadRequest):
+            status = int(exc.status) if exc.status in (400, 413, 422) else 400
+            if status == 413:
+                err_type = "request_too_large"
+        elif isinstance(exc, wb_mistral.MistralAuthError):
             status = 502
-        elif isinstance(exc, (wb_loomy.LoomyNotFound, wb_loomy.LoomyConflict)):
-            status = 409
-        elif isinstance(exc, wb_loomy.LoomyBusy):
+        elif isinstance(exc, wb_mistral.MistralNotFound):
+            status = 404
+        elif isinstance(exc, wb_mistral.MistralBusy):
             status, err_type = 520, "server_error"
-        elif isinstance(exc, wb_loomy.LoomyError) and exc.status == 429:
+        elif isinstance(exc, (wb_mistral.MistralRateLimitError, wb_mistral.MistralQuotaError)) or exc.status == 429:
             status, err_type = 429, "rate_limit_error"
+        elif isinstance(exc, wb_mistral.MistralUnavailable):
+            status, err_type = (503 if exc.status == 503 else 502), "server_error"
         else:
             status = 502
-        record_error(model, status, str(exc)[:200], elapsed_ms=elapsed,
+        safe_msg = _sanitize_mistral_public_error(exc)
+        record_error(model, status, safe_msg[:200], elapsed_ms=elapsed,
                      realm=realm, key=self._key_id())
-        return self._error(status, _sanitize_loomy_public_error(exc), err_type)
+        return self._error(status, safe_msg, err_type)
 
-    def _handle_loomy_chat(self, payload, session_key, realm):
-        """`/v1/chat/completions` 的 Loomy 分支。"""
-        model = payload.get("model") or wb_loomy.DEFAULT_MODEL
-        effort = wb_loomy._requested_effort(payload) or None
+    def _handle_mistral_chat(self, payload, session_key, realm):
+        """`/v1/chat/completions` 的 Mistral 分支。"""
+        model = payload.get("model") or wb_mistral.DEFAULT_MODEL
+        effort = wb_mistral._requested_effort(payload) or None
         want_stream = bool(payload.get("stream"))
         t_start = time.time()
         fp = prompt_fingerprint(payload.get("messages"))
         try:
-            upstream, account, billed_model, session_key = self._open_loomy_chat(
+            upstream, account, billed_model, session_key = self._open_mistral_chat(
                 payload, session_key)
-        except wb_loomy.LoomyError as exc:
-            return self._loomy_error(model, exc, t_start, realm)
-        log("loomy chat: model=%s stream=%s msgs=%d session=%s key=%s"
-            % (billed_model or model, want_stream,
-               len(payload.get("messages") or []),
-               session_key or "-",
-               key_label(self._key_id()) or "-"))
+        except wb_mistral.MistralError as exc:
+            return self._mistral_error(model, exc, t_start, realm)
+        log("mistral chat: model=%s upstream=%s bucket=%s stream=%s msgs=%d session=%s key=%s"
+            % (model, billed_model or model, getattr(upstream, "bucket", "vibe"),
+               want_stream, len(payload.get("messages") or []),
+               session_key or "-", key_label(self._key_id()) or "-"))
         with upstream:
-            def rescue_loomy_browser_complete(directive):
-                rescue_payload = _build_browser_complete_rescue_payload(payload, directive)
-                try:
-                    new_up, new_acct, _m, _sk = self._open_loomy_chat(rescue_payload, session_key)
-                    return new_up, new_acct, effort
-                except Exception:
-                    return None
-
             if want_stream:
                 return self._chat_stream_response(
-                    upstream, model, fp, account, t_start, effort=effort, realm=realm,
-                    rescue_complete=rescue_loomy_browser_complete)
+                    upstream, model, fp, account, t_start, effort=effort, realm=realm)
             return self._chat_nonstream_response(
-                upstream, model, fp, account, t_start, effort=effort, realm=realm,
-                rescue_complete=rescue_loomy_browser_complete)
+                upstream, model, fp, account, t_start, effort=effort, realm=realm)
 
-    def _handle_loomy_responses(self, chat_req, session_key, model, want_stream,
-                                compaction, custom_names, request_meta, ns_map,
-                                fp, t_start):
-        """`/v1/responses` 的 Loomy 分支。"""
-        effort = wb_loomy._requested_effort(chat_req) or None
-        try:
-            upstream, account, _billed_model, session_key = self._open_loomy_chat(
-                chat_req, session_key)
-        except wb_loomy.LoomyError as exc:
-            return self._loomy_error(model, exc, t_start, "loomy")
-        with upstream:
-            if compaction:
-                return self._responses_compaction_response(
-                    upstream, model, fp, account, t_start, want_stream,
-                    session_key=session_key, realm="loomy")
-            if want_stream:
-                return self._responses_stream_response(
-                    upstream, model, custom_names, request_meta, fp, account,
-                    t_start, ns_map, base_body=chat_req, session_key=session_key,
-                    realm="loomy", effort=effort)
-            return self._responses_nonstream_response(
-                upstream, model, custom_names, request_meta, fp, account,
-                t_start, ns_map, base_body=chat_req, session_key=session_key,
-                realm="loomy", effort=effort)
-
-    def _loomy_anthropic_error(self, model, exc, t_start, realm):
-        if isinstance(exc, wb_loomy.LoomyBadRequest):
-            status, etype = 400, "invalid_request_error"
-        elif isinstance(exc, (wb_loomy.LoomyNotFound, wb_loomy.LoomyConflict)):
-            status, etype = 409, "invalid_request_error"
-        elif isinstance(exc, wb_loomy.LoomyBusy):
-            status, etype = 520, "api_error"
-        elif isinstance(exc, wb_loomy.LoomyError) and exc.status == 429:
-            status, etype = 429, "rate_limit_error"
-        else:
-            status, etype = 502, "api_error"
-        record_error(model, status, str(exc)[:200],
-                     elapsed_ms=int((time.time() - t_start) * 1000),
-                     realm=realm, key=self._key_id())
-        return self._anthropic_error(status, _sanitize_loomy_public_error(exc), etype)
-
-    def _handle_loomy_messages(self, chat_req, session_key, model, want_stream,
-                               fp, t_start):
-        """Anthropic Messages 的 Loomy 分支。"""
-        effort = wb_loomy._requested_effort(chat_req) or None
-        try:
-            upstream, account, _billed_model, session_key = self._open_loomy_chat(
-                chat_req, session_key)
-        except wb_loomy.LoomyError as exc:
-            return self._loomy_anthropic_error(model, exc, t_start, "loomy")
-        with upstream:
-            if want_stream:
-                return self._messages_stream_response(
-                    upstream, model, fp, account, t_start, base_body=chat_req,
-                    session_key=session_key, realm="loomy", effort=effort)
-            return self._messages_nonstream_response(
-                upstream, model, fp, account, t_start, base_body=chat_req,
-                session_key=session_key, realm="loomy", effort=effort)
-
-    def _open_astudio_chat(self, payload, session_key):
-        """选号并打开 AStudio SSE 上游；返回 (stream, account, model, session_key)。"""
-        return _open_astudio_chat_body(
-            payload, session_key, allowed_accounts=self._key_allowed_accounts())
-
-    def _astudio_error(self, model, exc, t_start, realm):
-        """把 AStudio 上游异常落一条用量行，再回一个脱敏后的 OpenAI 错误。"""
-        elapsed = int((time.time() - t_start) * 1000)
-        err_type = "invalid_request_error"
-        if isinstance(exc, wb_astudio.AStudioBadRequest):
-            status = 400
-        elif isinstance(exc, wb_astudio.AStudioAuthError):
-            status = 502
-        elif isinstance(exc, (wb_astudio.AStudioNotFound, wb_astudio.AStudioConflict)):
-            status = 409
-        elif isinstance(exc, wb_astudio.AStudioBusy):
-            status, err_type = 520, "server_error"
-        elif isinstance(exc, wb_astudio.AStudioError) and exc.status == 429:
-            status, err_type = 429, "rate_limit_error"
-        else:
-            status = 502
-        record_error(model, status, str(exc)[:200], elapsed_ms=elapsed,
-                     realm=realm, key=self._key_id())
-        return self._error(status, _sanitize_astudio_public_error(exc), err_type)
-
-    def _handle_astudio_chat(self, payload, session_key, realm):
-        """`/v1/chat/completions` 的 AStudio 分支。"""
-        model = payload.get("model") or wb_astudio.DEFAULT_MODEL
-        effort = wb_astudio._requested_effort(payload) or None
-        want_stream = bool(payload.get("stream"))
-        t_start = time.time()
-        fp = prompt_fingerprint(payload.get("messages"))
-        try:
-            upstream, account, billed_model, session_key = self._open_astudio_chat(
-                payload, session_key)
-        except wb_astudio.AStudioError as exc:
-            return self._astudio_error(model, exc, t_start, realm)
-        log("astudio chat: model=%s stream=%s msgs=%d session=%s key=%s"
-            % (billed_model or model, want_stream,
-               len(payload.get("messages") or []),
-               session_key or "-",
-               key_label(self._key_id()) or "-"))
-        with upstream:
-            def rescue_astudio_browser_complete(directive):
-                rescue_payload = _build_browser_complete_rescue_payload(payload, directive)
-                try:
-                    new_up, new_acct, _m, _sk = self._open_astudio_chat(rescue_payload, session_key)
-                    return new_up, new_acct, effort
-                except Exception:
-                    return None
-
-            if want_stream:
-                return self._chat_stream_response(
-                    upstream, model, fp, account, t_start, effort=effort, realm=realm,
-                    rescue_complete=rescue_astudio_browser_complete)
-            return self._chat_nonstream_response(
-                upstream, model, fp, account, t_start, effort=effort, realm=realm,
-                rescue_complete=rescue_astudio_browser_complete)
-
-    def _handle_astudio_responses(self, chat_req, session_key, model, want_stream,
+    def _handle_mistral_responses(self, chat_req, session_key, model, want_stream,
                                   compaction, custom_names, request_meta, ns_map,
                                   fp, t_start):
-        """`/v1/responses` 的 AStudio 分支。"""
-        effort = wb_astudio._requested_effort(chat_req) or None
+        """`/v1/responses` 的 Mistral 分支。"""
+        effort = wb_mistral._requested_effort(chat_req) or None
         try:
-            upstream, account, _billed_model, session_key = self._open_astudio_chat(
+            upstream, account, _billed_model, session_key = self._open_mistral_chat(
                 chat_req, session_key)
-        except wb_astudio.AStudioError as exc:
-            return self._astudio_error(model, exc, t_start, "astudio")
+        except wb_mistral.MistralError as exc:
+            return self._mistral_error(model, exc, t_start, "mistral")
         with upstream:
             if compaction:
                 return self._responses_compaction_response(
                     upstream, model, fp, account, t_start, want_stream,
-                    session_key=session_key, realm="astudio")
+                    session_key=session_key, realm="mistral")
             if want_stream:
                 return self._responses_stream_response(
                     upstream, model, custom_names, request_meta, fp, account,
                     t_start, ns_map, base_body=chat_req, session_key=session_key,
-                    realm="astudio", effort=effort)
+                    realm="mistral", effort=effort)
             return self._responses_nonstream_response(
                 upstream, model, custom_names, request_meta, fp, account,
                 t_start, ns_map, base_body=chat_req, session_key=session_key,
-                realm="astudio", effort=effort)
+                realm="mistral", effort=effort)
 
-    def _astudio_anthropic_error(self, model, exc, t_start, realm):
-        if isinstance(exc, wb_astudio.AStudioBadRequest):
-            status, etype = 400, "invalid_request_error"
-        elif isinstance(exc, (wb_astudio.AStudioNotFound, wb_astudio.AStudioConflict)):
-            status, etype = 409, "invalid_request_error"
-        elif isinstance(exc, wb_astudio.AStudioBusy):
-            status, etype = 520, "api_error"
-        elif isinstance(exc, wb_astudio.AStudioError) and exc.status == 429:
-            status, etype = 429, "rate_limit_error"
-        else:
-            status, etype = 502, "api_error"
-        record_error(model, status, str(exc)[:200],
-                     elapsed_ms=int((time.time() - t_start) * 1000),
-                     realm=realm, key=self._key_id())
-        return self._anthropic_error(status, _sanitize_astudio_public_error(exc), etype)
-
-    def _handle_astudio_messages(self, chat_req, session_key, model, want_stream,
-                                 fp, t_start):
-        """Anthropic Messages 的 AStudio 分支。"""
-        effort = wb_astudio._requested_effort(chat_req) or None
-        try:
-            upstream, account, _billed_model, session_key = self._open_astudio_chat(
-                chat_req, session_key)
-        except wb_astudio.AStudioError as exc:
-            return self._astudio_anthropic_error(model, exc, t_start, "astudio")
-        with upstream:
-            if want_stream:
-                return self._messages_stream_response(
-                    upstream, model, fp, account, t_start, base_body=chat_req,
-                    session_key=session_key, realm="astudio", effort=effort)
-            return self._messages_nonstream_response(
-                upstream, model, fp, account, t_start, base_body=chat_req,
-                session_key=session_key, realm="astudio", effort=effort)
-
-    def _open_trae_chat(self, payload, session_key):
-        """选号并打开 Trae SOLO SSE 上游；返回 (stream, account, model, session_key)。"""
-        return _open_trae_chat_body(
-            payload, session_key, allowed_accounts=self._key_allowed_accounts())
-
-    def _trae_error(self, model, exc, t_start, realm):
-        """把 Trae 上游异常落一条用量行，再回一个脱敏后的 OpenAI 错误。"""
-        elapsed = int((time.time() - t_start) * 1000)
-        err_type = "invalid_request_error"
-        if isinstance(exc, wb_trae.TraeBadRequest):
-            status = 400
-        elif isinstance(exc, wb_trae.TraeAuthError):
-            status = 502
-        elif isinstance(exc, wb_trae.TraeNotFound):
-            status = 404
-        elif isinstance(exc, wb_trae.TraeBusy):
-            status, err_type = 520, "server_error"
-        elif isinstance(exc, wb_trae.TraeUnavailable):
-            status, err_type = 503, "server_error"
-        elif isinstance(exc, wb_trae.TraeError) and exc.status == 429:
-            status, err_type = 429, "rate_limit_error"
-        else:
-            status = 502
-        record_error(model, status, str(exc)[:200], elapsed_ms=elapsed,
-                     realm=realm, key=self._key_id())
-        return self._error(status, _sanitize_trae_public_error(exc), err_type)
-
-    def _handle_trae_chat(self, payload, session_key, realm):
-        """`/v1/chat/completions` 的 Trae 分支。"""
-        model = payload.get("model") or wb_trae.DEFAULT_MODEL
-        effort = wb_trae._requested_effort(payload) or None
-        want_stream = bool(payload.get("stream"))
-        t_start = time.time()
-        fp = prompt_fingerprint(payload.get("messages"))
-        try:
-            upstream, account, billed_model, session_key = self._open_trae_chat(
-                payload, session_key)
-        except wb_trae.TraeError as exc:
-            return self._trae_error(model, exc, t_start, realm)
-        log("trae chat: model=%s stream=%s msgs=%d session=%s key=%s"
-            % (billed_model or model, want_stream,
-               len(payload.get("messages") or []),
-               session_key or "-",
-               key_label(self._key_id()) or "-"))
-        with upstream:
-            def rescue_trae_browser_complete(directive):
-                rescue_payload = _build_browser_complete_rescue_payload(payload, directive)
-                try:
-                    new_up, new_acct, _m, _sk = self._open_trae_chat(rescue_payload, session_key)
-                    return new_up, new_acct, effort
-                except Exception:
-                    return None
-
-            if want_stream:
-                return self._chat_stream_response(
-                    upstream, model, fp, account, t_start, effort=effort, realm=realm,
-                    rescue_complete=rescue_trae_browser_complete)
-            return self._chat_nonstream_response(
-                upstream, model, fp, account, t_start, effort=effort, realm=realm,
-                rescue_complete=rescue_trae_browser_complete)
-
-    def _handle_trae_responses(self, chat_req, session_key, model, want_stream,
-                               compaction, custom_names, request_meta, ns_map,
-                               fp, t_start):
-        """`/v1/responses` 的 Trae 分支。"""
-        effort = wb_trae._requested_effort(chat_req) or None
-        try:
-            upstream, account, _billed_model, session_key = self._open_trae_chat(
-                chat_req, session_key)
-        except wb_trae.TraeError as exc:
-            return self._trae_error(model, exc, t_start, "trae")
-        with upstream:
-            if compaction:
-                return self._responses_compaction_response(
-                    upstream, model, fp, account, t_start, want_stream,
-                    session_key=session_key, realm="trae")
-            if want_stream:
-                return self._responses_stream_response(
-                    upstream, model, custom_names, request_meta, fp, account,
-                    t_start, ns_map, base_body=chat_req, session_key=session_key,
-                    realm="trae", effort=effort)
-            return self._responses_nonstream_response(
-                upstream, model, custom_names, request_meta, fp, account,
-                t_start, ns_map, base_body=chat_req, session_key=session_key,
-                realm="trae", effort=effort)
-
-    def _trae_anthropic_error(self, model, exc, t_start, realm):
-        if isinstance(exc, wb_trae.TraeBadRequest):
-            status, etype = 400, "invalid_request_error"
-        elif isinstance(exc, wb_trae.TraeNotFound):
+    def _mistral_anthropic_error(self, model, exc, t_start, realm):
+        if isinstance(exc, wb_mistral.MistralBadRequest):
+            if exc.status == 413:
+                status, etype = 413, "request_too_large"
+            else:
+                status, etype = 400, "invalid_request_error"
+        elif isinstance(exc, wb_mistral.MistralNotFound):
             status, etype = 404, "not_found_error"
-        elif isinstance(exc, wb_trae.TraeBusy):
+        elif isinstance(exc, wb_mistral.MistralBusy):
             status, etype = 520, "api_error"
-        elif isinstance(exc, wb_trae.TraeUnavailable):
-            status, etype = 503, "overloaded_error"
-        elif isinstance(exc, wb_trae.TraeError) and exc.status == 429:
+        elif isinstance(exc, (wb_mistral.MistralRateLimitError, wb_mistral.MistralQuotaError)) or exc.status == 429:
             status, etype = 429, "rate_limit_error"
+        elif isinstance(exc, wb_mistral.MistralUnavailable):
+            status, etype = (503 if exc.status == 503 else 502), "overloaded_error"
         else:
             status, etype = 502, "api_error"
-        record_error(model, status, str(exc)[:200],
+        safe_msg = _sanitize_mistral_public_error(exc)
+        record_error(model, status, safe_msg[:200],
                      elapsed_ms=int((time.time() - t_start) * 1000),
                      realm=realm, key=self._key_id())
-        return self._anthropic_error(status, _sanitize_trae_public_error(exc), etype)
+        return self._anthropic_error(status, safe_msg, etype)
 
-    def _handle_trae_messages(self, chat_req, session_key, model, want_stream,
-                              fp, t_start):
-        """Anthropic Messages 的 Trae 分支。"""
-        effort = wb_trae._requested_effort(chat_req) or None
+    def _handle_mistral_messages(self, chat_req, session_key, model, want_stream,
+                                 fp, t_start):
+        """Anthropic Messages 的 Mistral 分支。"""
+        effort = wb_mistral._requested_effort(chat_req) or None
         try:
-            upstream, account, _billed_model, session_key = self._open_trae_chat(
+            upstream, account, _billed_model, session_key = self._open_mistral_chat(
                 chat_req, session_key)
-        except wb_trae.TraeError as exc:
-            return self._trae_anthropic_error(model, exc, t_start, "trae")
+        except wb_mistral.MistralError as exc:
+            return self._mistral_anthropic_error(model, exc, t_start, "mistral")
         with upstream:
             if want_stream:
                 return self._messages_stream_response(
                     upstream, model, fp, account, t_start, base_body=chat_req,
-                    session_key=session_key, realm="trae", effort=effort)
+                    session_key=session_key, realm="mistral", effort=effort)
             return self._messages_nonstream_response(
                 upstream, model, fp, account, t_start, base_body=chat_req,
-                session_key=session_key, realm="trae", effort=effort)
+                session_key=session_key, realm="mistral", effort=effort)
 
     def _chat_stream_response(self, upstream, model, fp, account, t_start, effort=None,
                               reopen=None, headers_sent=False, retried=False,
@@ -32366,12 +32121,11 @@ class Handler(BaseHTTPRequestHandler):
                                 if u:
                                     if last_usage is None or (u.get("total_tokens") or 0) >= (last_usage.get("total_tokens") or 0):
                                         last_usage = u
-                                    # Usage belongs in a trailing choices-less frame (the
-                                    # include_usage contract), not on a chunk that also
-                                    # carries choices: strict clients and downstream
-                                    # gateways reject the in-band block, and the stream
-                                    # then ends without billable usage. Re-emitted once
-                                    # below, after the finish frame.
+                                    # Usage belongs in a dedicated trailing frame (after the
+                                    # finish frame, with an empty-delta choice for strict SSE
+                                    # client compatibility), not on a chunk carrying content or
+                                    # finish_reason: downstream gateways drop in-band usage.
+                                    # Re-emitted once below via chat_usage_chunk().
                                     maybe.pop("usage", None)
                                 for ch in (maybe.get("choices") or []):
                                     delta = ch.get("delta") or {}
@@ -32410,6 +32164,17 @@ class Handler(BaseHTTPRequestHandler):
                             # chunk helpers below must use that same id too.
                             if isinstance(maybe, dict) and maybe.get("model"):
                                 maybe["model"] = echo_model
+                            # Drop choice-less upstream shell frames (`choices: []` or
+                            # `choices: null` left behind after hoisting `usage` above);
+                            # strict OpenAI SSE clients reject empty/null choices, and the
+                            # hoisted usage is emitted once at EOF via `chat_usage_chunk()`.
+                            if (isinstance(maybe, dict)
+                                    and "choices" in maybe
+                                    and (maybe.get("choices") is None
+                                         or (isinstance(maybe.get("choices"), list)
+                                             and not maybe["choices"]))
+                                    and not maybe.get("error")):
+                                continue
                             cleaned = clean_chunk(
                                 json.dumps(maybe, ensure_ascii=False)
                                 if isinstance(maybe, dict) else data)
@@ -32546,10 +32311,11 @@ class Handler(BaseHTTPRequestHandler):
                             except Exception:
                                 pass
                 wall = int((time.time() - t_start) * 1000)
+                abort_status, err_type, _atype, stream_code = _stream_abort_error_meta(exc)
                 used_so_far = _merge_settled_credit(
                     sum_usage(total_usage, None if round_accumulated else last_usage),
                     pre_credit)
-                record_error(model, 502, "stream aborted: %s" % exc,
+                record_error(model, abort_status, "stream aborted: %s" % exc,
                              elapsed_ms=wall, account=cur_account.uid,
                              usage=used_so_far, stream=True, ttft_ms=first_ms,
                              gen_ms=(wall - first_ms) if first_ms is not None else None,
@@ -32564,8 +32330,10 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.write(b"".join(out_buf))
                         self.wfile.flush()
                         del out_buf[:]
+                    sse_err_type = "rate_limit_error" if abort_status == 429 else "upstream_error"
                     self.wfile.write(chat_stream_error_frame(
-                        "upstream stream aborted: %s" % _sanitize_public_upstream_error(exc)))
+                        "upstream stream aborted: %s" % _sanitize_public_upstream_error(exc),
+                        code=stream_code, err_type=sse_err_type))
                     self.wfile.flush()
                 except Exception:
                     pass
@@ -32669,11 +32437,13 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             if egress_on and egress_key:
                 wb_egress.note_transient(egress_key)
-            record_error(model, 502, str(exc), elapsed_ms=int((time.time() - t_start) * 1000),
+            abort_status, err_type, _atype, _code = _stream_abort_error_meta(exc)
+            record_error(model, abort_status, str(exc), elapsed_ms=int((time.time() - t_start) * 1000),
                          account=cur_account.uid,
                          usage=_merge_settled_credit(prior_usage, pre_credit),
                          realm=realm, key=self._key_id())
-            return self._error(502, f"upstream stream error: {_sanitize_public_upstream_error(exc)}")
+            return self._error(
+                abort_status, f"upstream stream error: {_sanitize_public_upstream_error(exc)}", err_type)
         finally:
             _release_upstream_credit_inflight(cur_upstream)
             try:
@@ -32719,6 +32489,12 @@ def main():
     if _probe_running_instance(args):
         return
     api_key_generated = _bootstrap_runtime(args)
+    try:
+        wb_image_format.set_logger(
+            lambda event: log("image format: %s" % json.dumps(event, ensure_ascii=False),
+                              tag="media"))
+    except Exception:
+        pass
     if _report_first_run(args):
         return
     _log_startup_summary(args, api_key_generated)
@@ -32909,6 +32685,11 @@ def _bootstrap_runtime(args):
     # 不建文件、不改日志路径。
     LOG_STORE = wb_logstore.LogStore(os.path.join(USAGE_DIR, "logs.sqlite3"))
     apply_log_db_settings()
+    if wb_usage_db.sqlite_enabled():
+        try:
+            wb_usage_db.ensure_initialized(USAGE_LOG)
+        except Exception as exc:
+            log("usage_db init failed: %s" % exc, level="WARNING")
     # 统计时区（默认关闭）：在账号池与任何一行日志之前定下来，免得启动头几
     # 条日志与后续行落在两个时区里。关着的时候 wb_time 全是直通，行为与上游
     # 完全一致。
@@ -32960,29 +32741,21 @@ def _bootstrap_runtime(args):
         ca_ttl = int(ca_cfg.get("core_session_ttl_minutes") or 30)
         lx_cfg = wb_lingxi.load_config(ACCOUNTS_DIR)
         lx_ttl = int(lx_cfg.get("core_session_ttl_minutes") or 30)
-        lm_cfg = wb_loomy.load_config(ACCOUNTS_DIR)
-        lm_ttl = int(lm_cfg.get("core_session_ttl_minutes") or 30)
-        as_cfg = wb_astudio.load_config(ACCOUNTS_DIR)
-        as_ttl = int(as_cfg.get("core_session_ttl_minutes") or 30)
-        tr_cfg = wb_trae.load_config(ACCOUNTS_DIR)
-        tr_ttl = int(tr_cfg.get("core_session_ttl_minutes") or 30)
-        sync_ttl = max(300, max(wb_ttl, ca_ttl, lx_ttl, lm_ttl, as_ttl, tr_ttl) * 120)
+        ms_cfg = wb_mistral.load_config(ACCOUNTS_DIR)
+        ms_ttl = int(ms_cfg.get("core_session_ttl_minutes") or 30)
+        sync_ttl = max(300, max(wb_ttl, ca_ttl, lx_ttl, ms_ttl) * 120)
         REDIS_SYNC = wb_redis_state.RedisStateSync(
             redis_url, _redis_state_key(), POOL, ttl_seconds=sync_ttl, log=log,
             extra_pools={
                 "codearts": lambda: wb_codearts.pool_for(ACCOUNTS_DIR, trigger_auto=False),
                 "lingxi": lambda: wb_lingxi.pool_for(ACCOUNTS_DIR, trigger_auto=False),
-                "loomy": lambda: wb_loomy.pool_for(ACCOUNTS_DIR, trigger_auto=False),
-                "astudio": lambda: wb_astudio.pool_for(ACCOUNTS_DIR, trigger_auto=False),
-                "trae": lambda: wb_trae.pool_for(ACCOUNTS_DIR, trigger_auto=False),
+                "mistral": lambda: wb_mistral.pool_for(ACCOUNTS_DIR, trigger_auto=False),
             })
         restored = REDIS_SYNC.restore()
         ca_restored = (restored.get("extra_pools") or {}).get("codearts") or {}
         lx_restored = (restored.get("extra_pools") or {}).get("lingxi") or {}
-        lm_restored = (restored.get("extra_pools") or {}).get("loomy") or {}
-        as_restored = (restored.get("extra_pools") or {}).get("astudio") or {}
-        tr_restored = (restored.get("extra_pools") or {}).get("trae") or {}
-        log("redis state: key=%s restored_bindings=%d restored_slots=%d codearts_bindings=%d codearts_slots=%d lingxi_bindings=%d lingxi_slots=%d loomy_bindings=%d astudio_bindings=%d astudio_slots=%d trae_bindings=%d trae_slots=%d"
+        ms_restored = (restored.get("extra_pools") or {}).get("mistral") or {}
+        log("redis state: key=%s restored_bindings=%d restored_slots=%d codearts_bindings=%d codearts_slots=%d lingxi_bindings=%d lingxi_slots=%d mistral_bindings=%d mistral_slots=%d mistral_clamped=%d mistral_trimmed=%d"
             % (_redis_state_key(),
                restored.get("restored_bindings", 0),
                restored.get("restored_slots", 0),
@@ -32990,11 +32763,10 @@ def _bootstrap_runtime(args):
                ca_restored.get("restored_slots", 0),
                lx_restored.get("restored_bindings", 0),
                lx_restored.get("restored_slots", 0),
-               lm_restored.get("restored_bindings", 0),
-               as_restored.get("restored_bindings", 0),
-               as_restored.get("restored_slots", 0),
-               tr_restored.get("restored_bindings", 0),
-               tr_restored.get("restored_slots", 0)))
+               ms_restored.get("restored_bindings", 0),
+               ms_restored.get("restored_slots", 0),
+               ms_restored.get("clamped", 0),
+               ms_restored.get("trimmed", 0)))
         REDIS_SYNC.start()
         atexit.register(REDIS_SYNC.stop)
     else:

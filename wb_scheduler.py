@@ -194,9 +194,7 @@ class Scheduler:
         # 22:00 一次，对华为/WPS Cookie 来说太稀；这里只刷新需要保活的账号。
         self._last_codearts_keepalive = 0.0
         self._last_lingxi_keepalive = 0.0
-        self._last_loomy_keepalive = 0.0
-        self._last_astudio_keepalive = 0.0
-        self._last_trae_keepalive = 0.0
+        self._last_mistral_keepalive = 0.0
         # WorkBuddy 独立随机周期保活与当日整点随机偏移/去重表
         self._last_wb_keepalive = 0.0
         self._hourly_done = {}
@@ -370,9 +368,7 @@ class Scheduler:
         self._run_wb_keepalive()
         self._run_codearts_keepalive(True)
         self._run_lingxi_keepalive(True)
-        self._run_loomy_keepalive(True)
-        self._run_astudio_keepalive(True)
-        self._run_trae_keepalive(True)
+        self._run_mistral_keepalive(True)
 
     def _run_loop(self, stop_event=None):
         stop_event = stop_event if stop_event is not None else self._stop_event
@@ -451,23 +447,11 @@ class Scheduler:
                         "lingxi-keepalive",
                         self._run_lingxi_keepalive, True,
                     )
-                if time.time() - self._last_loomy_keepalive >= 1800:
-                    self._last_loomy_keepalive = time.time()
+                if time.time() - self._last_mistral_keepalive >= 900:
+                    self._last_mistral_keepalive = time.time()
                     self._spawn_background(
-                        "loomy-keepalive",
-                        self._run_loomy_keepalive, True,
-                    )
-                if time.time() - self._last_astudio_keepalive >= 1800:
-                    self._last_astudio_keepalive = time.time()
-                    self._spawn_background(
-                        "astudio-keepalive",
-                        self._run_astudio_keepalive, True,
-                    )
-                if time.time() - self._last_trae_keepalive >= 1800:
-                    self._last_trae_keepalive = time.time()
-                    self._spawn_background(
-                        "trae-keepalive",
-                        self._run_trae_keepalive, True,
+                        "mistral-keepalive",
+                        self._run_mistral_keepalive, True,
                     )
                 if time.time() - self._last_wb_keepalive >= self._wb_keepalive_interval:
                     self._last_wb_keepalive = time.time()
@@ -982,9 +966,7 @@ class Scheduler:
                 or self._codearts_keepalive_pending(run_keepalive)
                 or self._lingxi_checkin_pending(codearts_checkin)
                 or self._lingxi_keepalive_pending(run_keepalive)
-                or self._loomy_keepalive_pending(run_keepalive)
-                or self._astudio_keepalive_pending(run_keepalive)
-                or self._trae_keepalive_pending(run_keepalive)):
+                or self._mistral_keepalive_pending(run_keepalive)):
             self.log("暂无可用的活跃账号，跳过本次巡检")
             return bool(cn_rewards)
         # 时段永远存在（面板留空时是「今天随机抽的两个」），所以国际版活跃只按
@@ -1182,8 +1164,8 @@ class Scheduler:
             if did_upstream:
                 prev_did_upstream = True
 
-            # 3. 如果是国际版账号，检查每日活跃对话 (送 30/50 积分福利)
-            if acc.realm == "intl" and task_active and run_daily_chat:
+            # 国际版 (intl) 出口已下线，跳过每日国际活跃对话
+            if False and acc.realm == "intl" and task_active and run_daily_chat:
                 if acc.can_daily_chat():
                     daily_chat_targets.append(acc)
 
@@ -1199,9 +1181,7 @@ class Scheduler:
             codearts_keepalive_count = self._run_codearts_keepalive(run_keepalive)
             lingxi_checkin_count = self._run_lingxi_checkin(codearts_checkin)
             lingxi_keepalive_count = self._run_lingxi_keepalive(run_keepalive)
-            loomy_keepalive_count = self._run_loomy_keepalive(run_keepalive)
-            astudio_keepalive_count = self._run_astudio_keepalive(run_keepalive)
-            trae_keepalive_count = self._run_trae_keepalive(run_keepalive)
+            mistral_keepalive_count = self._run_mistral_keepalive(run_keepalive)
         finally:
             self._ext_checkin_async = prev_ext_async
             self._ext_checkin_stop_event = prev_ext_stop
@@ -1209,9 +1189,8 @@ class Scheduler:
             f"巡检完成：Token保活 {refreshed_count} 个，国内签到 {checkin_count} 个，"
             f"CodeArts 签到 {codearts_checkin_count} 个，CodeArts 保活 {codearts_keepalive_count} 个，"
             f"灵犀签到 {lingxi_checkin_count} 个，灵犀保活 {lingxi_keepalive_count} 个，"
-            f"Loomy 保活 {loomy_keepalive_count} 个，AStudio 保活 {astudio_keepalive_count} 个，"
-            f"Trae 保活 {trae_keepalive_count} 个，"
-            f"活跃上报 {report_count} 个，猫猫日常 {travel_count} 个，国际活跃 {daily_chat_count} 个"
+            f"Mistral 额度刷新 {mistral_keepalive_count} 个，"
+            f"活跃上报 {report_count} 个，猫猫日常 {travel_count} 个"
         )
         return True
 
@@ -1461,118 +1440,42 @@ class Scheduler:
             self.log(f"✓ 灵犀自动保活巡检 {refreshed} 个账号")
         return refreshed
 
-    def _loomy_keepalive_pending(self, run_keepalive):
-        """Whether this cycle has enabled Loomy accounts to refresh/check."""
+    def _mistral_keepalive_pending(self, run_keepalive):
+        """Whether this cycle has enabled Mistral accounts to refresh dual-pool budgets."""
         if not run_keepalive:
             return False
         directory = getattr(self.pool, "dir", "") or ""
         if not directory:
             return False
         try:
-            import wb_loomy
-            cfg = wb_loomy.load_config(directory)
+            import wb_mistral
+            cfg = wb_mistral.load_config(directory)
             if not cfg.get("enabled"):
                 return False
-            pool = wb_loomy.pool_for(directory, trigger_auto=False)
+            pool = wb_mistral.pool_for(directory, trigger_auto=False)
         except Exception:
             return False
-        return any(not acct.disabled for acct in pool.accounts)
+        return any(not acct.disabled for acct in pool.snapshot_accounts())
 
-    def _run_loomy_keepalive(self, run_keepalive):
-        """Refresh Loomy balances and disable expired sessions."""
+    def _run_mistral_keepalive(self, run_keepalive):
+        """Refresh Mistral accounts' dual-pool Vibe/Studio budgets periodically."""
         if not run_keepalive:
             return 0
         directory = getattr(self.pool, "dir", "") or ""
         if not directory:
             return 0
         try:
-            import wb_loomy
-            cfg = wb_loomy.load_config(directory)
+            import wb_mistral
+            cfg = wb_mistral.load_config(directory)
             if not cfg.get("enabled"):
                 return 0
-            res = wb_loomy.keepalive(cfg)
+            res = wb_mistral.keepalive(cfg)
         except Exception as exc:
-            self.log(f"Loomy 自动保活失败: {exc}")
+            self.log(f"Mistral 额度巡检失败: {exc}")
             return 0
         refreshed = int(res.get("refreshed") or 0)
         if refreshed:
-            self.log(f"✓ Loomy 自动保活巡检 {refreshed} 个账号")
-        return refreshed
-
-    def _astudio_keepalive_pending(self, run_keepalive):
-        """Whether this cycle has enabled AStudio accounts to refresh/checkin."""
-        if not run_keepalive:
-            return False
-        directory = getattr(self.pool, "dir", "") or ""
-        if not directory:
-            return False
-        try:
-            import wb_astudio
-            cfg = wb_astudio.load_config(directory)
-            if not cfg.get("enabled"):
-                return False
-            pool = wb_astudio.pool_for(directory, trigger_auto=False)
-        except Exception:
-            return False
-        return any(not acct.disabled for acct in pool.accounts)
-
-    def _run_astudio_keepalive(self, run_keepalive):
-        """Refresh AStudio balances, auto-checkin daily, and keep JWT fresh."""
-        if not run_keepalive:
-            return 0
-        directory = getattr(self.pool, "dir", "") or ""
-        if not directory:
-            return 0
-        try:
-            import wb_astudio
-            cfg = wb_astudio.load_config(directory)
-            if not cfg.get("enabled"):
-                return 0
-            res = wb_astudio.keepalive(cfg)
-        except Exception as exc:
-            self.log(f"AStudio 自动保活失败: {exc}")
-            return 0
-        refreshed = int(res.get("refreshed") or 0)
-        if refreshed:
-            self.log(f"✓ AStudio 自动保活/签到巡检 {refreshed} 个账号")
-        return refreshed
-
-    def _trae_keepalive_pending(self, run_keepalive):
-        """Whether this cycle has enabled Trae accounts to refresh/checkin."""
-        if not run_keepalive:
-            return False
-        directory = getattr(self.pool, "dir", "") or ""
-        if not directory:
-            return False
-        try:
-            import wb_trae
-            cfg = wb_trae.load_config(directory)
-            if not cfg.get("enabled"):
-                return False
-            pool = wb_trae.pool_for(directory, trigger_auto=False)
-        except Exception:
-            return False
-        return any(not acct.disabled for acct in pool.accounts)
-
-    def _run_trae_keepalive(self, run_keepalive):
-        """Refresh Trae balances, auto-checkin daily, and keep AT fresh via DeviceProof."""
-        if not run_keepalive:
-            return 0
-        directory = getattr(self.pool, "dir", "") or ""
-        if not directory:
-            return 0
-        try:
-            import wb_trae
-            cfg = wb_trae.load_config(directory)
-            if not cfg.get("enabled"):
-                return 0
-            res = wb_trae.keepalive(cfg)
-        except Exception as exc:
-            self.log(f"Trae 自动保活失败: {exc}")
-            return 0
-        refreshed = int(res.get("refreshed") or 0)
-        if refreshed:
-            self.log(f"✓ Trae 自动保活/签到巡检 {refreshed} 个账号")
+            self.log(f"✓ Mistral 额度巡检刷新 {refreshed} 个账号")
         return refreshed
 
     def _lingxi_checkin_pending(self, run_checkin):

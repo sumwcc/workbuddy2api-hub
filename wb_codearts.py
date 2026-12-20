@@ -30,6 +30,7 @@ import io
 import json
 import math
 import os
+import re
 import secrets
 import socket
 import tempfile
@@ -305,9 +306,30 @@ class CodeArtsModelError(CodeArtsUpstreamError):
     pass
 
 
-class CodeArtsGatewayTimeout(CodeArtsUnavailable):
-    """网关瞬态超时（504 APIG.0203），不冷却账号。"""
-    pass
+class CodeArtsServerError(CodeArtsError):
+    """上游 HTTP 5xx（如 504 Backend timeout / 502 / 503）。
+
+    与业务错误分开：这是「上游后端临时超时/过载」，不是账号问题、也不该给账号
+    打冷却；网关应把它如实透传为对应 5xx（如 504），并可做一次退避重试。
+    携带 account_uid 便于用量行归因。
+    """
+    def __init__(self, message, status=502, code=None, account_uid=None, retryable=True):
+        super(CodeArtsServerError, self).__init__(message, status=status, code=code)
+        try:
+            self.http_status = int(status or 502)
+        except (TypeError, ValueError):
+            self.http_status = 502
+        self.account_uid = account_uid
+        self.retryable = bool(retryable)
+
+
+class CodeArtsGatewayTimeout(CodeArtsServerError):
+    """网关瞬态超时（504 APIG.0203 / Backend timeout），不冷却账号。"""
+    def __init__(self, message, status=504, code=None, account_uid=None, retryable=True):
+        super(CodeArtsGatewayTimeout, self).__init__(
+            message, status=status or 504, code=code,
+            account_uid=account_uid, retryable=retryable,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2591,7 +2613,7 @@ def request_token(form, dpop_jwk, timeout=30.0, proxy=""):
     return token
 
 
-def exchange_code(code, verifier, port, dpop_jwk):
+def exchange_code(code, verifier, port, dpop_jwk, timeout=30.0):
     form = {
         "client_id": CLIENT_ID,
         "code": code,
@@ -2599,7 +2621,7 @@ def exchange_code(code, verifier, port, dpop_jwk):
         "grant_type": "authorization_code",
         "redirect_uri": "http://127.0.0.1:%d%s" % (port, REDIRECT_PATH),
     }
-    return request_token(form, dpop_jwk)
+    return request_token(form, dpop_jwk, timeout=timeout)
 
 
 def refresh_token_for(auth, timeout=30.0, proxy=""):
@@ -2632,7 +2654,8 @@ def refresh_token_for(auth, timeout=30.0, proxy=""):
             if ("invalid_grant" in lowered or "expiredrefreshtoken" in lowered
                     or "invaliddpopheader" in lowered
                     or "invalid client id" in lowered
-                    or "has been used" in lowered):
+                    or "has been used" in lowered
+                    or "refresh code has expired" in lowered):
                 raise CodeArtsAuthError(
                     "refresh_token 已失效或被拒，需要重新登录：%s" % message,
                     status=exc.status, permanent=True)
@@ -3308,6 +3331,28 @@ def _flatten_content(content):
     return "".join(str(part.get("text") or "") for part in parts)
 
 
+def _resolve_accounts_dir():
+    """Resolve the live gateway accounts directory (respecting --accounts-dir)."""
+    import sys
+    proxy_mod = sys.modules.get("wb_proxy")
+    if proxy_mod is not None:
+        live_dir = getattr(proxy_mod, "ACCOUNTS_DIR", None)
+        if live_dir:
+            return live_dir
+    return os.environ.get("ACCOUNTS_DIR") or None
+
+
+def _normalize_bmp_images(messages):
+    """Compatibility shim: shared vision image policy handles BMP and friends."""
+    import wb_image_format
+    try:
+        return wb_image_format.normalize_payload({"messages": messages}, _resolve_accounts_dir())
+    except wb_image_format.ImageConversionBusyError as exc:
+        raise CodeArtsBusy("图片格式转换队列繁忙，请稍后重试：%s" % str(exc)[:120])
+    except Exception as exc:
+        raise CodeArtsBadRequest("图片格式转换失败：%s" % str(exc)[:120])
+
+
 def build_chat_body(payload, session_key=None):
     """把客户端载荷收敛成 CodeArts `/api/v2/chat/completions` 的请求体。"""
     if not isinstance(payload, dict):
@@ -3406,6 +3451,8 @@ def build_chat_body(payload, session_key=None):
     body["prompt_cache_key"] = chat_id
     body["stream"] = True
     body["tool_stream"] = True
+    # CodeArts 不接受 image/bmp / image/tiff 等格式：发出前按全局视觉图片策略转码。
+    _normalize_bmp_images(body.get("messages"))
     return body
 
 
@@ -3762,7 +3809,7 @@ class CodeArtsStream(object):
                 continue
             return
 
-    def _raise_embedded(self, data):
+    def _raise_embedded(self, data, in_stream=False):
         text = data.decode("utf-8", "replace")
         if text == "[DONE]":
             return
@@ -3784,10 +3831,29 @@ class CodeArtsStream(object):
             or payload.get("message")
             or (payload.get("error") if isinstance(payload.get("error"), str) else None)
         )
+        acct_uid = getattr(self.acct, "uid", None)
+        err = None
         if code not in (None, "", 0, "0"):
-            raise _classify_upstream_error(code, str(msg or text)[:300], status=None)
-        if msg and not payload.get("choices"):
-            raise _classify_upstream_error("", str(msg)[:300], status=None)
+            err = _classify_upstream_error(
+                code, str(msg or text)[:300], status=None, account_uid=acct_uid)
+        elif msg and not payload.get("choices"):
+            err = _classify_upstream_error(
+                "", str(msg)[:300], status=None, account_uid=acct_uid)
+        if err is not None:
+            if in_stream and isinstance(err, CodeArtsBadRequest):
+                lowered = str(err).lower()
+                err_code_low = str(getattr(err, "code", "") or "").strip().lower()
+                if ("request param is invalid" in lowered
+                        or "request model is not multimodal" in lowered
+                        or "tool function cannot empty" in lowered
+                        or err_code_low in ("invalid_param", "001001005", "001001044", "001001020")):
+                    # 同一句话在两种位置含义不同：首包就被拒，说明请求确实不合法；
+                    # 流已经跑起来之后才吐，是上游中途放弃（实测集中在 138~142 秒，
+                    # 同样的请求重试往往就过了）。当成终态 400 会让客户端把整轮
+                    # 判为不可重试并放弃，所以这里改成可重试 429 + 独立 code。
+                    raise CodeArtsUpstreamError(
+                        str(err), status=429, code="UPSTREAM_STREAM_REJECTED")
+            raise err
 
     def _chunk(self, delta, finish=None):
         payload = {
@@ -3833,7 +3899,7 @@ class CodeArtsStream(object):
             if text == "[DONE]":
                 self._done = True
                 break
-            self._raise_embedded(data)
+            self._raise_embedded(data, in_stream=True)
             try:
                 payload = json.loads(text)
             except Exception:
@@ -3903,7 +3969,7 @@ class CodeArtsStream(object):
                 "object": "chat.completion.chunk",
                 "created": self._created,
                 "model": self.model,
-                "choices": [],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
                 "usage": self._usage,
             }, ensure_ascii=False) + "\n\n").encode("utf-8")
         yield b"data: [DONE]\n\n"
@@ -4027,7 +4093,7 @@ def _is_rate_limit_message(message):
             or "quota exceeded" in text)
 
 
-def _classify_upstream_error(code, message, status=None):
+def _classify_upstream_error(code, message, status=None, account_uid=None):
     """Map CodeArts HTTP / embedded SSE error codes into typed pool exceptions.
 
     Order matters: credit exhaustion (`4291`) must precede generic `429`/TPM
@@ -4040,7 +4106,9 @@ def _classify_upstream_error(code, message, status=None):
     if _is_credit_exhausted_message(code_str + " " + str(message or "")):
         return CodeArtsUpstreamError(message, status=429, code="CREDIT_EXHAUSTED")
     if status == 504 or "apig.0203" in joined or "backend timeout" in joined:
-        return CodeArtsGatewayTimeout(message, status=504, code=code_str or "APIG.0203")
+        return CodeArtsGatewayTimeout(
+            message, status=504, code=code_str or "APIG.0203",
+            account_uid=account_uid)
     if _is_auth_gateway_message(code_str, message):
         return CodeArtsAuthError(message, status=401, code=code_str or "APIG.0301",
                                  permanent=False)
@@ -4069,8 +4137,12 @@ def _classify_upstream_error(code, message, status=None):
             code=code_str or ("TM.00001041" if _is_concurrency_message(joined) else "429"))
     if status == 400:
         return CodeArtsBadRequest(message, status=400, code=code_str or "400")
-    if status is not None and status >= 500:
-        return CodeArtsUnavailable("CodeArts 返回 HTTP %s：%s" % (status, message), status=status)
+    if isinstance(status, int) and status >= 500:
+        # 500 / 502 / 503 等上游后端临时错误：不是账号问题，不打冷却，透传状态码。
+        return CodeArtsServerError(
+            "CodeArts 返回 HTTP %s：%s" % (status, message),
+            status=status, code=code_str or str(status),
+            account_uid=account_uid)
     return CodeArtsUpstreamError(message, status=status, code=code_str or None)
 
 
@@ -4095,6 +4167,213 @@ def _model_output_limit(acct, model):
     except Exception:
         pass
     return DEFAULT_MAX_OUTPUT_TOKENS
+
+
+#: Context windows for CodeArts model ids that the bundled WorkBuddy tables do
+#: not list. CodeArts advertises these in its own catalogue, but a freshly
+#: started gateway has not fetched that yet, and requests can arrive before the
+#: first discovery finishes.
+_CONTEXT_FALLBACKS = {
+    "deepseek-v4.1-flash-1017": 1_048_576,
+}
+
+
+def _model_context_limit(acct, model):
+    """Advertised context window (prompt + completion) for the model.
+
+    Lookup order: account's own catalogue -> exact/base ``_CONTEXT_FALLBACKS``
+    -> exact/base bundled WorkBuddy tables. 0 means unknown (do not guess).
+    """
+    key = str(model or "").strip().lower()
+    for item in acct.models or ():
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("id") or "").strip().lower() != key:
+            continue
+        for field in ("context_window", "context_length", "max_input_tokens"):
+            raw_val = item.get(field)
+            if isinstance(raw_val, bool):
+                continue
+            try:
+                value = int(raw_val or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                return value
+
+    candidates = [model]
+    base = re.sub(r"-\d{3,}$", "", str(model or "").strip())
+    if base and base.lower() != key:
+        candidates.append(base)
+    for candidate in candidates:
+        ctx = _CONTEXT_FALLBACKS.get(str(candidate or "").strip().lower())
+        if ctx:
+            return ctx
+    for candidate in candidates:
+        try:
+            ctx, _value = _wb_catalog_limits(candidate)
+            if ctx > 0:
+                return ctx
+        except Exception:
+            pass
+    return 0
+
+
+#: Bytes-per-token for prompt text (calibrated on CJK/code traffic, ~3.6 B/tok).
+_PROMPT_BYTES_PER_TOKEN = 3.6
+
+#: Minimum output reservation worth keeping before rejecting with 400.
+_MIN_OUTPUT_RESERVE = 1024
+
+#: Total base64 image payload a single request may carry (9.5 MiB).
+#: Measured upstream cutoff sits between 9.03 MB (200) and 10.10 MB (400).
+MAX_REQUEST_IMAGE_BYTES = 9_961_472  # 9.5 MiB
+
+
+def _image_payload_bytes(upstream_body):
+    """Total encoded image bytes in request messages (iterative, never matches tool schemas)."""
+    total = 0
+
+    def payload_of(part):
+        raw = part.get("image_url") or part.get("url") or part.get("source")
+        blob = ""
+        if isinstance(raw, dict):
+            blob = str(raw.get("url") or raw.get("data") or "")
+            if not blob and isinstance(raw.get("source"), dict):
+                blob = str(raw["source"].get("data") or "")
+        elif raw:
+            blob = str(raw)
+        if not blob and part.get("data"):
+            blob = str(part["data"])
+        return len(blob.encode("utf-8", "ignore"))
+
+    stack = []
+    if isinstance(upstream_body, dict) and "messages" in upstream_body:
+        msgs = upstream_body.get("messages")
+        if isinstance(msgs, list):
+            for msg in msgs:
+                if isinstance(msg, dict) and "content" in msg:
+                    stack.append((msg.get("content"), True))
+    else:
+        stack.append((upstream_body, True))
+
+    while stack:
+        value, in_content = stack.pop()
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                stack.append((item, in_content))
+            continue
+        if not isinstance(value, dict):
+            continue
+        if in_content:
+            part_type = str(value.get("type") or "")
+            if part_type in ("image_url", "input_image", "image") or "image_url" in value:
+                total += payload_of(value)
+                continue
+            if part_type == "tool_result" and "content" in value:
+                stack.append((value.get("content"), True))
+                continue
+        for key, item in value.items():
+            stack.append((item, in_content and key == "content"))
+    return total
+
+
+def _check_image_budget(upstream_body):
+    """Refuse a request whose encoded images exceed the upstream's tolerance."""
+    total = _image_payload_bytes(upstream_body)
+    if total <= MAX_REQUEST_IMAGE_BYTES:
+        return
+    raise CodeArtsBadRequest(
+        "本次请求的图片总量 %.1f MB，超过本网关的限制 %.1f MB"
+        "（上游约在 9.5~10 MB 之间开始拒绝）。"
+        "请减少截图数量或先压缩图片再重试（例如先裁剪到需要的区域）。"
+        % (total / 1048576.0, MAX_REQUEST_IMAGE_BYTES / 1048576.0),
+        status=400, code="image_payload_too_large")
+
+
+def _estimate_prompt_tokens(upstream_body):
+    """Rough prompt-token estimate excluding raw base64 image blobs (iterative, recursion-safe)."""
+    image_count = 0
+    text_bytes = 0
+    stack = []
+    if isinstance(upstream_body, dict) and "messages" in upstream_body:
+        for k, v in upstream_body.items():
+            if k == "messages" and isinstance(v, list):
+                stack.append((k, False))
+                for msg in v:
+                    if isinstance(msg, dict):
+                        for mk, mv in msg.items():
+                            stack.append((mk, False))
+                            stack.append((mv, mk == "content"))
+                    else:
+                        stack.append((msg, False))
+            else:
+                stack.append((k, False))
+                stack.append((v, False))
+    else:
+        stack.append((upstream_body, False))
+
+    while stack:
+        value, in_content = stack.pop()
+        if value is None:
+            continue
+        if isinstance(value, str):
+            text_bytes += len(value.encode("utf-8", "ignore"))
+            continue
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                stack.append((item, in_content))
+            continue
+        if isinstance(value, dict):
+            if in_content:
+                part_type = str(value.get("type") or "")
+                if part_type in ("image_url", "input_image", "image") or "image_url" in value:
+                    image_count += 1
+                    for key, item in value.items():
+                        if key in ("image_url", "url", "source", "data"):
+                            continue
+                        stack.append((key, False))
+                        stack.append((item, False))
+                    continue
+            for key, item in value.items():
+                stack.append((key, False))
+                stack.append((item, in_content and key == "content"))
+            continue
+        text_bytes += len(str(value).encode("utf-8", "ignore"))
+
+    return int(text_bytes / _PROMPT_BYTES_PER_TOKEN) + image_count * 1500
+
+
+def _fit_context_window(acct, model, body):
+    """Shrink output reservation when prompt + completion exceeds context_window."""
+    context = _model_context_limit(acct, model)
+    if context <= 0:
+        return
+
+    prompt_tokens = _estimate_prompt_tokens(body)
+    key = "max_tokens" if body.get("max_tokens") is not None else (
+        "max_completion_tokens" if body.get("max_completion_tokens") is not None
+        else "")
+    explicit = body.get(key) if key else None
+    try:
+        reserve = int(explicit) if explicit is not None else _model_output_limit(acct, model)
+    except (TypeError, ValueError):
+        reserve = _model_output_limit(acct, model)
+    if reserve <= 0:
+        return
+
+    available = context - prompt_tokens
+    if available >= reserve:
+        return
+
+    if available < _MIN_OUTPUT_RESERVE:
+        raise CodeArtsBadRequest(
+            "对话上下文超出模型上限：估算 prompt 约 %d tokens，"
+            "模型上下文窗口 %d tokens，放不下最小输出预留 %d tokens。"
+            "请压缩对话历史后重试（客户端一般有 /compact 或新建会话）。"
+            % (prompt_tokens, context, _MIN_OUTPUT_RESERVE),
+            status=400, code="context_window_exceeded")
+    body[key or "max_tokens"] = available
 
 
 def _clamp_output_tokens(acct, model, body):
@@ -4294,6 +4573,12 @@ def _client_chat(acct, body, session_key):
     upstream_body["stream"] = True
     upstream_body["tool_stream"] = True
     _clamp_output_tokens(acct, model, upstream_body)
+    # prompt + 输出预留超过 context_window 时，上游只回一句含糊的
+    # "The request param is invalid"。把输出预留压到剩余空间，让请求能跑完。
+    _fit_context_window(acct, model, upstream_body)
+    # 上下文没超不代表能发：上游对单请求的图片总量还有一个约 9.5~10 MB
+    # （base64）的隐性上限，超了同样只回那句话，而且要等 15~140 秒才回。
+    _check_image_budget(upstream_body)
     raw = json.dumps(upstream_body, ensure_ascii=False).encode("utf-8", "replace")
     limit_bytes = _upstream_body_limit_bytes(acct.pool.config)
     if len(raw) > limit_bytes:
@@ -4370,7 +4655,9 @@ def _client_chat(acct, body, session_key):
                         time.sleep(2.0 * concurrency_retries)
                         continue
                     raise last_error
-                classified = _classify_upstream_error(err_code, message, status=exc.code)
+                classified = _classify_upstream_error(
+                    err_code, message, status=exc.code,
+                    account_uid=getattr(acct, "uid", None))
                 if (isinstance(classified, CodeArtsModelError)
                         and classified.code == "InferHub.4004.200"
                         and use_benefit and not benefit_toggled):
@@ -4459,6 +4746,12 @@ def _client_chat(acct, body, session_key):
         baseline_stream._release_credit_inflight()
 
 
+#: 上游 5xx 的一次退避重试：次数与基础退避（秒）。每次尝试可能耗满上游
+#: 60s 超时，所以只重试 1 次，避免放大等待。
+SERVER_RETRY_MAX = 1
+SERVER_RETRY_BACKOFF = 2.0
+
+
 def _busy_wait_seconds(config):
     """池内排队等待并发名额的上限（秒）。0 表示不等，立即返回 520。"""
     return _positive_float((config or {}).get("busy_wait_seconds"),
@@ -4485,11 +4778,12 @@ def open_chat(config, body, session_key=None, allowed_accounts=None,
     model = body.get("model") or ""
     exclude = set()
     last_error = None
+    server_retries = 0
     attempts = min(max(2, len(pool.accounts) + 1), MAX_OPEN_ATTEMPTS)
     wait_started = time.time()
     wait_deadline = wait_started + _busy_wait_seconds(config)
     with pool.promotion_budget(2):
-        for _ in range(attempts):
+        for attempt_idx in range(attempts):
             acct = None
             while True:
                 cur_inflight = inflight_keys() if callable(inflight_keys) else inflight_keys
@@ -4508,6 +4802,8 @@ def open_chat(config, body, session_key=None, allowed_accounts=None,
                     break
                 remaining = wait_deadline - time.time()
                 if remaining <= 0:
+                    if isinstance(last_error, CodeArtsServerError):
+                        raise last_error
                     busy = pool.busy_accounts(
                         exclude=exclude, allowed_accounts=allowed_accounts, model=model)
                     raise CodeArtsBusy(
@@ -4546,12 +4842,20 @@ def open_chat(config, body, session_key=None, allowed_accounts=None,
                 pool.release(acct)
                 exclude.add(acct.uid)
                 last_error = exc
-            except CodeArtsGatewayTimeout as exc:
-                # 504 APIG.0203 为网关瞬态超时：绝不冷却账号，若还有健康备用号可轮换一次。
-                pool.demote_session(session_key, acct.uid)
+            except CodeArtsServerError as exc:
+                # 上游 5xx（如 504 Backend timeout / APIG.0203 / 502 / 503）：临时后端问题，
+                # 绝不打账号冷却。只做有限次退避重试（默认 1 次），仍失败或已无剩余轮次则立即抛出。
+                if getattr(exc, "account_uid", None) is None:
+                    exc.account_uid = getattr(acct, "uid", None)
                 pool.release(acct)
-                exclude.add(acct.uid)
                 last_error = exc
+                if (getattr(exc, "retryable", True)
+                        and server_retries < SERVER_RETRY_MAX
+                        and (attempt_idx + 1) < attempts):
+                    server_retries += 1
+                    time.sleep(SERVER_RETRY_BACKOFF * server_retries)
+                    continue
+                raise
             except CodeArtsUpstreamError as exc:
                 soft = (exc.status == 429 or "429" in str(exc.code or ""))
                 cooldown = CREDIT_COOLDOWN if exc.code == "CREDIT_EXHAUSTED" else None
@@ -4629,6 +4933,7 @@ class OAuthSession(object):
         self.account = None
         self.ticket_fallback = False
         self.auth_url = ""
+        self.in_exchange = False
 
     def public(self):
         out = {
@@ -4645,9 +4950,24 @@ class OAuthSession(object):
 
 def _gc_oauth(now=None):
     now = now or time.time()
-    for key, session in list(_OAUTH_SESSIONS.items()):
-        if now - session.created_at > _OAUTH_TTL_SECONDS:
-            _OAUTH_SESSIONS.pop(key, None)
+    with _OAUTH_LOCK:
+        for key, session in list(_OAUTH_SESSIONS.items()):
+            if now - session.created_at > _OAUTH_TTL_SECONDS:
+                _OAUTH_SESSIONS.pop(key, None)
+
+
+def _claim_oauth_session(session):
+    """Atomically claim a pending OAuth session so concurrent callbacks cannot race."""
+    with _OAUTH_LOCK:
+        if session.status != "pending" or session.in_exchange:
+            return False
+        session.in_exchange = True
+        return True
+
+
+def _release_oauth_session(session):
+    with _OAUTH_LOCK:
+        session.in_exchange = False
 
 
 def oauth_start(config, port=8788):
@@ -4850,9 +5170,9 @@ def _save_login(config, session, token):
     return auth
 
 
-def _exchange_session(config, session, code):
+def _exchange_session(config, session, code, timeout=30.0):
     token = exchange_code(code, session.verifier, session.port,
-                          session.dpop_jwk)
+                          session.dpop_jwk, timeout=timeout)
     return _save_login(config, session, token)
 
 
@@ -4921,17 +5241,104 @@ def oauth_callback(config, session_id, callback_url):
     raise CodeArtsBadRequest("回调地址缺少 code 或 secret")
 
 
+_TRIAL_MAX_SESSIONS = 4
+_TRIAL_TIMEOUT_SECONDS = 8.0
+_TRIAL_FAIL_TTL = 30.0
+_TRIAL_MAX_FAIL_CACHE = 256
+_TRIAL_WINDOW_SECONDS = 10.0
+_TRIAL_WINDOW_MAX = 6
+_RANDOM_STATE_RE = re.compile(r"^[0-9a-fA-F]{40,128}$")
+_TRIAL_FAILED_CODES = {}
+_TRIAL_TIMESTAMPS = deque()
+
+
+def _pending_sessions(limit=None):
+    """按创建时间倒序返回当前处于 pending 且未在兑换中的 OAuth 会话列表。"""
+    _gc_oauth()
+    with _OAUTH_LOCK:
+        pending = [
+            s for s in _OAUTH_SESSIONS.values()
+            if s.status == "pending" and not s.in_exchange
+        ]
+    pending.sort(key=lambda s: s.created_at, reverse=True)
+    if limit is not None:
+        return pending[:max(0, int(limit))]
+    return pending
+
+
+def _exchange_any_pending(config, code):
+    """用各 pending 会话自带的 PKCE verifier / DPoP 密钥逐一验证并兑换授权码。
+
+    华为云 2026-11 起回调 `state` 可能改为服务端随机 72 位 hex，不再包含
+    `ticket_id`。授权码在华为侧与发起时的 `code_challenge` (S256(verifier))
+    和 DPoP 公钥密码学绑定，只有真正发起该次授权的会话能通过 `/oauth/token`
+    兑换；未命中的会话保持 `pending` 不被污染。
+
+    防护约束：
+    - 仅在调用方已校验 `state` 符合随机 hex 形态且 `code` 非空时进入；
+    - 通过 `_claim_oauth_session` 防止并发重入，短超时 8s；
+    - 仅 400/401/403（PKCE/DPoP 不匹配）继续试探下一个候选，遇超时/5xx 立即中止；
+    - 带滑动窗口频控 + 近期失败 `code` 哈希去重缓存（TTL 30s）阻断无鉴权外呼放大。
+    """
+    code_str = str(code or "").strip()
+    if not code_str:
+        return None
+    code_hash = hashlib.sha256(code_str.encode("utf-8", "ignore")).hexdigest()
+    now = time.monotonic()
+    with _OAUTH_LOCK:
+        for k, ts in list(_TRIAL_FAILED_CODES.items()):
+            if now - ts > _TRIAL_FAIL_TTL:
+                _TRIAL_FAILED_CODES.pop(k, None)
+        if code_hash in _TRIAL_FAILED_CODES:
+            return None
+        while _TRIAL_TIMESTAMPS and (now - _TRIAL_TIMESTAMPS[0]) > _TRIAL_WINDOW_SECONDS:
+            _TRIAL_TIMESTAMPS.popleft()
+        if len(_TRIAL_TIMESTAMPS) >= _TRIAL_WINDOW_MAX:
+            return None
+        _TRIAL_TIMESTAMPS.append(now)
+
+    candidates = _pending_sessions(limit=_TRIAL_MAX_SESSIONS)
+    if not candidates:
+        return None
+
+    tried_any = False
+    aborted_transient = False
+    for cand in candidates:
+        if not _claim_oauth_session(cand):
+            continue
+        tried_any = True
+        try:
+            _exchange_session(config, cand, code_str, timeout=_TRIAL_TIMEOUT_SECONDS)
+            return cand
+        except (CodeArtsBadRequest, CodeArtsAuthError):
+            continue
+        except CodeArtsError:
+            aborted_transient = True
+            break
+        finally:
+            _release_oauth_session(cand)
+
+    if tried_any and not aborted_transient:
+        with _OAUTH_LOCK:
+            if len(_TRIAL_FAILED_CODES) >= _TRIAL_MAX_FAIL_CACHE:
+                oldest_key = min(_TRIAL_FAILED_CODES, key=_TRIAL_FAILED_CODES.get)
+                _TRIAL_FAILED_CODES.pop(oldest_key, None)
+            _TRIAL_FAILED_CODES[code_hash] = time.monotonic()
+    return None
+
+
 def oauth_callback_get(config, query):
     """浏览器 GET /oauth/callback 的处理；返回 HTML。
 
-    华为云的授权回调会把授权链接里的 `ticket_id` 改写成 `state` 再送回来
-    （实测：授权 URL 带 `ticket_id=<32 hex>`，回调带 `state=<hex>.pkg`），
-    所以这里必须两个名字都认；只认 `ticket_id` 会让每一个浏览器回调都
-    撞上「回调缺少会话标识」，用户只能手工拼 URL 才能登录。
+    华为云的授权回调形态：
+    1. 传统形态：带 `ticket_id` 或 `secret`；
+    2. 改名形态：把授权链接里的 `ticket_id` 改写成 `state=<hex>.pkg` 或 `<hex>`；
+    3. 2026-11 随机 state 形态：回调带服务端随机 40~128 位纯 hex `state` + `code`，
+       与本地 `ticket_id` 不再对应；此时只允许在带合法随机 hex `state` 与非空 `code`
+       且无显式 `ticket_id`/`secret` 时，通过 PKCE verifier 密码学校验逐一尝试最近
+       pending 会话（失败绝不污染无辜会话）。
 
-    刻意**不做**「猜最近一个 pending 会话」的兜底：没有会话标识的回调按
-    设计就该被拒（既有测试 `_test_codearts_admin.py` 钉住了这条），用过期
-    或陌生的回调去兑换 token 只会把错误搅浑。这里只做精确匹配。
+    完全没有会话标识（无 `ticket_id`/`secret`/`state`）的回调仍严格拒绝。
     """
     def value(key):
         raw = query.get(key)
@@ -4946,34 +5353,49 @@ def oauth_callback_get(config, query):
     if ticket_id or callback_secret:
         session = _find_session(ticket_id=ticket_id, secret=callback_secret)
     if session is None and state:
-        # 华为云的回调形态：ticket_id 被改名成 state。逐级尝试，
-        # 全部精确匹配，不做「随便找一个 pending」的猜测。
         for candidate in _state_candidates(state):
             session = _find_session(ticket_id=candidate)
             if session is not None:
                 break
+    code = value("code").strip()
     if session is None:
+        if (state and not ticket_id and not callback_secret and code
+                and _RANDOM_STATE_RE.fullmatch(state.strip())):
+            matched = _exchange_any_pending(config, code)
+            if matched is not None:
+                return 200, "<h3>CodeArts 登录成功，可以关闭此页面。</h3>"
         return 400, "<h3>登录会话不存在或已过期，请回到看板重新发起。</h3>"
-    code = value("code")
     secret = value("secret")
     redirect = value("redirect")
     try:
         if code:
-            _exchange_session(config, session, code)
-            return 200, "<h3>CodeArts 登录成功，可以关闭此页面。</h3>"
+            if not _claim_oauth_session(session):
+                with _OAUTH_LOCK:
+                    cur_status = session.status
+                if cur_status == "done":
+                    return 200, "<h3>CodeArts 登录成功，可以关闭此页面。</h3>"
+                return 409, "<h3>授权正在处理中，请稍候回到看板查看结果。</h3>"
+            try:
+                _exchange_session(config, session, code)
+                return 200, "<h3>CodeArts 登录成功，可以关闭此页面。</h3>"
+            finally:
+                _release_oauth_session(session)
         if secret and redirect:
             if not _safe_oauth_redirect(redirect):
                 raise CodeArtsBadRequest("授权跳转地址不属于 CodeArts 门户")
-            session.secret = secret
-            session.ticket_fallback = True
-            session.message = "回调已接收，继续等待授权结果…"
+            with _OAUTH_LOCK:
+                session.secret = secret
+                session.ticket_fallback = True
+                session.message = "回调已接收，继续等待授权结果…"
             import html as html_module
             html = ('<meta http-equiv="refresh" content="0;url=%s">'
                     '<h3>正在继续华为云授权…</h3>' % html_module.escape(redirect, quote=True))
             return 200, html
     except CodeArtsError as exc:
-        session.status = "error"
-        session.message = str(exc)
+        with _OAUTH_LOCK:
+            if session.status == "pending":
+                session.status = "error"
+                session.message = str(exc)
         import html as html_module
         return 400, "<h3>登录失败：%s</h3>" % html_module.escape(str(exc))
     return 400, "<h3>回调地址缺少 code 或 secret。</h3>"

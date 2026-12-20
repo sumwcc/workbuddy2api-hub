@@ -38,9 +38,11 @@ def check(label, cond, extra=""):
 
 
 def reset_sessions():
-    """清掉上一个用例留下的会话，避免串味。"""
+    """清掉上一个用例留下的会话与试探缓存，避免串味。"""
     with C._OAUTH_LOCK:
         C._OAUTH_SESSIONS.clear()
+        C._TRIAL_FAILED_CODES.clear()
+        C._TRIAL_TIMESTAMPS.clear()
 
 
 def new_session():
@@ -93,12 +95,20 @@ status, html = call(cfg, "code=FAKE_CODE&ticket_id=%s" % session.ticket_id)
 check("ticket_id 形态照旧可用",
       "缺少会话标识" not in html and "登录失败" in html, (status, html[:160]))
 
-# --- 5. 陌生 state 必须拒绝，绝不猜最近的 pending 会话 ----------------------
+# --- 5. 陌生 state (.pkg) 必须拒绝，且绝不外呼 _exchange_session ---------------
 reset_sessions()
 cfg, started, session = new_session()
-status, html = call(cfg, "code=FAKE_CODE&state=deadbeefdeadbeefdeadbeefdeadbeef.pkg")
+pkg_calls = []
+_orig_ex5 = C._exchange_session
+C._exchange_session = lambda *a, **kw: pkg_calls.append(a)
+try:
+    status, html = call(cfg, "code=FAKE_CODE&state=deadbeefdeadbeefdeadbeefdeadbeef.pkg")
+finally:
+    C._exchange_session = _orig_ex5
 check("陌生 state 被拒（不会登进别人的会话）",
       status == 400 and "会话不存在" in html, (status, html[:160]))
+check("陌生 .pkg state 绝不外呼 _exchange_session",
+      len(pkg_calls) == 0, pkg_calls)
 check("陌生 state 不影响原会话状态",
       session.status == "pending", session.status)
 
@@ -124,6 +134,65 @@ redirect = urllib.parse.quote("https://codearts.huaweicloud.com/portal/x", safe=
 status, html = call(cfg, "secret=%s&redirect=%s" % (session.secret, redirect))
 check("secret + redirect 形态照旧走「继续授权」",
       status == 200 and "正在继续华为云授权" in html, (status, html[:160]))
+
+# --- 9. 华为云 2026-11 随机 72 位 hex state：按 PKCE 密码学匹配唯一会话 ------
+reset_sessions()
+cfg, _, s_old = new_session()
+_, _, s_new = new_session()
+s_old.created_at -= 10.0
+orig_exchange = C._exchange_session
+trial_calls = []
+
+
+def _fake_pkce_exchange(config, cand, code, timeout=30.0):
+    trial_calls.append((cand.id, code, timeout))
+    if code == "TRANSIENT_ERR":
+        raise C.CodeArtsUnavailable("upstream timeout")
+    # 模拟华为云按 PKCE code_verifier 校验：只有 s_old 能兑换成功
+    if cand is s_old and code == "REAL_PKCE_CODE":
+        cand.status = "done"
+        cand.message = "登录成功：demo"
+        return {"uid": "demo"}
+    raise C.CodeArtsBadRequest("invalid_grant: pkce verifier mismatch")
+
+
+C._exchange_session = _fake_pkce_exchange
+try:
+    rand_state = "a" * 72
+    status, html = call(cfg, "code=REAL_PKCE_CODE&state=%s" % rand_state)
+    check("随机 72 位 state 命中真正匹配 PKCE 的 pending 会话",
+          status == 200 and "登录成功" in html, (status, html[:160]))
+    check("试探兑换使用 8s 短超时",
+          all(t == C._TRIAL_TIMEOUT_SECONDS for _, _, t in trial_calls), trial_calls)
+    check("命中的会话被标为 done", s_old.status == "done", s_old.status)
+    check("未命中的另一 pending 会话不受污染", s_new.status == "pending", s_new.status)
+    # 显式传入错误 ticket_id 时仍严格拒绝，不触发 pending 试探
+    trial_calls.clear()
+    status_bad, html_bad = call(cfg, "code=REAL_PKCE_CODE&ticket_id=wrong_ticket")
+    check("显式错误 ticket_id 不走随机 state 兜底",
+          status_bad == 400 and "会话不存在" in html_bad and not trial_calls,
+          (status_bad, html_bad[:160], trial_calls))
+    # 假 code 全候选 400 后写入失败缓存，重复重放不再外呼
+    trial_calls.clear()
+    call(cfg, "code=BOGUS_REPLAY&state=%s" % rand_state)
+    first_n = len(trial_calls)
+    call(cfg, "code=BOGUS_REPLAY&state=%s" % rand_state)
+    check("失败 code 缓存阻断重放外呼放大",
+          first_n == 1 and len(trial_calls) == 1, (first_n, len(trial_calls)))
+    # 遇 5xx/超时 (CodeArtsUnavailable) 立即中止试探，不串行打满剩余候选
+    _, _, s_extra = new_session()
+    trial_calls.clear()
+    call(cfg, "code=TRANSIENT_ERR&state=%s" % rand_state)
+    check("遇上游 5xx/超时立即中止试探",
+          len(trial_calls) == 1, len(trial_calls))
+    # 并发认领保护：in_exchange=True 时精确回调返回 409 且不把会话写坏为 error
+    s_new.in_exchange = True
+    st_busy, _ = call(cfg, "code=REAL_PKCE_CODE&ticket_id=%s" % s_new.ticket_id)
+    s_new.in_exchange = False
+    check("并发兑换中返回 409 且保持 pending",
+          st_busy == 409 and s_new.status == "pending", (st_busy, s_new.status))
+finally:
+    C._exchange_session = orig_exchange
 
 print()
 print("PASS=%d FAIL=%d" % (PASS, FAIL))

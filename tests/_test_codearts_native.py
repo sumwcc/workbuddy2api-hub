@@ -905,6 +905,22 @@ try:
         check("dead refresh_token permanently disables account",
               got_perm is not None and getattr(got_perm, "permanent", False) and acct401.disabled is True,
               (got_perm, acct401.disabled))
+
+        # 4) 华为 30 天硬到期返回 "refresh code has expired" 时必须转成 permanent auth error
+        orig_req_token = C.request_token
+        def _expired_req_token(form, dpop_jwk, timeout=30.0, proxy=""):
+            raise C.CodeArtsBadRequest("invalid refresh token: 'refresh code has expired'", status=400)
+        C.request_token = _expired_req_token
+        got_expired = None
+        try:
+            C.refresh_token_for({"client_id": "CodeArts_Tui", "refresh_token": "rt-expired"})
+        except C.CodeArtsAuthError as exc:
+            got_expired = exc
+        finally:
+            C.request_token = orig_req_token
+        check("refresh code has expired maps to permanent auth error",
+              got_expired is not None and getattr(got_expired, "permanent", False),
+              got_expired)
     finally:
         C._opener = orig_opener
         C.refresh_token_for = orig_refresh

@@ -3494,7 +3494,7 @@ class LingxiStream(object):
                 "object": "chat.completion.chunk",
                 "created": self._created,
                 "model": self.model,
-                "choices": [],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
                 "usage": self._usage,
             }, ensure_ascii=False) + "\n\n").encode("utf-8")
         yield b"data: [DONE]\n\n"

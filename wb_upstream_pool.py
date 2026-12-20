@@ -37,6 +37,7 @@ import base64
 import hashlib
 import http.client
 import io
+import math
 import os
 import platform
 import secrets
@@ -1777,8 +1778,24 @@ def _request_headers(req, scheme, proxy_info, ordered_headers=None):
     return {name.title(): value for name, value in headers.items()}
 
 
+def _apply_conn_timeout(conn, timeout_sec):
+    """Apply remaining wall-clock timeout to an http.client connection and live socket."""
+    if conn is None or timeout_sec is None:
+        return
+    try:
+        conn.timeout = timeout_sec
+    except Exception:
+        pass
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            sock.settimeout(timeout_sec)
+        except Exception:
+            pass
+
+
 def _exchange(conn, req, selector, scheme, proxy_info, key, reused,
-              ordered_headers=None):
+              ordered_headers=None, deadline=None):
     """在 conn 上完成一次请求/响应交换，返回挂好归还语义的响应对象。
 
     失败时抛：
@@ -1788,6 +1805,11 @@ def _exchange(conn, req, selector, scheme, proxy_info, key, reused,
     """
     method = req.get_method()
     headers = _request_headers(req, scheme, proxy_info, ordered_headers)
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise _TransportFailure(urllib.error.URLError(TimeoutError("timed out"))) from None
+        _apply_conn_timeout(conn, rem)
     try:
         conn.request(method, selector, req.data, headers,
                      encode_chunked=req.has_header("Transfer-encoding"))
@@ -1796,6 +1818,11 @@ def _exchange(conn, req, selector, scheme, proxy_info, key, reused,
         if reused and _stale_connection_error(err):
             raise _StaleConnection(err) from None
         raise _TransportFailure(urllib.error.URLError(err)) from None
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise _TransportFailure(TimeoutError("timed out")) from None
+        _apply_conn_timeout(conn, rem)
     try:
         resp = conn.getresponse()
     except ConnectionError as err:
@@ -1891,15 +1918,32 @@ def urlopen(req, timeout=30, proxy="", headers=None, identity=None,
     route = _resolve_tls_route(
         scheme, host, proxy_info, require_bridge=bool(require_bridge))
     route_fallback_used = False
+    deadline = None
+    if timeout is not None and not isinstance(timeout, bool):
+        try:
+            t_sec = float(timeout)
+            if math.isfinite(t_sec) and t_sec > 0:
+                deadline = time.monotonic() + t_sec
+        except Exception:
+            deadline = None
+
+    def remaining_timeout():
+        if deadline is None:
+            return timeout
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("timed out")
+        return rem
 
     def pool_key(decision):
         return (scheme, host, port, proxy_raw,
                 _identity_discriminator(req, ordered_headers, identity=identity),
                 prof, decision["transport"])
 
-    def make_connection(decision):
+    def make_connection(decision, conn_timeout=None):
+        eff_t = remaining_timeout() if conn_timeout is None else conn_timeout
         conn = _new_connection(
-            scheme, host, port, proxy_info, timeout,
+            scheme, host, port, proxy_info, eff_t,
             route=decision, tls_profile=prof)
         if decision["route"] != "bridge":
             return conn
@@ -1923,10 +1967,11 @@ def urlopen(req, timeout=30, proxy="", headers=None, identity=None,
             raise TlsBridgeConnectError("bridge_connect_failed") from exc
         return conn
 
-    def acquire_for(decision):
+    def acquire_for(decision, conn_timeout=None):
+        eff_t = remaining_timeout() if conn_timeout is None else conn_timeout
         return _POOL.acquire(
-            pool_key(decision), timeout,
-            lambda: make_connection(decision))
+            pool_key(decision), eff_t,
+            lambda: make_connection(decision, eff_t))
 
     def bridge_failure(decision, exc):
         """Turn a pre-request bridge failure into a route or a clear error."""
@@ -1943,8 +1988,9 @@ def urlopen(req, timeout=30, proxy="", headers=None, identity=None,
     try:
         conn, reused = acquire_for(route)
     except TlsBridgeConnectError as exc:
+        rem_fb = remaining_timeout()
         route = bridge_failure(route, exc)
-        conn, reused = acquire_for(route)
+        conn, reused = acquire_for(route, rem_fb)
 
     # 只对可重放的 body（bytes/None）做安全重试：file-like 的 body 重发会从当前位置
     # 续读，第二条请求会残缺。本仓库的调用点全是 bytes，这个判断只是兜底。
@@ -1954,39 +2000,60 @@ def urlopen(req, timeout=30, proxy="", headers=None, identity=None,
         key = pool_key(route)
         try:
             resp = _exchange(conn, req, selector, scheme, proxy_info, key, reused,
-                             ordered_headers)
+                             ordered_headers, deadline=deadline)
         except _StaleConnection as stale:
             _POOL.discard(conn)
-            if reused and replayable and not retried:
+            rem_stale = (deadline - time.monotonic()) if deadline is not None else None
+            if reused and replayable and not retried and (rem_stale is None or rem_stale >= 1.0):
                 # 探活漏掉的竞态：连接在探活之后、发送之前被对端关掉。换一条
                 # 全新连接重试一次（不重试池里的第二条：它同样可能已死，而且
                 # 再用池连接就把重试的安全前提破坏掉了）。
                 retried = True
                 reused = False
+                eff_retry_t = rem_stale if rem_stale is not None else timeout
                 try:
-                    conn = make_connection(route)
+                    conn = make_connection(route, eff_retry_t)
                 except TlsBridgeConnectError as exc:
+                    rem_fb = remaining_timeout()
                     route = bridge_failure(route, exc)
-                    conn, reused = acquire_for(route)
+                    conn, reused = acquire_for(route, rem_fb)
                 else:
                     _POOL.note_created()
                 continue
+            try:
+                setattr(stale.original, "_wb_pool_reused", bool(reused))
+            except Exception:
+                pass
             raise stale.original
         except _TransportFailure as failure:
             _POOL.discard(conn)
+            try:
+                setattr(failure.original, "_wb_pool_reused", bool(reused))
+            except Exception:
+                pass
             raise failure.original
         except PoolBypass:
             # 连接已经由响应对象归还/关闭，这里不能再碰它
             raise
-        except Exception:
+        except Exception as exc:
             # 连接状态未知（协议错、超时……）：不归还，直接关掉
             _POOL.discard(conn)
+            try:
+                setattr(exc, "_wb_pool_reused", bool(reused))
+            except Exception:
+                pass
             raise
         status = resp.status
         if 200 <= status < 300:
+            try:
+                resp._wb_pool_reused = bool(reused)
+            except Exception:
+                pass
             return resp
         # 非 2xx：先把 body 读完（有界），连接的去向也随之定下（读完且对端
         # keep-alive 就归还，Connection: close 或半截就丢弃）
+        if deadline is not None:
+            _apply_conn_timeout(conn, min(5.0, max(0.5, deadline - time.monotonic())))
         body = _read_error_body(resp)
         resp.close()
         if 300 <= status < 400:

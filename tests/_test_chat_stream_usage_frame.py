@@ -229,7 +229,7 @@ try:
         print("  [FAIL] gateway did not start")
         sys.exit(1)
 
-    print("[1] streaming chat: usage arrives in one trailing choices-less frame")
+    print("[1] streaming chat: usage arrives in one trailing empty-delta frame")
     code, _headers, body = request(
         "POST", "/v1/chat/completions",
         {"model": MODEL, "stream": True,
@@ -251,8 +251,12 @@ try:
     usage_at = usage_frames[0] if usage_frames else -1
     usage_frame = frames[usage_at] if usage_frames else {}
 
-    check("the usage frame has no choices", usage_frame.get("choices") == [],
+    check("the usage frame has a single empty-delta choice (no empty choices: [])",
+          usage_frame.get("choices") == [{"index": 0, "delta": {}, "finish_reason": None}],
           usage_frame.get("choices"))
+    check("no SSE frame carries an empty choices array",
+          all(not (isinstance(f, dict) and isinstance(f.get("choices"), list) and not f["choices"])
+              for f in frames), frames)
     check("the usage frame is a chat.completion.chunk",
           usage_frame.get("object") == "chat.completion.chunk", usage_frame.get("object"))
     check("it is the last frame before [DONE]", usage_at == done_at - 1,
@@ -275,8 +279,10 @@ try:
     check("cached tokens survive the hoist",
           (usage.get("prompt_tokens_details") or {}).get("cached_tokens") == 5, usage)
 
-    check("no choice-bearing frame carries usage",
-          all(not (isinstance(f, dict) and f.get("choices") and isinstance(f.get("usage"), dict))
+    check("no content/finish choice-bearing frame carries usage",
+          all(not (isinstance(f, dict) and isinstance(f.get("usage"), dict)
+                   and any(isinstance(c, dict) and (c.get("delta") or c.get("finish_reason") is not None)
+                           for c in (f.get("choices") or [])))
               for f in frames), frames)
 
     print()

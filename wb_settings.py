@@ -550,7 +550,7 @@ def ensure_launcher_key(accounts_dir):
 # Each key can be bound to one upstream realm, so several clients can hit
 # different exits at the same time instead of sharing the global switch.
 
-REALMS = ("", "intl", "cn", "codearts", "lingxi", "loomy", "astudio", "trae")
+REALMS = ("", "cn", "codearts", "lingxi", "mistral")
 
 
 def codearts_config(accounts_dir):
@@ -585,52 +585,20 @@ def lingxi_configured(accounts_dir):
     return wb_lingxi.configured(accounts_dir)
 
 
-def loomy_config(accounts_dir):
-    """Loomy 配置的薄包装，避免 wb_settings ↔ wb_loomy 的模块级循环。"""
-    import wb_loomy
-    return wb_loomy.load_config(accounts_dir)
+def mistral_config(accounts_dir):
+    """Mistral 配置的薄包装，避免 wb_settings ↔ wb_mistral 的模块级循环。"""
+    import wb_mistral
+    return wb_mistral.load_config(accounts_dir)
 
 
-def set_loomy_config(accounts_dir, patch):
-    import wb_loomy
-    return wb_loomy.save_config(accounts_dir, patch)
+def set_mistral_config(accounts_dir, patch):
+    import wb_mistral
+    return wb_mistral.save_config(accounts_dir, patch)
 
 
-def loomy_configured(accounts_dir):
-    import wb_loomy
-    return wb_loomy.configured(accounts_dir)
-
-
-def astudio_config(accounts_dir):
-    """AStudio 配置的薄包装，避免 wb_settings ↔ wb_astudio 的模块级循环。"""
-    import wb_astudio
-    return wb_astudio.load_config(accounts_dir)
-
-
-def set_astudio_config(accounts_dir, patch):
-    import wb_astudio
-    return wb_astudio.save_config(accounts_dir, patch)
-
-
-def astudio_configured(accounts_dir):
-    import wb_astudio
-    return wb_astudio.configured(accounts_dir)
-
-
-def trae_config(accounts_dir):
-    """Trae 配置的薄包装，避免 wb_settings ↔ wb_trae 的模块级循环。"""
-    import wb_trae
-    return wb_trae.load_config(accounts_dir)
-
-
-def set_trae_config(accounts_dir, patch):
-    import wb_trae
-    return wb_trae.save_config(accounts_dir, patch)
-
-
-def trae_configured(accounts_dir):
-    import wb_trae
-    return wb_trae.configured(accounts_dir)
+def mistral_configured(accounts_dir):
+    import wb_mistral
+    return wb_mistral.configured(accounts_dir)
 
 
 def _clean_model_patterns(value):
@@ -3205,6 +3173,29 @@ def set_local_web_tools(accounts_dir, enabled):
         data["local_web_tools"] = enabled
         save(accounts_dir, data)
     return enabled
+
+
+IMAGE_FORMAT_POLICY_KEY = "image_format_policy"
+IMAGE_FORMAT_POLICIES = ("off", "png", "jpeg", "auto")
+
+
+def image_format_policy(accounts_dir):
+    """Vision image conversion policy: off / png / jpeg / auto (default auto)."""
+    raw = str(load(accounts_dir).get(IMAGE_FORMAT_POLICY_KEY) or "").strip().lower()
+    return raw if raw in IMAGE_FORMAT_POLICIES else "auto"
+
+
+def set_image_format_policy(accounts_dir, value):
+    """Persist the image format policy. Returns the stored value."""
+    text = str(value or "").strip().lower()
+    if text not in IMAGE_FORMAT_POLICIES:
+        raise ValueError("image_format_policy must be one of %s"
+                         % "/".join(IMAGE_FORMAT_POLICIES))
+    with _lock:
+        data = load(accounts_dir)
+        data[IMAGE_FORMAT_POLICY_KEY] = text
+        save(accounts_dir, data)
+    return text
 
 
 def accounts_collapsed(accounts_dir):

@@ -66,3 +66,4 @@ git push origin dev
 2. **以健康探针为准，不要手工 `pm2 restart`**：蓝绿切流已保证零中断，手工重启会打断正在进行的大模型流式长连接；发布后校验 `GET http://127.0.0.1:8788/health`（200）与一次真实 `POST /v1/chat/completions`（200）。
 3. **发布失败的回滚**：故障发生在切流前 → 旧槽未受影响，直接重试；切流后发现问题 → 对同一台再发一次（会自动切回对端槽位），或手动把 `/etc/nginx/snippets/upstream_hub.conf` 改回旧端口并 `sudo nginx -s reload`。
 4. **巡检守护**：服务器上 `cron_rotate_hub.sh` 每 15 分钟检查活跃槽位 RSS 与宿主机可用内存，超限或每日 04:30 触发一次无感轮转，勿手动删除该 crontab。
+5. **上游 keep-alive 连接池容量约束（踩坑记录）**：`wb_upstream_pool.py` 按「单账号凭据摘要 + 出口/代理」各自维护独立连接池（不同账号绝不共用连接），但默认 `WB_UPSTREAM_POOL_SIZE=2` 仅面向小内存设备。香港服务器生产单号并发 5~10 时，默认 `2` 会迫使并发 > 2 路的请求反复冷建连，导致跨洲大包（如 Mistral 200KB+）频发 20s~45s 超时。新增/接入渠道必须复核 `WB_UPSTREAM_POOL_SIZE` >= 单号并发上限（生产部署脚本 `server_hub_blue_green_deploy.sh` 已默认注入 `WB_UPSTREAM_POOL_SIZE=12`，按需懒建连且空闲 90s 自动回收）。

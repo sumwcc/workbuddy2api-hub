@@ -13,6 +13,10 @@ usage/*.sqlite3
 usage/*.sqlite3-journal
 usage/*.sqlite3-wal
 usage/*.sqlite3-shm
+usage/*.db
+usage/*.db-journal
+usage/*.db-wal
+usage/*.db-shm
 !usage/README.txt
 usage/*.bak*
 usage/11-128-dumps/
