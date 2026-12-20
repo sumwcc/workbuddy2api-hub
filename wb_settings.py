@@ -18,6 +18,7 @@ import secrets
 import threading
 import time
 
+import wb_providers
 import wb_time
 
 DEFAULT_PANEL_PASSWORD = "admin"
@@ -554,51 +555,42 @@ REALMS = ("", "cn", "codearts", "lingxi", "mistral")
 
 
 def codearts_config(accounts_dir):
-    """CodeArts 配置的薄包装，避免 wb_settings ↔ wb_codearts 的模块级循环。"""
-    import wb_codearts
-    return wb_codearts.load_config(accounts_dir)
+    """CodeArts 配置的薄包装（统一经 wb_providers 注册表解析，消除直连循环）。"""
+    return wb_providers.load_provider_config("codearts", accounts_dir)
 
 
 def set_codearts_config(accounts_dir, patch):
-    import wb_codearts
-    return wb_codearts.save_config(accounts_dir, patch)
+    return wb_providers.save_provider_config("codearts", accounts_dir, patch)
 
 
 def codearts_configured(accounts_dir):
-    import wb_codearts
-    return wb_codearts.configured(accounts_dir)
+    return wb_providers.provider_configured("codearts", accounts_dir)
 
 
 def lingxi_config(accounts_dir):
-    """灵犀配置的薄包装，避免 wb_settings ↔ wb_lingxi 的模块级循环。"""
-    import wb_lingxi
-    return wb_lingxi.load_config(accounts_dir)
+    """灵犀配置的薄包装（统一经 wb_providers 注册表解析，消除直连循环）。"""
+    return wb_providers.load_provider_config("lingxi", accounts_dir)
 
 
 def set_lingxi_config(accounts_dir, patch):
-    import wb_lingxi
-    return wb_lingxi.save_config(accounts_dir, patch)
+    return wb_providers.save_provider_config("lingxi", accounts_dir, patch)
 
 
 def lingxi_configured(accounts_dir):
-    import wb_lingxi
-    return wb_lingxi.configured(accounts_dir)
+    return wb_providers.provider_configured("lingxi", accounts_dir)
 
 
 def mistral_config(accounts_dir):
-    """Mistral 配置的薄包装，避免 wb_settings ↔ wb_mistral 的模块级循环。"""
-    import wb_mistral
-    return wb_mistral.load_config(accounts_dir)
+    """Mistral 配置的薄包装（统一经 wb_providers 注册表解析，消除直连循环）。"""
+    return wb_providers.load_provider_config("mistral", accounts_dir)
 
 
 def set_mistral_config(accounts_dir, patch):
-    import wb_mistral
-    return wb_mistral.save_config(accounts_dir, patch)
+    return wb_providers.save_provider_config("mistral", accounts_dir, patch)
 
 
 def mistral_configured(accounts_dir):
-    import wb_mistral
-    return wb_mistral.configured(accounts_dir)
+    return wb_providers.provider_configured("mistral", accounts_dir)
 
 
 def _clean_model_patterns(value):

@@ -5,6 +5,25 @@
 ## AI / 智能体贡献者硬性规则
 处理本仓库的提交 / 推送 / PR / Issue 等任务前，必须严格阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md)，并遵循代码纯标准库、非破坏性文本编辑、零第三方依赖等硬性约束。
 
+## 架构演进与防屎山护栏
+
+为避免持续叠加功能导致巨石文件与循环依赖失控，后续所有改动必须遵守以下准则：
+
+1. **依赖方向单向锁定（禁止新增反向依赖）**：
+   - 分层顺序：`wb_proxy.py`（路由/HTTP 入口）→ `wb_providers.py`（渠道注册表）→ `wb_codearts.py` / `wb_lingxi.py` / `wb_mistral.py` / `wb_accounts.py` → `wb_resilience.py` / `wb_core_pool.py` / `wb_upstream_pool.py` / `wb_runtime.py`。
+   - **严禁新增**任何渠道模块反向 `import wb_proxy` 或 `wb_settings <-> wb_<provider>` 直接导入；跨模块读取运行中主模块统一走 `wb_runtime.resolve_proxy_module()`，配置读写统一走 `wb_providers.py`。
+2. **文件棘轮与函数行数红线**：
+   - **`wb_proxy.py` 只减不增**：以当前 **`33,003` 行**为棘轮上限，新增业务功能一律放进独立模块，`wb_proxy.py` 只允许加少量胶水调用。
+   - **单函数上限 `150` 行**：新增或重构函数超过 `150` 行必须拆分子函数（尤其是含锁、多线程、超时或 `try/finally` 的热路径）。
+3. **公共能力先沉淀再复用（拒绝复制粘贴）**：
+   - 智能对冲竞速、连接复用防毒丸、`401` 无效 Key 止损、浮点钳制等弹性策略统一放在 `wb_resilience.py`；
+   - DNS TTL 缓存、TCP 保活与长连接池统一放在 `wb_upstream_pool.py`；
+   - 核心池与会话粘性调度优先复用 `wb_core_pool.py`；
+   - 新渠道一律通过 `wb_providers.py` 注册表接入，不再在 `wb_settings.py` / `wb_proxy.py` / `wb_scheduler.py` 复制样板分支。
+4. **测试与上线门禁**：
+   - 新增测试一律使用标准 `unittest`（`tests/test_*.py`），历史脚本 `tests/_test_*.py` 仅做维护修复；
+   - 涉及 `wb_codearts.py` / `wb_mistral.py` / `wb_upstream_pool.py` / `wb_resilience.py` / `wb_providers.py` 的改动，发布前须通过回归单测与蓝绿切流前/后真实冒烟。
+
 ## 仓库结构与分支策略
 
 - `origin` = `https://github.com/sumwcc/workbuddy2api-hub.git`（本项目二开仓库），日常开发、定制功能与部署均基于 `dev` 分支。

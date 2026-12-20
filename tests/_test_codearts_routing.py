@@ -26,6 +26,7 @@ import wb_pricing  # noqa: E402
 import wb_codearts_crypto as crypto  # noqa: E402
 import wb_proxy  # noqa: E402
 import wb_settings  # noqa: E402
+import wb_usage_db  # noqa: E402
 from _fake_codearts import start_server, stop_server  # noqa: E402
 
 PASS = FAIL = 0
@@ -51,6 +52,14 @@ def post(path, payload, key):
             return resp.status, resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode("utf-8", "replace")
+
+
+def _read_usage_rows():
+    usage_log = os.path.join(USAGE, "usage.jsonl")
+    if wb_usage_db.is_ready_for_usage_log(usage_log):
+        return [row for _id, row in wb_usage_db.iter_rows(usage_log)]
+    with open(usage_log, encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
 
 
 def sse_objects(raw):
@@ -187,12 +196,7 @@ try:
     check("messages stream text", "你好" in raw, raw[:300])
 
     print("== usage attribution ==")
-    rows = []
-    with open(os.path.join(USAGE, "usage.jsonl"), encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if line:
-                rows.append(json.loads(line))
+    rows = _read_usage_rows()
     check("usage rows written", len(rows) >= 6, len(rows))
     check("all realm codearts", all(r.get("realm") == "codearts" for r in rows),
           [r.get("realm") for r in rows])
@@ -219,8 +223,7 @@ try:
     check("chat survives credit sampling failure", status == 200,
           (status, raw[:300]))
     state.credit_error = False
-    with open(os.path.join(USAGE, "usage.jsonl"), encoding="utf-8") as fh:
-        rows = [json.loads(line) for line in fh if line.strip()]
+    rows = _read_usage_rows()
     check("failed sample leaves credit at zero",
           float(rows[-1].get("credit") or 0) == 0, rows[-1])
 
@@ -279,14 +282,14 @@ try:
 
     state.chat_error = (500, {"error_msg": "boom"})
     status, raw = post("/v1/chat/completions", chat, "hub-key-1234")
-    check("500 -> 502", status == 502, (status, raw[:300]))
+    check("500 passthrough", status == 500 and "codearts" not in raw.lower(), (status, raw[:300]))
 
     state.chat_error = None
     C.SNAP_HOST = "http://127.0.0.1:1"
     status, raw = post("/v1/chat/completions", chat, "hub-key-1234")
     check("unreachable -> 502", status == 502, (status, raw[:300]))
     check("unreachable message hides vendor details",
-          "当前暂无可用上游账号" in raw
+          "连不上上游聊天接口" in raw
           and "codearts" not in raw.lower()
           and "华为云" not in raw, raw[:300])
 finally:

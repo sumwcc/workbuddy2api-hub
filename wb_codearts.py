@@ -41,6 +41,7 @@ import urllib.parse
 import urllib.request
 
 import wb_accounts
+import wb_core_pool
 import wb_settings
 import wb_time
 import wb_upstream_pool
@@ -1726,26 +1727,30 @@ class CodeArtsPool(object):
         eligible_by_uid = {a.uid: a for a in eligible}
         max_sessions = int(self._core_max_sessions or 0)
 
-        # 0. 老会话续约检查：先无副作用 peek 读取，避免 msgstat-* 迁离 draining 时误延长旧绑定 TTL。
-        if session_key:
-            existing_uid = self.affinity.peek(session_key, now=now)
-            if existing_uid and existing_uid in eligible_by_uid:
-                if existing_uid not in draining_set or not wb_accounts.is_ephemeral_affinity_key(session_key):
-                    acct = eligible_by_uid[existing_uid]
-                    if session_concurrent:
-                        scoped_healthy = (
-                            [a.uid for a in global_base if a.uid in allowed_accounts]
-                            if allowed_accounts is not None else None
-                        )
-                        migrated = self._try_exclusive_for_concurrent_locked(
-                            session_key, acct, eligible, len(global_base), try_acquire, now,
-                            core_uids=core_uids, scoped_healthy_uids=scoped_healthy)
-                        if migrated is not None:
-                            return migrated, False
-                    self.affinity.get(session_key)
-                    if not try_acquire(acct):
-                        return None, True
-                    return acct, False
+        # 0. 老会话续约检查：共用 wb_core_pool 无副作用 peek 读取，避免 msgstat-* 迁离 draining 时误延长旧绑定 TTL。
+        acct = wb_core_pool.peek_sticky_account(
+            self.affinity,
+            eligible_by_uid,
+            draining_set,
+            session_key,
+            is_ephemeral_fn=wb_accounts.is_ephemeral_affinity_key,
+            now=now,
+        )
+        if acct is not None:
+            if session_concurrent:
+                scoped_healthy = (
+                    [a.uid for a in global_base if a.uid in allowed_accounts]
+                    if allowed_accounts is not None else None
+                )
+                migrated = self._try_exclusive_for_concurrent_locked(
+                    session_key, acct, eligible, len(global_base), try_acquire, now,
+                    core_uids=core_uids, scoped_healthy_uids=scoped_healthy)
+                if migrated is not None:
+                    return migrated, False
+            self.affinity.get(session_key)
+            if not try_acquire(acct):
+                return None, True
+            return acct, False
 
         scoped_core = [u for u in core_uids if u in eligible_by_uid]
         # 1. 若 Key 白名单与全局核心基座无交集，穿透到白名单高积分 + 亲和调度

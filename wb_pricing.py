@@ -1928,14 +1928,8 @@ def live_index():
 
 def gateway_module():
     """The live gateway module (or a fresh import when nothing is loaded)."""
-    main = sys.modules.get("__main__")
-    if main is not None and hasattr(main, "curated_live_sources"):
-        return main
-    module = sys.modules.get("wb_proxy")
-    if module is not None:
-        return module
-    import wb_proxy as module
-    return module
+    import wb_runtime
+    return wb_runtime.resolve_proxy_module(required_attrs=("curated_live_sources",))
 
 
 def _log_pricing(msg):

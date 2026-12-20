@@ -1722,3 +1722,31 @@ class CorePoolScheduler:
 
         limit = max(2, int(max_attempts or 6))
         return candidates[:limit]
+
+
+def peek_sticky_account(
+    affinity,
+    eligible_by_uid,
+    draining_set,
+    session_key,
+    is_ephemeral_fn=None,
+    now=None,
+):
+    """Side-effect-free sticky session lookup used by realm core-pool schedulers.
+
+    Uses ``affinity.peek`` instead of ``affinity.get`` so ephemeral keys
+    (e.g. ``msgstat-*``) that are migrating off a draining slot do not extend
+    their old binding TTL. Returns the eligible account object or ``None``.
+    """
+    if not session_key or affinity is None or not eligible_by_uid:
+        return None
+    try:
+        existing_uid = affinity.peek(session_key, now=now)
+    except TypeError:
+        existing_uid = affinity.peek(session_key)
+    if not existing_uid or existing_uid not in eligible_by_uid:
+        return None
+    if existing_uid in (draining_set or ()):
+        if is_ephemeral_fn is not None and is_ephemeral_fn(session_key):
+            return None
+    return eligible_by_uid[existing_uid]

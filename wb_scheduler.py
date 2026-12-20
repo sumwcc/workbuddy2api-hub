@@ -46,21 +46,9 @@ def _slot_offset_minutes(value):
 
 
 def _proxy_module():
-    """返回**正在运行的那一份** wb_proxy。
-
-    网关以 `python[w] wb_proxy.py` 启动时，主模块名为 `__main__`；模块里裸写
-    `import wb_proxy` 会再加载一份副本，副本的 LOG_STORE 是 None、区域暂停状态
-    也是另一份。调度器写的每条日志都会掉进黑洞，巡检看到的 `hold` 恒为 0。
-    """
-    import sys
-    main = sys.modules.get("__main__")
-    if main is not None and hasattr(main, "add_log_entry") and hasattr(main, "LOG_BUFFER"):
-        return main
-    cached = sys.modules.get("wb_proxy")
-    if cached is not None:
-        return cached
-    import wb_proxy as module
-    return module
+    """返回**正在运行的那一份** wb_proxy（统一委托 wb_runtime）。"""
+    import wb_runtime
+    return wb_runtime.resolve_proxy_module(required_attrs=("add_log_entry", "LOG_BUFFER"))
 # Token 保活的提前量：距离到期多久就该续（默认 168 小时 = 7 天）。
 #
 # WorkBuddy Token 生命周期通常为 28 天；若提前量过短（如 48 小时），号池里大量

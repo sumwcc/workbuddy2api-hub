@@ -41,36 +41,36 @@ entry = wb_settings._clean_key_entry({"key": "abcd1234", "realm": "nope"})
 check("unknown realm clears", entry["realm"] == "", entry)
 
 print("== options ==")
-check("unconfigured options", wb_proxy.realm_options() == ["intl", "cn"])
+check("unconfigured options", wb_proxy.realm_options() == ["cn"])
 wb_codearts.save_config(ACCOUNTS, {"enabled": True})
 check("configured options", wb_proxy.realm_options() ==
-      ["intl", "cn", "codearts"])
+      ["cn", "codearts"])
 
 print("== persistence ==")
-wb_proxy.CURRENT_REALM = "intl"
+wb_proxy.CURRENT_REALM = "cn"
 wb_proxy.save_persisted_realm("codearts")
 check("saved codearts", wb_proxy.CURRENT_REALM == "codearts")
 check("persisted file", json.load(open(wb_proxy.realm_state_file()))["realm"] ==
       "codearts")
-wb_proxy.CURRENT_REALM = "intl"
+wb_proxy.CURRENT_REALM = "cn"
 check("loaded codearts", wb_proxy.load_persisted_realm() == "codearts")
 
 print("== disable reconciles ==")
 wb_codearts.save_config(ACCOUNTS, {"enabled": False})
 check("reconcile returns True", wb_proxy.reconcile_codearts_realm() is True)
-check("current reset to intl", wb_proxy.CURRENT_REALM == "intl")
+check("current reset to cn", wb_proxy.CURRENT_REALM == "cn")
 check("persisted reset", json.load(open(wb_proxy.realm_state_file()))["realm"] ==
-      "intl")
-check("options shrink", wb_proxy.realm_options() == ["intl", "cn"])
+      "cn")
+check("options shrink", wb_proxy.realm_options() == ["cn"])
 
 print("== unconfigured persisted realm falls back ==")
 with open(wb_proxy.realm_state_file(), "w", encoding="utf-8") as fh:
     json.dump({"realm": "codearts"}, fh)
-wb_proxy.CURRENT_REALM = "intl"
-check("fallback on load", wb_proxy.load_persisted_realm() == "intl")
-wb_proxy.CURRENT_REALM = "intl"
+wb_proxy.CURRENT_REALM = "cn"
+check("fallback on load", wb_proxy.load_persisted_realm() == "cn")
+wb_proxy.CURRENT_REALM = "cn"
 wb_proxy.save_persisted_realm("codearts")
-check("cannot save unconfigured codearts", wb_proxy.CURRENT_REALM == "intl")
+check("cannot save unconfigured codearts", wb_proxy.CURRENT_REALM == "cn")
 
 print("== cross realm ==")
 wb_codearts.save_config(ACCOUNTS, {"enabled": True})

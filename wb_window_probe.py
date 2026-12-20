@@ -362,9 +362,10 @@ def _probe(account, model):
       * reset_at 非空 上游又回了 429，并给出了重置时间；
       * detail        失败原因，只用于日志与状态展示。
     """
-    import wb_proxy  # 函数内导入：wb_proxy 顶层会拉起调度器，避免循环依赖
-    url = account.chat_base_url() + wb_proxy.CHAT_PATH
-    model = wb_proxy.intl_model_alias(model, account.realm)
+    import wb_runtime  # 统一委托 wb_runtime 解析主模块，避免重复加载与循环依赖
+    proxy = wb_runtime.resolve_proxy_module(required_attrs=("CHAT_PATH", "intl_model_alias"))
+    url = account.chat_base_url() + getattr(proxy, "CHAT_PATH", wb_runtime.CHAT_PATH)
+    model = proxy.intl_model_alias(model, account.realm)
     headers = account.headers(purpose="chat")
     body = {
         "model": model,

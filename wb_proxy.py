@@ -334,8 +334,11 @@ def install_console_close_handler():
 # 任何进程：容器 / Linux 上没有窗口可开，Windows 上也不需要第二个 python 进程
 # （#427）。启动脚本仍可单独拉起 console_tail.py，那是命令行通道，与本按钮无关。
 # ---------------------------------------------------------------------------
+import wb_providers
+import wb_runtime
+
 UPSTREAM = "https://www.workbuddy.ai"
-CHAT_PATH = "/v2/chat/completions"
+CHAT_PATH = wb_runtime.CHAT_PATH
 
 #: 媒体路由（生图 / 改图 / 生视频）。与 chat 并列的一层，鉴权走同一个 API Key 门，
 #: 但**不占** chat 的并发槽：一次生图要十几秒、一条视频要几十秒到几分钟。
@@ -7883,83 +7886,54 @@ def realm_state_file():
 
 
 def _realm_selectable(realm):
-    """这个出口现在能不能被选中。
-
-    cn 永远可用；codearts/lingxi/mistral 只有配置完整时才可用，避免持久化了一个已经
-    被删掉/关闭的出口，进程起来后所有未绑定 Key 都打到 503。
-    """
+    """这个出口现在能不能被选中。cn 永远可用；扩展渠道经 wb_providers 统一判定并隔离异常。"""
     if realm == "cn":
         return True
-    if realm == "codearts":
-        try:
-            return wb_settings.codearts_configured(ACCOUNTS_DIR)
-        except Exception:
-            return False
-    if realm == "lingxi":
-        try:
-            return wb_settings.lingxi_configured(ACCOUNTS_DIR)
-        except Exception:
-            return False
-    if realm == "mistral":
-        try:
-            return wb_settings.mistral_configured(ACCOUNTS_DIR)
-        except Exception:
-            return False
-    return False
+    if realm not in wb_providers.PROVIDER_ORDER:
+        return False
+    try:
+        return wb_providers.provider_configured(realm, ACCOUNTS_DIR)
+    except Exception:
+        return False
 
 
 def realm_options():
-    """看板/`/realm` 的出口选项。CodeArts/灵犀/Mistral 未配置时不出现在列表里。"""
-    options = ["cn"]
-    if _realm_selectable("codearts"):
-        options.append("codearts")
-    if _realm_selectable("lingxi"):
-        options.append("lingxi")
-    if _realm_selectable("mistral"):
-        options.append("mistral")
-    return options
+    """看板/`/realm` 的出口选项。扩展渠道经 wb_providers 注册表统一判定。"""
+    return ["cn"] + [r for r in wb_providers.PROVIDER_ORDER if _realm_selectable(r)]
+
+
+def _reconcile_provider_realm(realm):
+    """扩展渠道被关闭/删配置后，把默认出口收敛回 cn。"""
+    if CURRENT_REALM == realm and not _realm_selectable(realm):
+        save_persisted_realm("cn")
+        log("%s realm disabled; default exit reset to cn" % realm)
+        return True
+    return False
 
 
 def reconcile_codearts_realm():
-    """CodeArts 被关闭/删配置后，把默认出口从 codearts 收敛回 cn。
-
-    返回 True 表示真的发生了收敛；调用方（设置保存）据此给看板带一条 warning。
-    """
-    if CURRENT_REALM == "codearts" and not _realm_selectable("codearts"):
-        save_persisted_realm("cn")
-        log("codearts realm disabled; default exit reset to cn")
-        return True
-    return False
+    return _reconcile_provider_realm("codearts")
 
 
 def reconcile_lingxi_realm():
-    """灵犀被关闭后，把默认出口从 lingxi 收敛回 cn。"""
-    if CURRENT_REALM == "lingxi" and not _realm_selectable("lingxi"):
-        save_persisted_realm("cn")
-        log("lingxi realm disabled; default exit reset to cn")
-        return True
-    return False
+    return _reconcile_provider_realm("lingxi")
 
 
 def reconcile_mistral_realm():
-    """Mistral 被关闭后，把默认出口从 mistral 收敛回 cn。"""
-    if CURRENT_REALM == "mistral" and not _realm_selectable("mistral"):
-        save_persisted_realm("cn")
-        log("mistral realm disabled; default exit reset to cn")
-        return True
-    return False
+    return _reconcile_provider_realm("mistral")
 
 
 def load_persisted_realm():
     global CURRENT_REALM
     path = realm_state_file()
+    valid = ("cn",) + wb_providers.PROVIDER_ORDER
     if os.path.isfile(path):
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 d = json.load(fh)
                 r = d.get("realm")
-                if r in ("cn", "codearts", "lingxi", "mistral"):
-                    if r in ("codearts", "lingxi", "mistral") and not _realm_selectable(r):
+                if r in valid:
+                    if r != "cn" and not _realm_selectable(r):
                         log("persisted realm '%s' is not configured; "
                             "falling back to cn" % r)
                         CURRENT_REALM = "cn"
@@ -7972,8 +7946,9 @@ def load_persisted_realm():
     return CURRENT_REALM
 def save_persisted_realm(realm):
     global CURRENT_REALM
-    if realm in ("cn", "codearts", "lingxi", "mistral"):
-        if realm in ("codearts", "lingxi", "mistral") and not _realm_selectable(realm):
+    valid = ("cn",) + wb_providers.PROVIDER_ORDER
+    if realm in valid:
+        if realm != "cn" and not _realm_selectable(realm):
             return CURRENT_REALM
         CURRENT_REALM = realm
         try:
@@ -28090,7 +28065,7 @@ class Handler(BaseHTTPRequestHandler):
             _sync_redis_ttl()
             reply["codearts"] = wb_codearts.masked_config(ACCOUNTS_DIR)
             if reconcile_codearts_realm():
-                reply["warning"] = ("CodeArts 出口已停用，默认出口已切回国际版；"
+                reply["warning"] = ("CodeArts 出口已停用，默认出口已切回国内版；"
                                     "绑定 CodeArts 的 Key 需要改绑后才能继续使用。")
         if "lingxi" in payload:
             raw = payload.get("lingxi")

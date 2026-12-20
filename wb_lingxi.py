@@ -36,6 +36,8 @@ import urllib.request
 import uuid
 
 import wb_accounts
+import wb_core_pool
+import wb_runtime
 import wb_settings
 import wb_time
 import wb_upstream_pool
@@ -1687,16 +1689,20 @@ class LingxiPool(object):
         eligible_by_uid = {a.uid: a for a in eligible}
         max_sessions = int(self._core_max_sessions or 0)
 
-        # 0. 老会话续约检查（无副作用 peek 防止 msgstat-* 延长即将迁离的 draining TTL）
-        if session_key:
-            existing_uid = self.affinity.peek(session_key)
-            if existing_uid and existing_uid in eligible_by_uid:
-                if existing_uid not in draining_set or not wb_accounts.is_ephemeral_affinity_key(session_key):
-                    self.affinity.get(session_key)
-                    acct = eligible_by_uid[existing_uid]
-                    if not try_acquire(acct):
-                        return None, True
-                    return acct, False
+        # 0. 老会话续约检查（共用 wb_core_pool 无副作用 peek 防止 msgstat-* 延长即将迁离的 draining TTL）
+        sticky_acct = wb_core_pool.peek_sticky_account(
+            self.affinity,
+            eligible_by_uid,
+            draining_set,
+            session_key,
+            is_ephemeral_fn=wb_accounts.is_ephemeral_affinity_key,
+            now=now,
+        )
+        if sticky_acct is not None:
+            self.affinity.get(session_key)
+            if not try_acquire(sticky_acct):
+                return None, True
+            return sticky_acct, False
 
         scoped_core = [u for u in core_uids if u in eligible_by_uid]
         if allowed_accounts is not None and not scoped_core:
@@ -2519,14 +2525,7 @@ _PROXY_REQUIRED_ATTRS = (
 
 def _proxy_module():
     """获取正在运行的那份 wb_proxy，避免 PM2 以 `__main__` 启动时二次加载模块。"""
-    main = sys.modules.get("__main__")
-    if main is not None and all(hasattr(main, a) for a in _PROXY_REQUIRED_ATTRS):
-        return main
-    cached = sys.modules.get("wb_proxy")
-    if cached is not None and all(hasattr(cached, a) for a in _PROXY_REQUIRED_ATTRS):
-        return cached
-    import wb_proxy as module
-    return module
+    return wb_runtime.resolve_proxy_module(required_attrs=_PROXY_REQUIRED_ATTRS)
 
 
 def _schema_type_of(schema):

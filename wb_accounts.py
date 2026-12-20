@@ -2532,7 +2532,8 @@ class Account(object):
                 os.path.dirname(self.path))
         if configured:
             return _clean_candidates(configured)
-        import wb_proxy
+        import wb_runtime
+        proxy = wb_runtime.resolve_proxy_module(required_attrs=("free_model_candidates",))
         candidates = []
         prefer_flash = True
         if self.path:
@@ -2540,7 +2541,7 @@ class Account(object):
                 os.path.dirname(self.path))
         if prefer_flash:
             candidates.append(DAILY_CHAT_MODEL)
-        candidates.extend(wb_proxy.free_model_candidates(self.realm))
+        candidates.extend(proxy.free_model_candidates(self.realm))
         return _clean_candidates(candidates)
 
     def web_fallback_models(self):
@@ -3103,9 +3104,10 @@ class Account(object):
 
     def _daily_chat_desktop_once(self, candidate):
         """One desktop-identity attempt; the web leg runs after this succeeds."""
-        import wb_proxy
-        url = self.chat_base_url() + wb_proxy.CHAT_PATH
-        model = wb_proxy.intl_model_alias(candidate, self.realm)
+        import wb_runtime
+        proxy = wb_runtime.resolve_proxy_module(required_attrs=("CHAT_PATH", "intl_model_alias"))
+        url = self.chat_base_url() + getattr(proxy, "CHAT_PATH", wb_runtime.CHAT_PATH)
+        model = proxy.intl_model_alias(candidate, self.realm)
         headers = self.headers("chat", model=model)
         body = {
             "model": model,
